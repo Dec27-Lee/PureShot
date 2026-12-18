@@ -1,0 +1,22 @@
+# Rust build artifacts
+/target/
+/dist/
+**/*.rs.bk
+*.pdb
+
+# Logs & runtime outputs
+*.log
+
+# IDE & editors
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 本地临时文件（探针工程/基准数据/脚本）
+.temp/

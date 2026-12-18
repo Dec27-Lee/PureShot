@@ -1,0 +1,56 @@
+name: ✨ 功能建议（Feature Request）
+description: 提议新功能、交互改进或性能优化
+title: "[Enhancement] "
+labels: ["enhancement"]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请重点说明**使用场景与想解决的问题**。PureShot 坚持 **~1 MB 单文件轻量定位**，欢迎结合这一特点提出建议。
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 所属模块
+      options:
+        - 截图 / UI 吸附 / 取色
+        - 标注画布 / 调色板
+        - 桌面贴图（Pin）
+        - OCR 识别 / 翻译
+        - 滚动长截图
+        - 区域录屏（MP4 / GIF / 键鼠 HUD）
+        - 设置 / 历史 / 配置
+        - 热键 / 托盘 / 系统权限
+        - 检查更新 / 热更新
+        - 性能 / 内存 / 体积优化
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点
+      placeholder: 在什么场景下需要这个功能？目前遇到什么不便？
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的功能与交互
+      description: 描述期望入口、操作方式或效果；可直接拖入参考截图
+      placeholder: 期望怎么触发、展示或产出什么结果？
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索现有 Issues，确认没有重复建议
+          required: true
+        - label: 我愿意在方案确认后提交 PR 实现（确认后可评论「我想做」认领）
+          required: false

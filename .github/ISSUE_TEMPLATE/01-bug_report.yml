@@ -1,0 +1,71 @@
+name: 🐛 问题反馈（Bug Report）
+description: 报告软件故障、崩溃、渲染或兼容性问题
+title: "[Bug] "
+labels: ["bug"]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        日志位于 `%APPDATA%\PureShot\error.log`（设置中心可一键打开配置目录）。**提交前请务必对 API Key 和个人隐私打码。**
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 所属模块
+      options:
+        - 截图 / UI 吸附 / 取色
+        - 标注画布 / 调色板
+        - 桌面贴图（Pin）
+        - OCR 识别 / 翻译
+        - 滚动长截图
+        - 区域录屏（MP4 / GIF / 键鼠 HUD）
+        - 设置 / 历史 / 配置
+        - 热键 / 托盘 / 系统权限
+        - 检查更新 / 热更新
+        - 性能 / 内存 / 崩溃
+        - 其他
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: 版本与环境
+      description: 填写 PureShot 版本与 Windows 版本；涉及多屏 / 高 DPI / HDR 或特定 OCR 引擎时请一并注明
+      placeholder: "例如：v0.3.0 / Win11 24H2 x64 / 双屏 4K 150% HDR 开"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      description: 简述现象、最小复现步骤与期望结果（如有报错请贴原文）
+      placeholder: |
+        现象：
+        复现步骤：
+        1. 
+        2. 
+        期望结果：
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs_and_media
+    attributes:
+      label: 截图、录屏或日志（可选）
+      description: 可直接拖入截图/GIF，或粘贴 error.log 相关片段（注意脱敏）
+      placeholder: 可选
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索现有 Issues 确认无重复，且已对截图/日志中的 API Key 与隐私信息脱敏
+          required: true
+        - label: 我愿意尝试排查并提交 PR（提交后可评论「我想做」认领）
+          required: false

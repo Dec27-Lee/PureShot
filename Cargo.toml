@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rustpin-core",
+    "crates/rustpin-platform",
+    "crates/rustpin-capture",
+    "crates/rustpin-ocr",
+    "crates/rustpin-stitch",
+    "crates/rustpin-recorder",
+    "crates/rustpin-app",
+]
+
+[workspace.package]
+version = "0.5.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+rustpin-core = { path = "crates/rustpin-core" }
+rustpin-platform = { path = "crates/rustpin-platform" }
+rustpin-capture = { path = "crates/rustpin-capture" }
+rustpin-ocr = { path = "crates/rustpin-ocr" }
+rustpin-stitch = { path = "crates/rustpin-stitch" }
+rustpin-recorder = { path = "crates/rustpin-recorder" }
+png = "0.18"
+rqrr = { version = "0.9", default-features = false }
+thiserror = "2"
+tracing = { version = "0.1", features = ["release_max_level_warn"] }
+windows = "0.58"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+# 像素编解码与拼接热点保留最高速度优化，其余 UI/控制模块优先压减体积
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.rustpin-stitch]
+opt-level = 3
+
+[profile.release.package.rustpin-recorder]
+opt-level = 3

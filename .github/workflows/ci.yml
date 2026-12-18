@@ -1,0 +1,97 @@
+name: CI & Release Build
+
+on:
+  push:
+    branches: [ main, dev, "release/**" ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ dev, main, "release/**" ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  # main / release/** 与发版 Tag 不取消以保障发版门禁；dev 与 PR 连续推送时立即取消过期运行
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/tags/v') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-build:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --workspace
+
+      - name: Build Release binary
+        run: cargo build --release
+
+      - name: Package portable binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/pureshot.exe dist/pureshot.exe -Force
+          $hash = (Get-FileHash -LiteralPath dist/pureshot.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  pureshot.exe" | Set-Content -LiteralPath dist/pureshot.exe.sha256 -Encoding ascii
+
+      - name: Upload portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pureshot.exe
+          path: dist/pureshot.exe*
+
+      - name: Extract Release Notes from CHANGELOG
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $notesPath = "dist/RELEASE_NOTES.md"
+          if (Test-Path "CHANGELOG.md") {
+            $lines = Get-Content -LiteralPath "CHANGELOG.md" -Encoding utf8
+            $escaped = [regex]::Escape($tag)
+            $start = -1
+            $end = $lines.Count
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match "^##\s+\[$escaped\]") {
+                $start = $i
+                continue
+              }
+              if ($start -ge 0 -and $lines[$i] -match "^##\s+\[") {
+                $end = $i
+                break
+              }
+            }
+            if ($start -ge 0) {
+              ($lines[$start..($end - 1)] -join "`n").Trim() | Set-Content -LiteralPath $notesPath -Encoding utf8
+            }
+          }
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: dist/RELEASE_NOTES.md
+          generate_release_notes: true
+          files: |
+            dist/pureshot.exe
+            dist/pureshot.exe.sha256

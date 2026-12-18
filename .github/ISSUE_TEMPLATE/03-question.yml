@@ -1,0 +1,26 @@
+name: 💬 使用咨询与其他反馈
+description: 配置疑问、OCR 接入咨询或其他非 Bug / 非需求类反馈
+title: "[Question] "
+labels: ["question"]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提问前建议先查阅 [README 常见问题（FAQ）](https://github.com/Dec27-Lee/PureShot#常见问题faq)。**请勿粘贴 API Key 或个人隐私信息。**
+
+  - type: textarea
+    id: content
+    attributes:
+      label: 咨询或反馈内容
+      placeholder: 请简述你的问题、配置场景或建议（如涉及特定版本可顺手写明）
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已查阅 FAQ 并确认内容中不包含 API Key 或个人隐私
+          required: true

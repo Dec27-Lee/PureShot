@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 📖 常见问题（FAQ）与快捷键速查
+    url: https://github.com/Dec27-Lee/PureShot#常见问题faq
+    about: 提 Issue 前建议先查阅常见配置、权限隔离、快捷键与日志位置说明
+  - name: 📦 最新版本下载与更新日志（GitHub Releases）
+    url: https://github.com/Dec27-Lee/PureShot/releases
+    about: 请先确认问题是否已在最新版本中修复
