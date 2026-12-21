@@ -171,7 +171,7 @@ dependencies = [
 
 [[package]]
 name = "pureshot-app"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "png",
  "pureshot-capture",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "pureshot-capture"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "pureshot-core",
  "thiserror",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "pureshot-core"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "png",
  "thiserror",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "pureshot-ocr"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "pureshot-core",
  "rqrr",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "pureshot-platform"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "pureshot-core",
  "thiserror",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "pureshot-recorder"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "pureshot-core",
  "tracing",
@@ -234,14 +234,14 @@ dependencies = [
 
 [[package]]
 name = "pureshot-stitch"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "pureshot-core",
 ]
 
 [[package]]
 name = "pureshot-ui"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "pureshot-core",
 ]

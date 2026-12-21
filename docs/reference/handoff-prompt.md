@@ -4,21 +4,21 @@
 
 ```text
 项目：PureShot，纯净、轻量的 Windows 截图工具，Rust + Win32 原生，单文件 pureshot.exe。
-当前开发同步分支：temp/pureshot-dev-20261221；当前版本：0.5.1。
+当前开发同步分支：temp/pureshot-dev-20261221；当前版本：0.5.2。
 当前任务 ID：20261218-dec27lee-PFAVLFPM（飞书对齐与架构优化方案）。
 
 重要边界：
 - 当前完整 app 仅支持 Windows。macOS 只有纯共享 crate 和 CI Job 配置，没有 macOS 壳层、安装包或真机验收。
-- docs/tasks/INDEX.md 和 YYYYMM/ 下的具体任务文档仅原机本地保留，不会随 Git 分支同步。
-- 新电脑没有这些文件时，先根据本交接、正式文档和 Git 提交恢复上下文，不要假装已经读过原任务文档。
-- 需要完整轮次证据时，向原机负责人导出任务台账，再续上述原任务 ID，不要新建重复任务。
+- 当前 temp 分支已按负责人明确授权，额外跟踪 docs/tasks/INDEX.md 及其链接的两份顶层 Markdown 任务文档，可直接续接原任务。
+- 日志、探针、CSV 和实验 workspace 仍未推送；如需这些原始证据，再向原机负责人单独导出。
+- 上述任务文档例外仅限当前 temp 分支，不适用于 main/dev；合并前必须重新确认是否保留。
 
 先按顺序读：
 1. CLAUDE.md / AGENTS.md —— 同一份维护者上下文，两者必须保持同步。
 2. docs/README.md —— 文档路由。
 3. docs/design/architecture.md 和 docs/runtime/build-and-verify.md —— 当前架构与验证状态。
 4. docs/platform/win32-facts.md；改 macOS 调用前另读 macos-facts.md，模板不是实测结论。
-5. 若原机任务台账已经导出，再读 docs/tasks/INDEX.md 和命中的原任务文档。
+5. docs/tasks/INDEX.md 和命中的原任务文档；续接原任务 ID，不要新建重复任务。
 
 当前已完成：
 - PureShot 品牌与 crate 独立、pureshot-ui 共享层垂直切片、正式文档与纯 crate macOS CI Job 配置。
@@ -37,5 +37,5 @@
 - 提交前执行：cargo fmt --all -- --check、cargo clippy --workspace --all-targets -- -D warnings、cargo test --workspace。
 - 需要产物时执行 cargo build --release。跨目标 cargo check 不代替真实 macOS 编译、链接、测试、签名、公证或真机验收。
 
-Git 边界：本次 temp/pureshot-dev-20261221 的提交和推送已获负责人明确授权；之后新的提交、推送、合并、tag 或 Release 必须重新取得授权。
+Git 边界：当前 temp 分支的代码同步及本次任务文档交接提交、推送已获负责人明确授权；之后新的提交、推送、合并、tag 或 Release 必须重新取得授权。
 ```
