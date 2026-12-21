@@ -14,13 +14,13 @@ description: >-
 
 严格维护 7 个 crate 的单向依赖边界，不跨层耦合：
 
-- `crates/rustpin-core`：纯几何、颜色、像素缓冲与基础类型；**禁止引入 Win32 依赖**。
-- `crates/rustpin-platform`：Win32 系统集成（托盘、全局热键、剪贴板、单实例锁、内存修剪）。
-- `crates/rustpin-capture`：DXGI / GDI 截屏与 DWM / UIA 窗口探测。
-- `crates/rustpin-ocr`：多引擎 OCR（本地直连 / Windows 原生 / PaddleOCR / 多协议 AI 视觉）与翻译抽象。
-- `crates/rustpin-stitch`：长截图拼接算法。
-- `crates/rustpin-recorder`：原生 MP4 / GIF 录屏编码。
-- `crates/rustpin-app`：主事件循环、UI 渲染、标注画布、配置持久化与在线更新。
+- `crates/pureshot-core`：纯几何、颜色、像素缓冲与基础类型；**禁止引入 Win32 依赖**。
+- `crates/pureshot-platform`：Win32 系统集成（托盘、全局热键、剪贴板、单实例锁、内存修剪）。
+- `crates/pureshot-capture`：DXGI / GDI 截屏与 DWM / UIA 窗口探测。
+- `crates/pureshot-ocr`：多引擎 OCR（本地直连 / Windows 原生 / PaddleOCR / 多协议 AI 视觉）与翻译抽象。
+- `crates/pureshot-stitch`：长截图拼接算法。
+- `crates/pureshot-recorder`：原生 MP4 / GIF 录屏编码。
+- `crates/pureshot-app`：主事件循环、UI 渲染、标注画布、配置持久化与在线更新。
 
 ### 轻量单文件约束
 

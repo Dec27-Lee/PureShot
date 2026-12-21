@@ -1,27 +1,29 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/rustpin-core",
-    "crates/rustpin-platform",
-    "crates/rustpin-capture",
-    "crates/rustpin-ocr",
-    "crates/rustpin-stitch",
-    "crates/rustpin-recorder",
-    "crates/rustpin-app",
+    "crates/pureshot-core",
+    "crates/pureshot-ui",
+    "crates/pureshot-platform",
+    "crates/pureshot-capture",
+    "crates/pureshot-ocr",
+    "crates/pureshot-stitch",
+    "crates/pureshot-recorder",
+    "crates/pureshot-app",
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-rustpin-core = { path = "crates/rustpin-core" }
-rustpin-platform = { path = "crates/rustpin-platform" }
-rustpin-capture = { path = "crates/rustpin-capture" }
-rustpin-ocr = { path = "crates/rustpin-ocr" }
-rustpin-stitch = { path = "crates/rustpin-stitch" }
-rustpin-recorder = { path = "crates/rustpin-recorder" }
+pureshot-core = { path = "crates/pureshot-core" }
+pureshot-ui = { path = "crates/pureshot-ui" }
+pureshot-platform = { path = "crates/pureshot-platform" }
+pureshot-capture = { path = "crates/pureshot-capture" }
+pureshot-ocr = { path = "crates/pureshot-ocr" }
+pureshot-stitch = { path = "crates/pureshot-stitch" }
+pureshot-recorder = { path = "crates/pureshot-recorder" }
 png = "0.18"
 rqrr = { version = "0.9", default-features = false }
 thiserror = "2"
@@ -48,8 +50,8 @@ opt-level = 3
 [profile.release.package.miniz_oxide]
 opt-level = 3
 
-[profile.release.package.rustpin-stitch]
+[profile.release.package.pureshot-stitch]
 opt-level = 3
 
-[profile.release.package.rustpin-recorder]
+[profile.release.package.pureshot-recorder]
 opt-level = 3

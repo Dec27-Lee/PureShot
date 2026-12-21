@@ -170,6 +170,83 @@ dependencies = [
 ]
 
 [[package]]
+name = "pureshot-app"
+version = "0.5.1"
+dependencies = [
+ "png",
+ "pureshot-capture",
+ "pureshot-core",
+ "pureshot-ocr",
+ "pureshot-platform",
+ "pureshot-recorder",
+ "pureshot-stitch",
+ "pureshot-ui",
+ "tracing",
+ "windows",
+]
+
+[[package]]
+name = "pureshot-capture"
+version = "0.5.1"
+dependencies = [
+ "pureshot-core",
+ "thiserror",
+ "tracing",
+ "windows",
+]
+
+[[package]]
+name = "pureshot-core"
+version = "0.5.1"
+dependencies = [
+ "png",
+ "thiserror",
+]
+
+[[package]]
+name = "pureshot-ocr"
+version = "0.5.1"
+dependencies = [
+ "pureshot-core",
+ "rqrr",
+ "thiserror",
+ "windows",
+]
+
+[[package]]
+name = "pureshot-platform"
+version = "0.5.1"
+dependencies = [
+ "pureshot-core",
+ "thiserror",
+ "tracing",
+ "windows",
+]
+
+[[package]]
+name = "pureshot-recorder"
+version = "0.5.1"
+dependencies = [
+ "pureshot-core",
+ "tracing",
+ "windows",
+]
+
+[[package]]
+name = "pureshot-stitch"
+version = "0.5.1"
+dependencies = [
+ "pureshot-core",
+]
+
+[[package]]
+name = "pureshot-ui"
+version = "0.5.1"
+dependencies = [
+ "pureshot-core",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -186,75 +263,6 @@ checksum = "f2260da7f69877ba68c49a0c2d9946829848236c708dd40d2a6baf8c868ee887"
 dependencies = [
  "g2p",
  "lru",
-]
-
-[[package]]
-name = "rustpin-app"
-version = "0.5.0"
-dependencies = [
- "png",
- "rustpin-capture",
- "rustpin-core",
- "rustpin-ocr",
- "rustpin-platform",
- "rustpin-recorder",
- "rustpin-stitch",
- "tracing",
- "windows",
-]
-
-[[package]]
-name = "rustpin-capture"
-version = "0.5.0"
-dependencies = [
- "rustpin-core",
- "thiserror",
- "tracing",
- "windows",
-]
-
-[[package]]
-name = "rustpin-core"
-version = "0.5.0"
-dependencies = [
- "png",
- "thiserror",
-]
-
-[[package]]
-name = "rustpin-ocr"
-version = "0.5.0"
-dependencies = [
- "rqrr",
- "rustpin-core",
- "thiserror",
- "windows",
-]
-
-[[package]]
-name = "rustpin-platform"
-version = "0.5.0"
-dependencies = [
- "rustpin-core",
- "thiserror",
- "tracing",
- "windows",
-]
-
-[[package]]
-name = "rustpin-recorder"
-version = "0.5.0"
-dependencies = [
- "rustpin-core",
- "tracing",
- "windows",
-]
-
-[[package]]
-name = "rustpin-stitch"
-version = "0.5.0"
-dependencies = [
- "rustpin-core",
 ]
 
 [[package]]

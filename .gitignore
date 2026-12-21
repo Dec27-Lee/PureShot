@@ -20,3 +20,7 @@ desktop.ini
 
 # 本地临时文件（探针工程/基准数据/脚本）
 .temp/
+
+# 任务台账：只提交规则说明，INDEX 与具体任务文档仅本地保留
+docs/tasks/*
+!docs/tasks/README.md

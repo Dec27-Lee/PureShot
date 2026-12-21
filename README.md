@@ -13,8 +13,6 @@
 
 <br />
 
-<img src="docs/media/demo.gif" alt="PureShot 截图、标注与贴图演示" width="900" />
-
 <sub>截图、标注、贴图、OCR、长截图与录屏，一套工具完成。</sub>
 
 </div>
@@ -56,6 +54,9 @@ PureShot 是一款面向 Windows 的桌面截图工具。按下快捷键即可�
 ### 2. 标注图片
 
 框选完成后，工具栏会出现在选区下方。选择矩形、箭头、画笔、文字、序号或马赛克等工具，直接在截图上绘制；按 **`Ctrl+Z` / `Ctrl+Y`** 撤销或重做，完成后复制、保存或贴图。
+
+- 绘制尚未结束时按 **`Ctrl+S` / `Ctrl+C`**，会先完成当前有效草稿再导出，不把绘制辅助线带入成品。
+- 马赛克和模糊只使用选区内像素计算，选区外内容不会影响边缘结果。
 
 - **`M`**：显示像素标尺，方便对齐和测量。
 - **`Shift+2 / 3`**：切换折线 / 箭头工具。
@@ -131,12 +132,20 @@ PureShot 是一款面向 Windows 的桌面截图工具。按下快捷键即可�
 如果你希望从源码构建，需要 Windows 10 / 11、Rust 工具链和 Visual Studio C++ 桌面开发组件：
 
 ```powershell
-cargo run -p rustpin-app
+cargo run -p pureshot-app
 cargo test --workspace
 cargo build --release
 ```
 
-更多开发约定请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
+更多开发约定请阅读 [CLAUDE.md](CLAUDE.md)。
+
+---
+
+## 文档
+
+- [docs/README.md](docs/README.md)：文档索引与按任务选择入口
+- [CLAUDE.md](CLAUDE.md)：维护者规范、硬规则、版本与发版流程
+- [CHANGELOG.md](CHANGELOG.md)：版本变化
 
 ---
 
