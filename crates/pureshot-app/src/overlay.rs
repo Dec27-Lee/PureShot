@@ -13,6 +13,7 @@ use pureshot_platform::{
     collect_window_elements, read_clipboard_content, write_text_to_clipboard, ClipboardContent,
     SnapWindow,
 };
+use tracing::warn;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -56,6 +57,7 @@ use crate::text::FontSet;
 pub const WM_CAPTURE_DONE: u32 = WM_USER + 201;
 const WM_SNAP_READY: u32 = WM_USER + 202;
 const WM_QR_READY: u32 = WM_USER + 207;
+const WM_AUTO_MASK_READY: u32 = WM_USER + 208;
 const HOTKEY_ESC_OVERLAY: i32 = 0x5100;
 
 const OVERLAY_CLASS: PCWSTR = w!("PureShot.OverlayWindow");
@@ -122,6 +124,8 @@ impl Drop for BackBuffer {
 }
 
 type PendingQrResult = Arc<Mutex<Option<(u64, Vec<QrDetection>)>>>;
+/// 一键打码后台识别结果：发起时的选区 + 已合并的全局打码矩形；`Err` 携带可读失败原因。
+type PendingAutoMask = Arc<Mutex<Option<(PhysicalRect, Result<Vec<PhysicalRect>, String>)>>>;
 
 struct SharedState {
     controller: HWND,
@@ -137,6 +141,7 @@ struct SharedState {
     pending_elements: Arc<Mutex<Option<Vec<Vec<PhysicalRect>>>>>,
     qr_epoch: u64,
     pending_qr: PendingQrResult,
+    pending_auto_mask: PendingAutoMask,
 }
 
 pub struct PinViewport {
@@ -293,6 +298,107 @@ impl SharedState {
             }
         });
     }
+
+    /// 一键打码：消费样式条点击留下的请求，在后台线程用选区原始截图帧做本地 OCR + 二维码识别。
+    ///
+    /// `session.snapshot` 是合成前的原始像素，因此不会把已有标注当成敏感信息再次打码；
+    /// 贴图窗口的帧已包含既有标注，不参与一键打码。识别结果通过 `WM_AUTO_MASK_READY` 回填。
+    fn schedule_auto_mask(&mut self) {
+        let Some(selection) = self.session.take_auto_mask_request() else {
+            return;
+        };
+        warn!("auto mask requested: selection={selection:?}");
+        if self.session.quick_copy_mode || self.pin_viewport.is_some() || self.windows.is_empty() {
+            self.session.fail_auto_mask();
+            crate::toast::show_pill_toast(auto_mask_toast_text(None));
+            return;
+        }
+        let Some(cropped) = self.session.snapshot.crop_global(selection) else {
+            self.session.fail_auto_mask();
+            crate::toast::show_pill_toast(auto_mask_toast_text(None));
+            return;
+        };
+        // 局部坐标以实际裁剪帧为原点（通常等于选区，越界裁剪时以裁剪结果为准）。
+        let origin = cropped.bounds;
+        let pending = Arc::clone(&self.pending_auto_mask);
+        let cancel = Arc::clone(&self.snap_cancel);
+        let notify_raw = self.windows[0].0 as isize;
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                recognize_sensitive_regions(&cropped)
+                    .map(|local| crate::session::merge_auto_mask_rects(&local, origin))
+            }))
+            .unwrap_or_else(|_| Err("识别线程异常".into()));
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            match &result {
+                Ok(rects) => warn!("auto mask recognized: {} rects", rects.len()),
+                Err(reason) => warn!("auto mask recognize failed: {reason}"),
+            }
+            if let Ok(mut guard) = pending.lock() {
+                *guard = Some((selection, result));
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(notify_raw as *mut _),
+                    WM_AUTO_MASK_READY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+}
+
+/// 本地敏感信息识别：Windows 原生离线 OCR（系统语言 + 英文双引擎）＋二维码解码。
+///
+/// 全程不联网。中文引擎对中文上下文更稳，英文引擎对数字/邮箱识别更准，两者结果合并去重；
+/// 引擎不可用或识别出错时返回可读原因，二维码没有结果只代表画面里没有二维码。
+fn recognize_sensitive_regions(frame: &CapturedFrame) -> Result<Vec<PhysicalRect>, String> {
+    let mut rects: Vec<PhysicalRect> = Vec::new();
+    let mut any_engine = false;
+    let mut last_error: Option<String> = None;
+    for tag in [None, Some("en-US")] {
+        let engine = pureshot_ocr::WindowsOcrEngine::new(pureshot_ocr::WindowsOcrConfig {
+            language_tag: tag.map(ToOwned::to_owned),
+        });
+        if !pureshot_ocr::OcrEngine::is_available(&engine) {
+            continue;
+        }
+        any_engine = true;
+        match pureshot_ocr::OcrEngine::recognize(&engine, frame) {
+            Ok(ocr) => rects.extend(
+                pureshot_ocr::detect_sensitive_text(&ocr)
+                    .into_iter()
+                    .map(|region| region.bounds),
+            ),
+            Err(err) => last_error = Some(format!("OCR 识别失败：{err}")),
+        }
+    }
+    if !any_engine {
+        return Err("系统 OCR 不可用，请安装系统 OCR 语言包".into());
+    }
+    if rects.is_empty() {
+        if let Some(err) = last_error {
+            return Err(err);
+        }
+    }
+    rects.extend(
+        pureshot_ocr::decode_qr_bgra_with_bounds(&frame.bgra, frame.width(), frame.height())
+            .into_iter()
+            .map(|(_, bounds)| bounds),
+    );
+    Ok(rects)
+}
+
+/// 一键打码结果文案：成功按合并后的打码区数量计数，无命中与失败分别提示。
+fn auto_mask_toast_text(added: Option<usize>) -> String {
+    match added {
+        Some(0) => "未识别到敏感信息".into(),
+        Some(count) => format!("已隐藏 {count} 处敏感信息"),
+        None => "识别失败，请重试".into(),
+    }
 }
 
 struct WindowCtx {
@@ -341,6 +447,8 @@ pub struct OverlayOptions {
     pub initial_selection: Option<PhysicalRect>,
     pub annotation_prefs: AnnotationPrefs,
     pub pin_viewport: Option<PinViewport>,
+    /// 本次截图「翻译」的初始目标语言（来自设置，工具栏语言下拉可改）。
+    pub translate_target_lang: String,
     /// 选区完成后直接打开翻译窗口（全局翻译快捷键使用）。
     pub auto_translate: bool,
 }
@@ -396,6 +504,7 @@ impl ActiveOverlay {
             options.last_selection,
         );
         session.quick_copy_mode = options.quick_copy_mode;
+        session.translate_target_lang = options.translate_target_lang;
         session.apply_annotation_prefs(&options.annotation_prefs);
         if let Some(sel) = options.initial_selection {
             session.selection = Some(sel);
@@ -421,6 +530,7 @@ impl ActiveOverlay {
             pending_elements: Arc::clone(&pending_elements),
             qr_epoch: 0,
             pending_qr: Arc::new(Mutex::new(None)),
+            pending_auto_mask: Arc::new(Mutex::new(None)),
         }));
 
         let mut ctx_vec = Vec::with_capacity(monitors.len());
@@ -649,6 +759,37 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_AUTO_MASK_READY => {
+            let mut state = ctx.shared.borrow_mut();
+            let ready = state
+                .pending_auto_mask
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            if let Some((selection, result)) = ready {
+                if state.session.selection == Some(selection) {
+                    let toast = match result {
+                        Ok(rects) => {
+                            let added = state.session.finish_auto_mask(&rects);
+                            warn!("auto mask applied: {added} rects");
+                            auto_mask_toast_text(Some(added))
+                        }
+                        Err(reason) => {
+                            state.session.fail_auto_mask();
+                            warn!("auto mask failed: {reason}");
+                            format!("识别失败：{reason}")
+                        }
+                    };
+                    crate::toast::show_pill_toast(toast);
+                } else {
+                    // 识别期间选区已改变，局部坐标失效，丢弃结果并恢复按钮状态。
+                    warn!("auto mask dropped: selection changed");
+                    state.session.fail_auto_mask();
+                }
+                state.invalidate_all();
+            }
+            LRESULT(0)
+        }
         WM_PAINT => {
             let (was_self, force_full, dirty_rects, full_redraw) = {
                 let mut shared = ctx.shared.borrow_mut();
@@ -784,6 +925,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                     PolylineHit::Vertex(_) | PolylineHit::CurveControl(_) => IDC_HAND,
                     PolylineHit::Segment => IDC_SIZEALL,
                 }
+            } else if shared.session.label_drag_hover_at(gp) {
+                // 标签工具下悬停在已有标签上：提示可整组拖拽，而不是新建十字。
+                IDC_SIZEALL
             } else if shared.session.canvas.active_tool == Some(ToolKind::Text)
                 && shared.session.hit_test(gp) == HitTarget::Inside
             {
@@ -850,6 +994,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     SetCapture(hwnd);
                 }
                 shared.session.trigger_style_action(action, pt);
+                shared.schedule_auto_mask();
                 shared.invalidate_all();
                 return LRESULT(0);
             }
@@ -908,7 +1053,8 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             if shared.auto_translate && matches!(prev_drag, DragMode::Creating { .. }) {
                 if let Some(rect) = shared.session.selection.filter(|rect| !rect.is_empty()) {
-                    shared.finish(CaptureOutcome::TranslateImage(rect));
+                    let lang = shared.session.translate_target_lang.clone();
+                    shared.finish(CaptureOutcome::TranslateImage(rect, lang));
                     return LRESULT(0);
                 }
             }
@@ -978,8 +1124,13 @@ unsafe extern "system" fn overlay_wnd_proc(
             let mb = shared.session.monitors[ctx.monitor_index].bounds;
             let ime_pos = if let Some(edit) = &shared.session.canvas.editing_text {
                 Some(POINT {
-                    x: edit.pos.x - mb.x,
-                    y: edit.pos.y - mb.y + edit.font_size as i32 + 4,
+                    x: edit.pos().x - mb.x,
+                    y: edit.pos().y - mb.y + edit.font_size() as i32 + 4,
+                })
+            } else if let Some(edit) = &shared.session.canvas.label_edit {
+                Some(POINT {
+                    x: edit.dot().x - mb.x + 18,
+                    y: edit.dot().y - mb.y + edit.font_px() as i32 + 20,
                 })
             } else if shared.session.canvas.editing_watermark {
                 shared.session.style_bar_layout().and_then(|bar| {
@@ -1376,7 +1527,7 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
             }
         }
         x if x == b'2' as u16 && shift_down && !ctrl_down && shared.session.selection.is_some() => {
-            shared.session.select_arrow_group_tool(ToolKind::Polyline);
+            shared.session.select_arrow_group_tool(ToolKind::Line);
             shared.invalidate_all();
         }
         x if x == b'3' as u16 && shift_down && !ctrl_down && shared.session.selection.is_some() => {
@@ -1455,6 +1606,11 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
         }
         x if x == b'S' as u16 && ctrl_down => {
             if let Some(outcome) = shared.session.confirm_save() {
+                shared.finish(outcome);
+            }
+        }
+        x if x == b'E' as u16 && ctrl_down => {
+            if let Some(outcome) = shared.session.confirm_edit_image() {
                 shared.finish(outcome);
             }
         }
@@ -1633,6 +1789,7 @@ mod tests {
             pending_elements: Arc::new(Mutex::new(None)),
             qr_epoch: 0,
             pending_qr: Arc::new(Mutex::new(None)),
+            pending_auto_mask: Arc::new(Mutex::new(None)),
         };
 
         let start = state.session.cursor;
@@ -1673,5 +1830,269 @@ mod tests {
             assert!(color.g < 200, "missing pen stroke at {point:?}");
         }
         assert_eq!(exported.bgra[exported.bgra.len() - 4..], marker);
+    }
+
+    #[test]
+    fn auto_mask_toast_text_reports_count_empty_and_failure() {
+        assert_eq!(
+            auto_mask_toast_text(Some(3)),
+            "已隐藏 3 处敏感信息".to_string()
+        );
+        assert_eq!(
+            auto_mask_toast_text(Some(0)),
+            "未识别到敏感信息".to_string()
+        );
+        assert_eq!(auto_mask_toast_text(None), "识别失败，请重试".to_string());
+    }
+
+    /// 端到端探针：渲染一行手机号，确认系统 OCR + 敏感信息规则能产生打码区。
+    /// 依赖本机 Windows OCR 语言包；没有语言包时跳过，不把环境缺失当成代码失败。
+    #[test]
+    fn auto_mask_recognizes_rendered_phone_number() {
+        let (w, h) = (640u32, 160u32);
+        let mut bgra = vec![0xFFu8; (w * h * 4) as usize];
+        let text = "13800138000";
+        let (mask, mw, mh) = crate::text::rasterize_text_mask(text, 48, false, false, false)
+            .expect("text mask should rasterize");
+        let ox = 40i32;
+        let oy = 48i32;
+        for y in 0..mh {
+            for x in 0..mw {
+                let a = mask[y * mw + x] as u32;
+                if a == 0 {
+                    continue;
+                }
+                let px = ox + x as i32;
+                let py = oy + y as i32;
+                if px < 0 || py < 0 || px >= w as i32 || py >= h as i32 {
+                    continue;
+                }
+                let off = ((py as u32 * w + px as u32) * 4) as usize;
+                for c in 0..3 {
+                    let dst = bgra[off + c] as u32;
+                    bgra[off + c] = ((dst * (255 - a) + 17 * a) / 255) as u8;
+                }
+            }
+        }
+        let frame = CapturedFrame::new(PhysicalRect::new(0, 0, w, h), bgra).unwrap();
+        let rects = match recognize_sensitive_regions(&frame) {
+            Ok(rects) => rects,
+            Err(reason) => {
+                eprintln!("跳过：{reason}");
+                return;
+            }
+        };
+        eprintln!("识别到 {} 个候选区域: {rects:?}", rects.len());
+        assert!(!rects.is_empty(), "渲染的 11 位手机号应被识别为敏感信息");
+    }
+
+    /// 整链探针：裁剪选区 → 识别 → 局部坐标合并回全局 → 批量打码 → 渲染生效。
+    #[test]
+    fn auto_mask_end_to_end_crop_recognize_merge_and_paint() {
+        let (w, h) = (1280u32, 800u32);
+        let mut bgra = vec![0xFFu8; (w * h * 4) as usize];
+        let text = "138 0013 8000";
+        let (mask, mw, mh) = crate::text::rasterize_text_mask(text, 40, false, false, false)
+            .expect("text mask should rasterize");
+        let (ox, oy) = (420i32, 320i32);
+        for y in 0..mh {
+            for x in 0..mw {
+                let a = mask[y * mw + x] as u32;
+                if a == 0 {
+                    continue;
+                }
+                let px = ox + x as i32;
+                let py = oy + y as i32;
+                if px < 0 || py < 0 || px >= w as i32 || py >= h as i32 {
+                    continue;
+                }
+                let off = ((py as u32 * w + px as u32) * 4) as usize;
+                for c in 0..3 {
+                    let dst = bgra[off + c] as u32;
+                    bgra[off + c] = ((dst * (255 - a) + 17 * a) / 255) as u8;
+                }
+            }
+        }
+        let snapshot = CapturedFrame::new(PhysicalRect::new(0, 0, w, h), bgra).unwrap();
+        let selection = PhysicalRect::new(400, 280, 420, 140);
+        let cropped = snapshot.crop_global(selection).expect("crop selection");
+        let local = match recognize_sensitive_regions(&cropped) {
+            Ok(local) => local,
+            Err(reason) => {
+                eprintln!("跳过：{reason}");
+                return;
+            }
+        };
+        let merged = crate::session::merge_auto_mask_rects(&local, cropped.bounds);
+        assert!(!merged.is_empty(), "分组手机号应产生打码区");
+        for rect in &merged {
+            assert!(
+                selection.intersect(rect).is_some(),
+                "打码区必须落在选区内: {rect:?}"
+            );
+            assert!(
+                rect.intersect(&PhysicalRect::new(ox, oy, mw as u32, mh as u32))
+                    .is_some(),
+                "打码区必须覆盖文字: {rect:?}"
+            );
+        }
+
+        let mut canvas = crate::canvas::AnnotationCanvas::default();
+        assert_eq!(canvas.add_mosaic_rects(&merged), merged.len());
+        let mut pixels = snapshot.bgra.clone();
+        canvas.render_onto(
+            &mut pixels,
+            w as usize,
+            h as usize,
+            PhysicalPoint::new(0, 0),
+            None,
+            None,
+        );
+        assert!(
+            pixels != snapshot.bgra,
+            "一键打码必须改变选区像素（马赛克可见）"
+        );
+    }
+
+    /// 小字号页面文字是漏遮的主要来源：16px 手机号在整图 OCR 下也必须命中。
+    #[test]
+    fn auto_mask_recognizes_small_rendered_phone_number() {
+        let (w, h) = (1280u32, 800u32);
+        let mut bgra = vec![0xFFu8; (w * h * 4) as usize];
+        let (mask, mw, mh) =
+            crate::text::rasterize_text_mask("13800138000", 16, false, false, false)
+                .expect("text mask should rasterize");
+        let (ox, oy) = (500i32, 400i32);
+        for y in 0..mh {
+            for x in 0..mw {
+                let a = mask[y * mw + x] as u32;
+                if a == 0 {
+                    continue;
+                }
+                let px = ox + x as i32;
+                let py = oy + y as i32;
+                if px < 0 || py < 0 || px >= w as i32 || py >= h as i32 {
+                    continue;
+                }
+                let off = ((py as u32 * w + px as u32) * 4) as usize;
+                for c in 0..3 {
+                    let dst = bgra[off + c] as u32;
+                    bgra[off + c] = ((dst * (255 - a) + 17 * a) / 255) as u8;
+                }
+            }
+        }
+        let frame = CapturedFrame::new(PhysicalRect::new(0, 0, w, h), bgra).unwrap();
+        match recognize_sensitive_regions(&frame) {
+            Ok(rects) => {
+                eprintln!("16px 手机号识别到 {} 个候选区域: {rects:?}", rects.len());
+                assert!(!rects.is_empty(), "16px 手机号应被识别");
+            }
+            Err(reason) => eprintln!("跳过：{reason}"),
+        }
+    }
+
+    /// 诊断用：对指定截图 PNG 跑真实识别并打印命中区域。
+    ///
+    /// 额外按「引擎 × 放大倍率」分组打印，便于判断小字号是否只能靠放大读到。
+    #[test]
+    #[ignore = "diagnostic only"]
+    fn auto_mask_diagnostic_on_screenshot() {
+        use pureshot_ocr::{OcrEngine, WindowsOcrConfig, WindowsOcrEngine};
+
+        fn upscale(src: &[u8], w: u32, h: u32, factor: u32) -> (Vec<u8>, u32, u32) {
+            let dw = w * factor;
+            let dh = h * factor;
+            let mut dst = vec![0u8; (dw * dh * 4) as usize];
+            let sw = w as usize;
+            let inv = 1.0 / factor as f32;
+            for y in 0..dh as usize {
+                let sy = ((y as f32 + 0.5) * inv - 0.5).max(0.0);
+                let y0 = sy.floor() as usize;
+                let y1 = (y0 + 1).min(h as usize - 1);
+                let fy = sy - y0 as f32;
+                for x in 0..dw as usize {
+                    let sx = ((x as f32 + 0.5) * inv - 0.5).max(0.0);
+                    let x0 = sx.floor() as usize;
+                    let x1 = (x0 + 1).min(sw - 1);
+                    let fx = sx - x0 as f32;
+                    let p00 = (y0 * sw + x0) * 4;
+                    let p10 = (y0 * sw + x1) * 4;
+                    let p01 = (y1 * sw + x0) * 4;
+                    let p11 = (y1 * sw + x1) * 4;
+                    let off = (y * dw as usize + x) * 4;
+                    for c in 0..3 {
+                        let top = src[p00 + c] as f32 * (1.0 - fx) + src[p10 + c] as f32 * fx;
+                        let bottom = src[p01 + c] as f32 * (1.0 - fx) + src[p11 + c] as f32 * fx;
+                        dst[off + c] = (top * (1.0 - fy) + bottom * fy).round() as u8;
+                    }
+                    dst[off + 3] = 255;
+                }
+            }
+            (dst, dw, dh)
+        }
+
+        let path =
+            std::env::var("PURESHOT_DIAG_PNG").unwrap_or_else(|_| String::from("diagnostic.png"));
+        let bytes = std::fs::read(&path).expect("read png");
+        let frame =
+            CapturedFrame::decode_png(PhysicalPoint::new(0, 0), &bytes).expect("decode png");
+        match recognize_sensitive_regions(&frame) {
+            Ok(rects) => {
+                eprintln!("pipeline hits = {}", rects.len());
+                for rect in &rects {
+                    eprintln!("HIT {rect:?}");
+                }
+            }
+            Err(reason) => eprintln!("pipeline failed: {reason}"),
+        }
+        for tag in [None, Some("en-US")] {
+            let engine = WindowsOcrEngine::new(WindowsOcrConfig {
+                language_tag: tag.map(ToOwned::to_owned),
+            });
+            if !engine.is_available() {
+                eprintln!("== {:?}: unavailable ==", tag);
+                continue;
+            }
+            for factor in [1u32, 2, 3] {
+                let (bgra, w, h) = if factor == 1 {
+                    (frame.bgra.clone(), frame.width(), frame.height())
+                } else {
+                    upscale(&frame.bgra, frame.width(), frame.height(), factor)
+                };
+                let Ok(big) = CapturedFrame::new(PhysicalRect::new(0, 0, w, h), bgra) else {
+                    continue;
+                };
+                let Ok(ocr) = engine.recognize(&big) else {
+                    continue;
+                };
+                let hits = pureshot_ocr::detect_sensitive_text(&ocr);
+                eprintln!(
+                    "== {:?} x{factor}: {} lines, {} hits ==",
+                    tag,
+                    ocr.lines.len(),
+                    hits.len()
+                );
+                for hit in &hits {
+                    let r = hit.bounds;
+                    eprintln!(
+                        "  {:?} ({},{}) {}x{}",
+                        hit.kind,
+                        r.x / factor as i32,
+                        r.y / factor as i32,
+                        r.width / factor,
+                        r.height / factor
+                    );
+                }
+                if factor == 1 {
+                    for (i, line) in ocr.lines.iter().enumerate() {
+                        let digits = line.text.chars().filter(|c| c.is_ascii_digit()).count();
+                        let lower = line.text.to_ascii_lowercase();
+                        if digits >= 6 || line.text.contains('@') || lower.contains("example") {
+                            eprintln!("  LINE[{i}] {:?}", line.text);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

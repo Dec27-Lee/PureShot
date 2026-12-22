@@ -11,15 +11,15 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use pureshot_core::{PhysicalPoint, PhysicalRect};
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
     VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, GetCursorPos, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
+    MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 pub(super) const RIPPLE_LIFETIME_MS: u64 = 480;
@@ -59,16 +59,24 @@ impl KeyBubble {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct HudCursor {
+    pub(super) x: f32,
+    pub(super) y: f32,
+}
+
 /// 供渲染器消费的一帧不可变 HUD 快照（脱锁渲染，零阻塞钩子与编码线程）。
 #[derive(Debug, Clone, Default)]
 pub(super) struct HudSnapshot {
     pub(super) ripples: Vec<ClickRipple>,
     pub(super) keys: Vec<KeyBubble>,
+    /// 选区内的光标坐标（相对选区左上角）；鼠标高亮关闭或光标在选区外时为 `None`。
+    pub(super) cursor: Option<HudCursor>,
 }
 
 impl HudSnapshot {
     pub(super) fn is_empty(&self) -> bool {
-        self.ripples.is_empty() && self.keys.is_empty()
+        self.ripples.is_empty() && self.keys.is_empty() && self.cursor.is_none()
     }
 }
 
@@ -79,6 +87,8 @@ struct InputHudInner {
     pending_solo_modifier: Option<u16>,
     ripples: Vec<ClickRipple>,
     keys: VecDeque<KeyBubble>,
+    cursor: PhysicalPoint,
+    cursor_valid: bool,
 }
 
 impl InputHudInner {
@@ -90,6 +100,8 @@ impl InputHudInner {
             pending_solo_modifier: None,
             ripples: Vec::with_capacity(8),
             keys: VecDeque::with_capacity(MAX_VISIBLE_KEYS + 1),
+            cursor: PhysicalPoint::new(0, 0),
+            cursor_valid: false,
         }
     }
 
@@ -199,11 +211,44 @@ impl InputHudInner {
             created: now,
         });
     }
+
+    fn update_cursor(&mut self, pt: PhysicalPoint) {
+        self.cursor = pt;
+        self.cursor_valid = true;
+    }
+
+    /// 仅当光标位于选区内部、且不在工具栏/弹层矩形上时返回相对坐标。
+    fn cursor_relative(&self) -> Option<HudCursor> {
+        if !self.cursor_valid {
+            return None;
+        }
+        let pt = self.cursor;
+        if !self.rect.contains(pt) {
+            return None;
+        }
+        if self
+            .excluded_rects
+            .iter()
+            .any(|ex| !ex.is_empty() && ex.contains(pt))
+        {
+            return None;
+        }
+        cursor_relative_to(self.rect, pt)
+    }
+}
+
+/// 将屏幕绝对坐标投影为选区局部坐标；选区外返回 `None`（鼠标高亮不绘制）。
+pub(super) fn cursor_relative_to(rect: PhysicalRect, pt: PhysicalPoint) -> Option<HudCursor> {
+    rect.contains(pt).then(|| HudCursor {
+        x: (pt.x - rect.x) as f32,
+        y: (pt.y - rect.y) as f32,
+    })
 }
 
 /// 线程安全的键鼠 HUD 共享总线，连接低级钩子、实时屏幕浮窗与后台录制线程。
 pub(super) struct InputHudShared {
     enabled: AtomicBool,
+    mouse_highlight: AtomicBool,
     inner: Mutex<InputHudInner>,
 }
 
@@ -211,6 +256,7 @@ impl InputHudShared {
     pub(super) fn new(rect: PhysicalRect, enabled: bool) -> Arc<Self> {
         Arc::new(Self {
             enabled: AtomicBool::new(enabled),
+            mouse_highlight: AtomicBool::new(false),
             inner: Mutex::new(InputHudInner::new(rect)),
         })
     }
@@ -224,6 +270,34 @@ impl InputHudShared {
 
     pub(super) fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// 鼠标高亮独立于键鼠提示开关：任一开启都需要低级鼠标钩子与 HUD 浮窗保持活跃。
+    pub(super) fn set_mouse_highlight(&self, enabled: bool) {
+        self.mouse_highlight.store(enabled, Ordering::Relaxed);
+        if enabled {
+            // 两个开关都关闭期间鼠标移动不会被记录，重新开启时以系统光标位置重新对齐。
+            if let Ok(mut inner) = self.inner.try_lock() {
+                if let Some(pt) = cursor_position() {
+                    inner.update_cursor(pt);
+                }
+            }
+        }
+    }
+
+    pub(super) fn mouse_highlight_enabled(&self) -> bool {
+        self.mouse_highlight.load(Ordering::Relaxed)
+    }
+
+    /// 键鼠提示或鼠标高亮任一开启时，需要采集/渲染 HUD。
+    pub(super) fn is_active(&self) -> bool {
+        self.is_enabled() || self.mouse_highlight_enabled()
+    }
+
+    pub(super) fn update_cursor(&self, pt: PhysicalPoint) {
+        if let Ok(mut inner) = self.inner.try_lock() {
+            inner.update_cursor(pt);
+        }
     }
 
     pub(super) fn reset(&self) {
@@ -240,16 +314,33 @@ impl InputHudShared {
     }
 
     pub(super) fn snapshot(&self, now: Instant) -> HudSnapshot {
-        if !self.is_enabled() {
+        let input_hud = self.is_enabled();
+        let mouse_highlight = self.mouse_highlight_enabled();
+        if !input_hud && !mouse_highlight {
             return HudSnapshot::default();
         }
         let Ok(mut inner) = self.inner.lock() else {
             return HudSnapshot::default();
         };
-        inner.prune_expired(now);
+        if input_hud {
+            inner.prune_expired(now);
+        }
         HudSnapshot {
-            ripples: inner.ripples.clone(),
-            keys: inner.keys.iter().cloned().collect(),
+            ripples: if input_hud {
+                inner.ripples.clone()
+            } else {
+                Vec::new()
+            },
+            keys: if input_hud {
+                inner.keys.iter().cloned().collect()
+            } else {
+                Vec::new()
+            },
+            cursor: if mouse_highlight {
+                inner.cursor_relative()
+            } else {
+                None
+            },
         }
     }
 
@@ -319,6 +410,12 @@ impl Drop for LowLevelInputHook {
     }
 }
 
+fn cursor_position() -> Option<PhysicalPoint> {
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt).ok()? };
+    Some(PhysicalPoint::new(pt.x, pt.y))
+}
+
 fn with_active_hud(f: impl FnOnce(&Arc<InputHudShared>)) {
     let Some(slot) = ACTIVE_HUD_SINK.get() else {
         return;
@@ -328,7 +425,7 @@ fn with_active_hud(f: impl FnOnce(&Arc<InputHudShared>)) {
         .ok()
         .and_then(|guard| guard.as_ref().and_then(Weak::upgrade));
     if let Some(s) = shared {
-        if s.is_enabled() {
+        if s.is_active() {
             f(&s);
         }
     }
@@ -341,6 +438,9 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
             let vk = kb.vkCode as u16;
             with_active_hud(|shared| {
+                if !shared.is_enabled() {
+                    return;
+                }
                 if let Ok(mut inner) = shared.inner.try_lock() {
                     let now = Instant::now();
                     if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
@@ -358,20 +458,29 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
 
 unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam.0 != 0 {
-        let button = match wparam.0 as u32 {
-            WM_LBUTTONDOWN => Some(ClickButton::Left),
-            WM_RBUTTONDOWN => Some(ClickButton::Right),
-            WM_MBUTTONDOWN => Some(ClickButton::Middle),
-            _ => None,
-        };
-        if let Some(btn) = button {
-            let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-            let pt = PhysicalPoint::new(ms.pt.x, ms.pt.y);
-            with_active_hud(|shared| {
-                if let Ok(mut inner) = shared.inner.try_lock() {
-                    inner.on_mouse_click(pt, btn, Instant::now());
-                }
-            });
+        let msg = wparam.0 as u32;
+        let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        let pt = PhysicalPoint::new(ms.pt.x, ms.pt.y);
+        if msg == WM_MOUSEMOVE {
+            // 鼠标高亮需要跟随光标；仅在 HUD 活跃时更新，避免空闲时无谓加锁。
+            with_active_hud(|shared| shared.update_cursor(pt));
+        } else {
+            let button = match msg {
+                WM_LBUTTONDOWN => Some(ClickButton::Left),
+                WM_RBUTTONDOWN => Some(ClickButton::Right),
+                WM_MBUTTONDOWN => Some(ClickButton::Middle),
+                _ => None,
+            };
+            if let Some(btn) = button {
+                with_active_hud(|shared| {
+                    if !shared.is_enabled() {
+                        return;
+                    }
+                    if let Ok(mut inner) = shared.inner.try_lock() {
+                        inner.on_mouse_click(pt, btn, Instant::now());
+                    }
+                });
+            }
         }
     }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
@@ -565,5 +674,49 @@ mod tests {
         assert_eq!(st.ripples[0].button, ClickButton::Right);
         assert_eq!(st.ripples[0].x, 160.0);
         assert_eq!(st.ripples[0].y, 140.0);
+    }
+
+    #[test]
+    fn cursor_is_projected_into_selection_rect_only() {
+        let rect = PhysicalRect::new(100, 100, 400, 300);
+        let inside = cursor_relative_to(rect, PhysicalPoint::new(150, 130)).unwrap();
+        assert_eq!((inside.x, inside.y), (50.0, 30.0));
+        assert_eq!(
+            cursor_relative_to(rect, PhysicalPoint::new(100, 100)).map(|c| (c.x, c.y)),
+            Some((0.0, 0.0))
+        );
+        assert_eq!(
+            cursor_relative_to(rect, PhysicalPoint::new(99, 130)),
+            None,
+            "选区左侧外不绘制"
+        );
+        assert_eq!(
+            cursor_relative_to(rect, PhysicalPoint::new(500, 130)),
+            None,
+            "选区右侧外不绘制"
+        );
+        assert_eq!(
+            cursor_relative_to(rect, PhysicalPoint::new(150, 400)),
+            None,
+            "选区下方外不绘制"
+        );
+    }
+
+    #[test]
+    fn mouse_highlight_alone_keeps_hud_bus_active_without_keys_or_ripples() {
+        let rect = PhysicalRect::new(0, 0, 400, 300);
+        let shared = InputHudShared::new(rect, false);
+        assert!(!shared.is_active());
+        shared.set_mouse_highlight(true);
+        assert!(shared.is_active(), "仅鼠标高亮开启时 HUD 总线仍需活跃");
+        assert!(!shared.is_enabled(), "键鼠提示开关语义不被高亮改写");
+
+        let snap = shared.snapshot(Instant::now());
+        assert!(snap.ripples.is_empty());
+        assert!(snap.keys.is_empty());
+
+        shared.set_mouse_highlight(false);
+        assert!(!shared.is_active());
+        assert!(shared.snapshot(Instant::now()).is_empty());
     }
 }

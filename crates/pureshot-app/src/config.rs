@@ -49,6 +49,7 @@ pub struct AnnotationPrefs {
     pub text_bold: bool,
     pub text_italic: bool,
     pub text_outline: bool,
+    pub label_font_pt: u32,
     pub step_format: StepFormat,
     pub step_size: u32,
     pub mosaic_mode: StrokeMode,
@@ -63,7 +64,7 @@ pub struct AnnotationPrefs {
     pub watermark_opacity: u8,
     pub watermark_angle: i32,
     pub watermark_spacing: u32,
-    pub arrow_group_polyline: bool,
+    pub arrow_group_tool: String,
     pub text_group_watermark: bool,
 }
 
@@ -82,6 +83,7 @@ impl Default for AnnotationPrefs {
             text_bold: true,
             text_italic: false,
             text_outline: true,
+            label_font_pt: 12,
             step_format: StepFormat::Arabic,
             step_size: 36,
             mosaic_mode: StrokeMode::Rect,
@@ -96,7 +98,7 @@ impl Default for AnnotationPrefs {
             watermark_opacity: 28,
             watermark_angle: -30,
             watermark_spacing: 90,
-            arrow_group_polyline: false,
+            arrow_group_tool: "arrow".into(),
             text_group_watermark: false,
         }
     }
@@ -182,6 +184,10 @@ pub struct AppConfig {
     pub record_fps: u32,
     /// 上次录屏选择的延迟秒数（0 / 1 / 2 / 3 / 5 / 10）。
     pub record_delay: u32,
+    /// 录屏时把录屏工具栏与选项弹层从录制画面中排除（需 Windows 10 2004+）。
+    pub record_hide_self: bool,
+    /// 录屏时绘制跟随光标的鼠标高亮环。
+    pub record_mouse_highlight: bool,
 }
 
 impl Default for AppConfig {
@@ -197,6 +203,8 @@ impl Default for AppConfig {
             record_format: "mp4".into(),
             record_fps: 30,
             record_delay: 3,
+            record_hide_self: true,
+            record_mouse_highlight: false,
             ocr_engine: "local".into(),
             ocr_fallback_windows: true,
             local_ocr_bridge: String::new(),
@@ -421,6 +429,8 @@ impl AppConfig {
         self.record_format = disk.record_format.clone();
         self.record_fps = disk.record_fps;
         self.record_delay = disk.record_delay;
+        self.record_hide_self = disk.record_hide_self;
+        self.record_mouse_highlight = disk.record_mouse_highlight;
     }
 
     /// 保存配置，但保留磁盘上由录屏浮窗独立写入的最新录屏偏好。
@@ -703,6 +713,11 @@ impl AppConfig {
         ));
         out.push_str(&format!("record_fps = {}\n", self.record_fps));
         out.push_str(&format!("record_delay = {}\n", self.record_delay));
+        out.push_str(&format!("record_hide_self = {}\n", self.record_hide_self));
+        out.push_str(&format!(
+            "record_mouse_highlight = {}\n",
+            self.record_mouse_highlight
+        ));
         out.push_str(&format!(
             "hotkey_capture = \"{}\"\n",
             escape_toml(&self.hotkey_capture)
@@ -776,6 +791,7 @@ impl AppConfig {
         out.push_str(&format!("anno_text_bold = {}\n", a.text_bold));
         out.push_str(&format!("anno_text_italic = {}\n", a.text_italic));
         out.push_str(&format!("anno_text_outline = {}\n", a.text_outline));
+        out.push_str(&format!("anno_label_font_pt = {}\n", a.label_font_pt));
         out.push_str(&format!(
             "anno_step_format = \"{}\"\n",
             step_format_key(a.step_format)
@@ -818,8 +834,8 @@ impl AppConfig {
             a.watermark_spacing
         ));
         out.push_str(&format!(
-            "anno_arrow_group_polyline = {}\n",
-            a.arrow_group_polyline
+            "anno_arrow_group_tool = \"{}\"\n",
+            escape_toml(&a.arrow_group_tool)
         ));
         out.push_str(&format!(
             "anno_text_group_watermark = {}\n",
@@ -890,6 +906,16 @@ impl AppConfig {
                         if matches!(n, 0 | 1 | 2 | 3 | 5 | 10) {
                             cfg.record_delay = n;
                         }
+                    }
+                }
+                "record_hide_self" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.record_hide_self = b;
+                    }
+                }
+                "record_mouse_highlight" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.record_mouse_highlight = b;
                     }
                 }
                 "save_dir" => cfg.save_dir = unescape_toml(val),
@@ -1114,6 +1140,11 @@ impl AppConfig {
                         cfg.annotation.text_outline = b;
                     }
                 }
+                "anno_label_font_pt" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.annotation.label_font_pt = n.clamp(8, 48);
+                    }
+                }
                 "anno_step_format" => {
                     cfg.annotation.step_format = parse_step_format(&unescape_toml(val));
                 }
@@ -1179,9 +1210,19 @@ impl AppConfig {
                         cfg.annotation.watermark_spacing = n.clamp(36, 240);
                     }
                 }
+                "anno_arrow_group_tool" => {
+                    let lang = unescape_toml(val);
+                    cfg.annotation.arrow_group_tool = match lang.as_str() {
+                        "line" => "line".into(),
+                        "polyline" => "polyline".into(),
+                        _ => "arrow".into(),
+                    };
+                }
+                // 旧配置兼容：布尔值表示上次是否选中折线。
                 "anno_arrow_group_polyline" => {
                     if let Ok(b) = val.parse::<bool>() {
-                        cfg.annotation.arrow_group_polyline = b;
+                        cfg.annotation.arrow_group_tool =
+                            if b { "polyline".into() } else { "arrow".into() };
                     }
                 }
                 "anno_text_group_watermark" => {
@@ -1650,6 +1691,8 @@ mod tests {
             record_format: "gif".into(),
             record_fps: 15,
             record_delay: 5,
+            record_hide_self: false,
+            record_mouse_highlight: true,
             ocr_engine: "ai".into(),
             ocr_fallback_windows: false,
             local_ocr_bridge: r"C:\Tools\ocr_bridge.exe".into(),
@@ -1715,6 +1758,7 @@ mod tests {
                 text_bold: false,
                 text_italic: true,
                 text_outline: false,
+                label_font_pt: 20,
                 step_format: StepFormat::Roman,
                 step_size: 48,
                 mosaic_mode: StrokeMode::Brush,
@@ -1729,7 +1773,7 @@ mod tests {
                 watermark_opacity: 42,
                 watermark_angle: -45,
                 watermark_spacing: 120,
-                arrow_group_polyline: true,
+                arrow_group_tool: "polyline".into(),
                 text_group_watermark: true,
             },
         };
@@ -1737,6 +1781,8 @@ mod tests {
         let parsed = AppConfig::from_toml_str(&toml);
         assert_eq!(cfg, parsed);
         assert_eq!(parsed.record_delay, 5);
+        assert!(!parsed.record_hide_self);
+        assert!(parsed.record_mouse_highlight);
 
         let defaults = AppConfig::from_toml_str("");
         assert!(defaults.notify_on_startup);
@@ -1819,11 +1865,38 @@ mod tests {
         );
     }
     #[test]
+    fn record_visibility_prefs_default_migrate_and_round_trip() {
+        let defaults = AppConfig::default();
+        assert!(defaults.record_hide_self);
+        assert!(!defaults.record_mouse_highlight);
+
+        // 旧配置没有这两个键时取默认值，不因缺省而关闭隐藏自身。
+        let legacy = AppConfig::from_toml_str(
+            "record_format = \"gif\"\nrecord_fps = 15\nrecord_delay = 5\n",
+        );
+        assert!(legacy.record_hide_self);
+        assert!(!legacy.record_mouse_highlight);
+
+        let parsed =
+            AppConfig::from_toml_str("record_hide_self = false\nrecord_mouse_highlight = true\n");
+        assert!(!parsed.record_hide_self);
+        assert!(parsed.record_mouse_highlight);
+        let round_trip = AppConfig::from_toml_str(&parsed.to_toml_string());
+        assert_eq!(round_trip, parsed);
+        assert_eq!(
+            AppConfig::from_toml_str(&parsed.to_toml_string_redacted()),
+            parsed
+        );
+    }
+
+    #[test]
     fn merge_record_prefs_from_takes_disk_values() {
         let mut mem = AppConfig {
             record_format: "mp4".into(),
             record_fps: 60,
             record_delay: 0,
+            record_hide_self: true,
+            record_mouse_highlight: false,
             history_limit: 20,
             ..Default::default()
         };
@@ -1831,6 +1904,8 @@ mod tests {
             record_format: "gif".into(),
             record_fps: 30,
             record_delay: 5,
+            record_hide_self: false,
+            record_mouse_highlight: true,
             history_limit: 80,
             ..Default::default()
         };
@@ -1838,6 +1913,8 @@ mod tests {
         assert_eq!(mem.record_format, "gif");
         assert_eq!(mem.record_fps, 30);
         assert_eq!(mem.record_delay, 5);
+        assert!(!mem.record_hide_self);
+        assert!(mem.record_mouse_highlight);
         assert_eq!(mem.history_limit, 20, "非录屏字段不应被磁盘快照覆盖");
     }
 
@@ -1911,5 +1988,57 @@ mod tests {
         assert!(!old_dir.exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn annotation_label_font_defaults_to_12pt_and_roundtrips() {
+        let old = AppConfig::from_toml_str("anno_text_bold = false\n");
+        assert_eq!(old.annotation.label_font_pt, 12);
+
+        let mut cfg = AppConfig::default();
+        cfg.annotation.label_font_pt = 20;
+        let toml = cfg.to_toml_string();
+        assert!(toml.contains("anno_label_font_pt = 20"));
+        let parsed = AppConfig::from_toml_str(&toml);
+        assert_eq!(parsed.annotation.label_font_pt, 20);
+        assert_eq!(parsed, cfg);
+
+        let clamped = AppConfig::from_toml_str("anno_label_font_pt = 200\n");
+        assert_eq!(clamped.annotation.label_font_pt, 48);
+    }
+
+    #[test]
+    fn arrow_group_tool_roundtrips_and_legacy_bool_maps() {
+        // 旧配置：布尔值表示上次是否选中折线。
+        assert_eq!(
+            AppConfig::from_toml_str("anno_arrow_group_polyline = true\n")
+                .annotation
+                .arrow_group_tool,
+            "polyline"
+        );
+        assert_eq!(
+            AppConfig::from_toml_str("anno_arrow_group_polyline = false\n")
+                .annotation
+                .arrow_group_tool,
+            "arrow"
+        );
+        // 新配置：三态工具字符串，非法值回退箭头。
+        assert_eq!(
+            AppConfig::from_toml_str("anno_arrow_group_tool = \"line\"\n")
+                .annotation
+                .arrow_group_tool,
+            "line"
+        );
+        assert_eq!(
+            AppConfig::from_toml_str("anno_arrow_group_tool = \"unknown\"\n")
+                .annotation
+                .arrow_group_tool,
+            "arrow"
+        );
+        let mut cfg = AppConfig::default();
+        cfg.annotation.arrow_group_tool = "line".into();
+        let parsed = AppConfig::from_toml_str(&cfg.to_toml_string());
+        assert_eq!(parsed.annotation.arrow_group_tool, "line");
+        assert_eq!(parsed, cfg);
     }
 }

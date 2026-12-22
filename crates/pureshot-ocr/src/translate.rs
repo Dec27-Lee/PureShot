@@ -127,7 +127,8 @@ impl FreeTranslateChannel {
 pub struct TranslateConfig {
     pub engine: TranslateEngineKind,
     pub ai: AiTranslatorConfig,
-    /// 目标语言：`auto` 或 `zh-CN` / `en` / `ja` / `ko` 等。
+    /// 目标语言：`auto` 或 `zh-CN` / `zh-TW` / `en` / `ja` / `ko` / `fr` / `de` /
+    /// `es` / `pt` / `ru` / `it` / `ar` / `th` / `vi` / `id` / `hi`。
     pub target_lang: String,
     /// 免 Key 在线翻译的首选渠道，失败时自动切换到另一渠道。
     pub free_priority: FreeTranslateChannel,
@@ -239,9 +240,9 @@ impl Translator for AiTranslator {
         } else {
             req.target_lang.as_str()
         };
+        let desc = target_desc(target).ok_or_else(|| unsupported_target_lang(target))?;
         let prompt = format!(
-            "将以下内容准确翻译为{}，严格保持原有行数与换行结构，仅输出译文，不要解释：\n\n{}",
-            target_desc(target),
+            "将以下内容准确翻译为{desc}，严格保持原有行数与换行结构，仅输出译文，不要解释：\n\n{}",
             req.text
         );
         self.request_text(&prompt)
@@ -277,10 +278,10 @@ impl Translator for AiTranslator {
         } else {
             target_lang
         };
+        let desc = target_desc(target).ok_or_else(|| unsupported_target_lang(target))?;
         let prompt = format!(
-            "将以下内容准确翻译为{}。保持原文的段落数量和顺序，每个段落之间用一个空行分隔；\
-             仅输出译文，不要解释，不要添加任何标记：\n\n{joined}",
-            target_desc(target)
+            "将以下内容准确翻译为{desc}。保持原文的段落数量和顺序，每个段落之间用一个空行分隔；\
+             仅输出译文，不要解释，不要添加任何标记：\n\n{joined}"
         );
         let content = self.request_text(&prompt)?;
         let parts = split_translated_paragraphs(&content);
@@ -319,14 +320,74 @@ pub fn auto_target_lang(text: &str) -> &'static str {
     }
 }
 
-/// 目标语言的中文描述，用于翻译提示词。
-fn target_desc(lang: &str) -> &str {
-    match lang {
-        "zh-CN" | "zh" => "简体中文",
-        "en" => "英文",
-        "ja" => "日文",
-        "ko" => "韩文",
-        other => other,
+/// 目标语言选项（代码、中文名）；设置页、截图工具栏与翻译窗口共用同一顺序。
+pub const TARGET_LANGUAGES: [(&str, &str); 17] = [
+    ("auto", "自动判断（中文 ↔ 英文）"),
+    ("zh-CN", "简体中文"),
+    ("zh-TW", "繁体中文"),
+    ("en", "英文"),
+    ("ja", "日文"),
+    ("ko", "韩文"),
+    ("fr", "法文"),
+    ("de", "德文"),
+    ("es", "西班牙文"),
+    ("pt", "葡萄牙文"),
+    ("ru", "俄文"),
+    ("it", "意大利文"),
+    ("ar", "阿拉伯文"),
+    ("th", "泰文"),
+    ("vi", "越南文"),
+    ("id", "印度尼西亚文"),
+    ("hi", "印地文"),
+];
+
+/// 把配置中的目标语言标签规范化为 16 种受支持语言之一，并兼容旧配置里的中文别名。
+fn canonical_target_lang(tag: &str) -> Option<&'static str> {
+    match tag.trim().to_ascii_lowercase().as_str() {
+        "zh" | "zh-cn" | "zh-sg" | "zh-hans" => Some("zh-CN"),
+        "zh-tw" | "zh-hk" | "zh-mo" | "zh-hant" => Some("zh-TW"),
+        "en" => Some("en"),
+        "ja" => Some("ja"),
+        "ko" => Some("ko"),
+        "fr" => Some("fr"),
+        "de" => Some("de"),
+        "es" => Some("es"),
+        "pt" => Some("pt"),
+        "ru" => Some("ru"),
+        "it" => Some("it"),
+        "ar" => Some("ar"),
+        "th" => Some("th"),
+        "vi" => Some("vi"),
+        "id" => Some("id"),
+        "hi" => Some("hi"),
+        _ => None,
+    }
+}
+
+fn unsupported_target_lang(tag: &str) -> TranslateError {
+    TranslateError::Failed(format!("不支持的目标语言：{tag}"))
+}
+
+/// 目标语言的中文描述，用于翻译提示词；未知语言返回 `None`，由调用方转为明确错误。
+fn target_desc(lang: &str) -> Option<&'static str> {
+    match canonical_target_lang(lang)? {
+        "zh-CN" => Some("简体中文"),
+        "zh-TW" => Some("繁体中文"),
+        "en" => Some("英文"),
+        "ja" => Some("日文"),
+        "ko" => Some("韩文"),
+        "fr" => Some("法文"),
+        "de" => Some("德文"),
+        "es" => Some("西班牙文"),
+        "pt" => Some("葡萄牙文"),
+        "ru" => Some("俄文"),
+        "it" => Some("意大利文"),
+        "ar" => Some("阿拉伯文"),
+        "th" => Some("泰文"),
+        "vi" => Some("越南文"),
+        "id" => Some("印度尼西亚文"),
+        "hi" => Some("印地文"),
+        _ => None,
     }
 }
 
@@ -408,6 +469,8 @@ impl Translator for FreeWebTranslator {
         } else {
             req.target_lang.as_str()
         };
+        let target =
+            canonical_target_lang(target).ok_or_else(|| unsupported_target_lang(target))?;
         let mut failures = Vec::with_capacity(2);
         for channel in self.priority.fallback_order() {
             let result = match channel {
@@ -428,6 +491,7 @@ impl Translator for FreeWebTranslator {
 }
 
 fn google_translate(req: &TranslateRequest, target: &str) -> Result<String, TranslateError> {
+    let target = google_language(target).ok_or_else(|| unsupported_target_lang(target))?;
     let path = format!(
         "/translate_a/single?client=gtx&sl={}&tl={}&dt=t&q={}",
         url_encode(&req.source_lang),
@@ -440,10 +504,8 @@ fn google_translate(req: &TranslateRequest, target: &str) -> Result<String, Tran
 }
 
 fn bing_translate(req: &TranslateRequest, target: &str) -> Result<String, TranslateError> {
-    let mut path = format!(
-        "/translate/translatetext?to={}&isEnterpriseClient=false",
-        bing_language(target)
-    );
+    let to = bing_language(target).ok_or_else(|| unsupported_target_lang(target))?;
+    let mut path = format!("/translate/translatetext?to={to}&isEnterpriseClient=false");
     if !req.source_lang.is_empty() && req.source_lang != "auto" {
         path.push_str("&from=");
         path.push_str(&url_encode(&req.source_lang));
@@ -462,13 +524,18 @@ fn bing_translate(req: &TranslateRequest, target: &str) -> Result<String, Transl
         .ok_or_else(|| TranslateError::Failed("返回了非预期内容（可能被限流或代理拦截）".into()))
 }
 
-/// 将简体/繁体中文标签映射为 Bing 端点要求的 `zh-Hans` / `zh-Hant`。
-fn bing_language(tag: &str) -> String {
-    match tag.to_ascii_lowercase().as_str() {
-        "zh" | "zh-cn" | "zh-sg" | "zh-hans" => "zh-Hans".into(),
-        "zh-tw" | "zh-hk" | "zh-mo" | "zh-hant" => "zh-Hant".into(),
-        _ => tag.to_string(),
+/// 将目标语言映射为 Bing 端点要求的代码，简体/繁体中文使用 `zh-Hans` / `zh-Hant`。
+fn bing_language(tag: &str) -> Option<&'static str> {
+    match canonical_target_lang(tag)? {
+        "zh-CN" => Some("zh-Hans"),
+        "zh-TW" => Some("zh-Hant"),
+        other => Some(other),
     }
+}
+
+/// Google gtx 端点直接使用 `zh-CN` / `zh-TW`，其余语言代码与内部规范一致。
+fn google_language(tag: &str) -> Option<&'static str> {
+    canonical_target_lang(tag)
 }
 
 /// 将文本编码为 JSON 字符串内容（不含外层引号）。
@@ -901,10 +968,46 @@ mod tests {
 
     #[test]
     fn target_desc_maps_common_languages() {
-        assert_eq!(target_desc("zh-CN"), "简体中文");
-        assert_eq!(target_desc("en"), "英文");
-        assert_eq!(target_desc("ja"), "日文");
-        assert_eq!(target_desc("fr"), "fr");
+        assert_eq!(target_desc("zh-CN"), Some("简体中文"));
+        assert_eq!(target_desc("en"), Some("英文"));
+        assert_eq!(target_desc("ja"), Some("日文"));
+        assert_eq!(target_desc("fr"), Some("法文"));
+    }
+
+    #[test]
+    fn target_desc_maps_all_sixteen_target_languages() {
+        let cases = [
+            ("zh-CN", "简体中文"),
+            ("zh-TW", "繁体中文"),
+            ("en", "英文"),
+            ("ja", "日文"),
+            ("ko", "韩文"),
+            ("fr", "法文"),
+            ("de", "德文"),
+            ("es", "西班牙文"),
+            ("pt", "葡萄牙文"),
+            ("ru", "俄文"),
+            ("it", "意大利文"),
+            ("ar", "阿拉伯文"),
+            ("th", "泰文"),
+            ("vi", "越南文"),
+            ("id", "印度尼西亚文"),
+            ("hi", "印地文"),
+        ];
+        for (lang, desc) in cases {
+            assert_eq!(target_desc(lang), Some(desc), "语言 {lang} 的中文名不匹配");
+        }
+    }
+
+    #[test]
+    fn target_desc_normalizes_legacy_and_case_insensitive_tags() {
+        assert_eq!(target_desc("zh"), Some("简体中文"));
+        assert_eq!(target_desc("zh-hans"), Some("简体中文"));
+        assert_eq!(target_desc("zh-HK"), Some("繁体中文"));
+        assert_eq!(target_desc("EN"), Some("英文"));
+        assert_eq!(target_desc("PT-BR"), None);
+        assert_eq!(target_desc("xx"), None);
+        assert_eq!(target_desc(""), None);
     }
 
     #[test]
@@ -929,10 +1032,73 @@ mod tests {
 
     #[test]
     fn maps_chinese_tags_for_bing() {
-        assert_eq!(bing_language("zh-CN"), "zh-Hans");
-        assert_eq!(bing_language("zh"), "zh-Hans");
-        assert_eq!(bing_language("zh-TW"), "zh-Hant");
-        assert_eq!(bing_language("en"), "en");
+        assert_eq!(bing_language("zh-CN"), Some("zh-Hans"));
+        assert_eq!(bing_language("zh"), Some("zh-Hans"));
+        assert_eq!(bing_language("zh-TW"), Some("zh-Hant"));
+        assert_eq!(bing_language("en"), Some("en"));
+        assert_eq!(bing_language("xx"), None);
+    }
+
+    #[test]
+    fn bing_and_google_map_all_sixteen_languages() {
+        let cases = [
+            ("zh-CN", "zh-Hans", "zh-CN"),
+            ("zh-TW", "zh-Hant", "zh-TW"),
+            ("en", "en", "en"),
+            ("ja", "ja", "ja"),
+            ("ko", "ko", "ko"),
+            ("fr", "fr", "fr"),
+            ("de", "de", "de"),
+            ("es", "es", "es"),
+            ("pt", "pt", "pt"),
+            ("ru", "ru", "ru"),
+            ("it", "it", "it"),
+            ("ar", "ar", "ar"),
+            ("th", "th", "th"),
+            ("vi", "vi", "vi"),
+            ("id", "id", "id"),
+            ("hi", "hi", "hi"),
+        ];
+        for (tag, bing, google) in cases {
+            assert_eq!(bing_language(tag), Some(bing), "Bing 映射错误：{tag}");
+            assert_eq!(google_language(tag), Some(google), "Google 映射错误：{tag}");
+        }
+    }
+
+    #[test]
+    fn free_translate_rejects_unknown_target_language_without_request() {
+        let translator = FreeWebTranslator::new(FreeTranslateChannel::Bing);
+        let err = translator
+            .translate(&TranslateRequest {
+                text: "hello".into(),
+                source_lang: "auto".into(),
+                target_lang: "xx-unknown".into(),
+            })
+            .unwrap_err();
+        assert!(
+            matches!(&err, TranslateError::Failed(msg) if msg.contains("不支持的目标语言")),
+            "未知语言应返回明确错误，实际：{err}"
+        );
+    }
+
+    #[test]
+    fn ai_translate_rejects_unknown_target_language_without_request() {
+        let translator = AiTranslator::new(AiTranslatorConfig {
+            endpoint: "http://127.0.0.1:11434".into(),
+            model: "test-model".into(),
+            ..AiTranslatorConfig::default()
+        });
+        let err = translator
+            .translate(&TranslateRequest {
+                text: "hello".into(),
+                source_lang: "auto".into(),
+                target_lang: "klingon".into(),
+            })
+            .unwrap_err();
+        assert!(
+            matches!(&err, TranslateError::Failed(msg) if msg.contains("不支持的目标语言")),
+            "未知语言应返回明确错误，实际：{err}"
+        );
     }
 
     #[test]

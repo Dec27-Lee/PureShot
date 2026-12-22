@@ -293,6 +293,17 @@ pub(crate) fn draw_toolbar_icon_sized(
                 d - hs
             });
         }
+        ToolbarAction::Tool(ToolKind::Line) => {
+            // 直线：一条 45° 斜线 + 两端小圆点，与折线图标明显区分。
+            rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+                let a = Vec2::new(5.0, 19.0);
+                let b = Vec2::new(19.0, 5.0);
+                let mut d = sd_segment(p, a, b);
+                d = d.min(sd_circle(p, a, 1.6));
+                d = d.min(sd_circle(p, b, 1.6));
+                d - hs
+            });
+        }
         ToolbarAction::Tool(ToolKind::Polyline) => {
             // 折线图标（参考 PixPin）：三段连续折线，圆帽平滑衔接、视觉体量与箭头一致。
             rasterize_sdf(surface, cx, cy, box_px, color, |p| {
@@ -315,6 +326,29 @@ pub(crate) fn draw_toolbar_icon_sized(
                 d = d.min(sd_segment(p, Vec2::new(12.0, 5.0), Vec2::new(12.0, 19.0)));
                 d = d.min(sd_segment(p, Vec2::new(9.2, 19.0), Vec2::new(14.8, 19.0)));
                 d - hs
+            });
+        }
+        ToolbarAction::Tool(ToolKind::Label) => {
+            // 经典吊牌：左尖右方的牌面 + 靠近尖端的小孔，整体逆时针倾斜 30°，一眼可辨且不呆板。
+            rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+                let (sin_a, cos_a) = (-std::f32::consts::FRAC_PI_6).sin_cos();
+                let rot = |v: Vec2| Vec2 {
+                    x: 12.0 + v.x * cos_a - v.y * sin_a,
+                    y: 12.0 + v.x * sin_a + v.y * cos_a,
+                };
+                let tip = rot(Vec2::new(-8.4, 0.0));
+                let ul = rot(Vec2::new(-3.8, -5.4));
+                let ur = rot(Vec2::new(8.0, -5.4));
+                let lr = rot(Vec2::new(8.0, 5.4));
+                let ll = rot(Vec2::new(-3.8, 5.4));
+                let mut d = sd_segment(p, tip, ul);
+                d = d.min(sd_segment(p, ul, ur));
+                d = d.min(sd_segment(p, ur, lr));
+                d = d.min(sd_segment(p, lr, ll));
+                d = d.min(sd_segment(p, ll, tip));
+                let outline = d - hs;
+                let hole = sd_circle(p, rot(Vec2::new(-4.4, 0.0)), 1.1).abs() - hs_d;
+                outline.min(hole)
             });
         }
         ToolbarAction::Tool(ToolKind::Watermark) => {
@@ -505,8 +539,10 @@ pub(crate) fn draw_toolbar_icon_sized(
         }
         ToolbarAction::ToggleArrowMenu
         | ToolbarAction::ToggleTextMenu
+        | ToolbarAction::ToggleTranslateMenu
         | ToolbarAction::SelectArrowGroupTool(_)
         | ToolbarAction::SelectTextGroupTool(_)
+        | ToolbarAction::SelectTranslateLang(_)
         | ToolbarAction::QrCopy
         | ToolbarAction::QrOpenUrl
         | ToolbarAction::QrPrev
@@ -2008,6 +2044,16 @@ mod tests {
                 draw_folder_icon(s, 24.0, 24.0, 1.5, TOOLBAR_ICON)
             }),
             ("file", |s| draw_file_icon(s, 24.0, 24.0, 1.5, TOOLBAR_ICON)),
+            ("line", |s| {
+                draw_toolbar_icon(
+                    s,
+                    ToolbarAction::Tool(ToolKind::Line),
+                    24.0,
+                    24.0,
+                    1.24,
+                    TOOLBAR_ICON,
+                )
+            }),
             ("polyline", |s| {
                 draw_toolbar_icon(
                     s,

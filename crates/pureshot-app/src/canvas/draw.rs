@@ -16,9 +16,12 @@ pub(super) use pureshot_ui::canvas::geometry::{
     dist_to_segment, quad_bezier_bounds, sample_quad_bezier,
 };
 
-use crate::text::rasterize_text_mask;
+use crate::text::{measure_canvas_text_metrics_px, rasterize_text_mask};
 
-use super::{Annotation, ArrowStyle, LineStyle, ShapeKind, WHITE};
+use super::{
+    label_geometry, text_label_halo_color, Annotation, ArrowStyle, LineStyle, ShapeKind,
+    LABEL_BOX_COLOR, LABEL_BOX_RADIUS, LABEL_DOT_RADIUS, WHITE,
+};
 pub(super) fn draw_annotation(
     item: &Annotation,
     bgra: &mut [u8],
@@ -154,6 +157,16 @@ pub(super) fn draw_annotation(
             draw_text_label(
                 *pos, text, *color, *font_size, *bold, *italic, *outline, bgra, width, height,
                 origin, clip,
+            );
+        }
+        Annotation::Label {
+            dot,
+            text,
+            color,
+            font_px,
+        } => {
+            draw_label_annotation(
+                *dot, text, *color, *font_px, bgra, width, height, origin, clip,
             );
         }
         Annotation::Step {
@@ -1075,7 +1088,8 @@ pub(super) fn draw_text_label(
     origin: PhysicalPoint,
     clip: Option<PhysicalRect>,
 ) {
-    if text.is_empty() {
+    // 正文和 halo 都继承标注 alpha；完全透明时不得留下软件 halo。
+    if text.is_empty() || color.a == 0 {
         return;
     }
     let Some((mask, mw, mh)) = rasterize_text_mask(text, font_size as i32, bold, italic, false)
@@ -1086,11 +1100,7 @@ pub(super) fn draw_text_label(
     let ly = pos.y - origin.y;
 
     if outline {
-        let halo = if color == WHITE {
-            Rgba::new(0x18, 0x1A, 0x20, 0xCC)
-        } else {
-            Rgba::new(0xFF, 0xFF, 0xFF, 0xDC)
-        };
+        let halo = text_label_halo_color(color, 0xCC, 0xDC);
         let radius = ((font_size as f32 * 0.065).round() as i32).clamp(1, 4);
         let (halo_mask, hw, hh) = dilate_circular_mask(&mask, mw, mh, radius);
         blit_mask(
@@ -1110,6 +1120,130 @@ pub(super) fn draw_text_label(
     blit_mask(
         &mask, mw, mh, lx, ly, color, bgra, width, height, clip, origin,
     );
+}
+
+/// 标签：圆点（跟随标注色）＋三角尾巴＋固定深色圆角框＋居中正文（跟随标注色）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_label_annotation(
+    dot: PhysicalPoint,
+    text: &str,
+    color: Rgba,
+    font_px: u32,
+    bgra: &mut [u8],
+    width: usize,
+    height: usize,
+    origin: PhysicalPoint,
+    clip: Option<PhysicalRect>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let measure = |text: &str, px: i32, bold: bool, italic: bool| {
+        measure_canvas_text_metrics_px(text, px, bold, italic)
+    };
+    let geometry = label_geometry(dot, text, font_px, &measure);
+    draw_shape_rect(
+        geometry.box_rect,
+        LABEL_BOX_COLOR,
+        0.0,
+        LineStyle::Solid,
+        true,
+        LABEL_BOX_RADIUS,
+        bgra,
+        width,
+        height,
+        origin,
+        clip,
+    );
+    fill_triangle_aa(
+        &geometry.tail,
+        LABEL_BOX_COLOR,
+        bgra,
+        width,
+        height,
+        origin,
+        clip,
+    );
+    fill_circle_clipped(
+        bgra,
+        width,
+        height,
+        (dot.x - origin.x) as f32,
+        (dot.y - origin.y) as f32,
+        LABEL_DOT_RADIUS as f32,
+        color,
+        clip,
+        origin,
+    );
+    let Some((mask, mw, mh)) = rasterize_text_mask(text, font_px as i32, false, false, false)
+    else {
+        return;
+    };
+    blit_mask(
+        &mask,
+        mw,
+        mh,
+        geometry.text.x - origin.x,
+        geometry.text.y - origin.y,
+        color,
+        bgra,
+        width,
+        height,
+        clip,
+        origin,
+    );
+}
+
+/// 4×4 超采样填充三角形，用于标签尾巴这种小尺寸斜边，避免软件路径出现锯齿台阶。
+#[allow(clippy::too_many_arguments)]
+fn fill_triangle_aa(
+    tri: &[PhysicalPoint; 3],
+    color: Rgba,
+    bgra: &mut [u8],
+    width: usize,
+    height: usize,
+    origin: PhysicalPoint,
+    clip: Option<PhysicalRect>,
+) {
+    let xs = tri.map(|p| (p.x - origin.x) as f32);
+    let ys = tri.map(|p| (p.y - origin.y) as f32);
+    let x0 = xs.iter().copied().fold(f32::INFINITY, f32::min).floor() as i32;
+    let y0 = ys.iter().copied().fold(f32::INFINITY, f32::min).floor() as i32;
+    let x1 = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max).ceil() as i32;
+    let y1 = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max).ceil() as i32;
+    const SUB: i32 = 4;
+    for py in y0..=y1 {
+        for px in x0..=x1 {
+            let mut hits = 0u32;
+            for sy in 0..SUB {
+                for sx in 0..SUB {
+                    let fx = px as f32 + (sx as f32 + 0.5) / SUB as f32;
+                    let fy = py as f32 + (sy as f32 + 0.5) / SUB as f32;
+                    let s1 = edge_fn(xs[0], ys[0], xs[1], ys[1], fx, fy);
+                    let s2 = edge_fn(xs[1], ys[1], xs[2], ys[2], fx, fy);
+                    let s3 = edge_fn(xs[2], ys[2], xs[0], ys[0], fx, fy);
+                    if (s1 >= 0.0 && s2 >= 0.0 && s3 >= 0.0)
+                        || (s1 <= 0.0 && s2 <= 0.0 && s3 <= 0.0)
+                    {
+                        hits += 1;
+                    }
+                }
+            }
+            if hits > 0 {
+                put_pixel(
+                    bgra,
+                    width,
+                    height,
+                    px,
+                    py,
+                    color,
+                    hits as f32 / (SUB * SUB) as f32,
+                    clip,
+                    origin,
+                );
+            }
+        }
+    }
 }
 
 /// 生成单次均匀的圆形膨胀描边遮罩，避免 4 方向叠加导致的重影与大字号断边。

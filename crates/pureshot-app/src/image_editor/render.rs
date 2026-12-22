@@ -2536,7 +2536,7 @@ mod tests {
     }
 
     #[test]
-    fn titlebar_renders_pureshot_orange_app_icon() {
+    fn titlebar_renders_pureshot_blue_app_icon() {
         let w = 480i32;
         let h = 360i32;
         let doc = ImageEditorDoc::new(make_gradient_frame(200, 200));
@@ -2558,30 +2558,30 @@ mod tests {
             );
         }
 
-        // 检查标题栏左上角图标区（x: 14..36, y: 10..32）出现 PureShot 标志性橙色像素，而非旧版蓝色 P
+        // 检查标题栏左上角图标区（x: 14..36, y: 10..32）出现新版 PureShot 蓝色品牌像素，而非旧版橙色 R
+        let mut blue_pixels = 0usize;
         let mut orange_pixels = 0usize;
-        let mut blue_dominant_pixels = 0usize;
         for py in 10..32 {
             for px in 14..36 {
                 let off = (py * w as usize + px) * 4;
                 let b = buf[off];
                 let g = buf[off + 1];
                 let r = buf[off + 2];
+                if b > 180 && r < 100 {
+                    blue_pixels += 1;
+                }
                 if r > 200 && (60..170).contains(&g) && b < 90 {
                     orange_pixels += 1;
-                }
-                if b > 180 && r < 100 {
-                    blue_dominant_pixels += 1;
                 }
             }
         }
         assert!(
-            orange_pixels >= 12,
-            "expected PureShot orange brand pixels in titlebar icon, got {orange_pixels}"
+            blue_pixels >= 12,
+            "expected PureShot blue brand pixels in titlebar icon, got {blue_pixels}"
         );
         assert_eq!(
-            blue_dominant_pixels, 0,
-            "titlebar icon should not contain legacy blue P pixels"
+            orange_pixels, 0,
+            "titlebar icon should not contain legacy orange R pixels"
         );
     }
 

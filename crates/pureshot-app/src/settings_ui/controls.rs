@@ -21,13 +21,14 @@ use crate::theme::{
     TEXT_HINT, TEXT_MUTED, TOOLBAR_HOVER, TOOLBAR_ICON, TOOLBAR_ICON_DISABLED, WHITE,
 };
 
+use super::state::InputId;
 use super::{
-    ControlId, DropdownId, HitItem, InputId, NoticeKind, AI_PROTOCOL_OPTIONS,
-    ANNO_CORNER_RADIUS_OPTIONS, ANNO_TEXT_SIZE_OPTIONS, ANNO_THICKNESS_OPTIONS,
-    HISTORY_LIMIT_OPTIONS, OCR_OPTIONS, PIN_CARD_STYLE_OPTIONS, PIN_DBLCLK_OPTIONS,
-    SAVE_NAME_FORMAT_OPTIONS, SNAP_MODE_OPTIONS, TRANSLATE_ENGINE_OPTIONS,
-    TRANSLATE_FREE_PRIORITY_OPTIONS, TRANSLATE_LANG_OPTIONS, UPDATE_INTERVAL_OPTIONS,
-    UPDATE_SOURCE_OPTIONS, WATERMARK_ANGLE_OPTIONS, WATERMARK_OPACITY_OPTIONS,
+    ControlId, DropdownId, HitItem, NoticeKind, AI_PROTOCOL_OPTIONS, ANNO_CORNER_RADIUS_OPTIONS,
+    ANNO_TEXT_SIZE_OPTIONS, ANNO_THICKNESS_OPTIONS, HISTORY_LIMIT_OPTIONS, OCR_OPTIONS,
+    PIN_CARD_STYLE_OPTIONS, PIN_DBLCLK_OPTIONS, SAVE_NAME_FORMAT_OPTIONS, SNAP_MODE_OPTIONS,
+    TRANSLATE_ENGINE_OPTIONS, TRANSLATE_FREE_PRIORITY_OPTIONS, TRANSLATE_LANG_OPTIONS,
+    UPDATE_INTERVAL_OPTIONS, UPDATE_SOURCE_OPTIONS, WATERMARK_ANGLE_OPTIONS,
+    WATERMARK_OPACITY_OPTIONS,
 };
 
 /// 输入框行右侧可选附属控件（目前仅用于 API Key 明文显示/隐藏切换）。
@@ -481,6 +482,47 @@ impl PageCtx<'_, '_> {
     }
 }
 
+/// 长列表（如 17 项翻译语言）超过该值时下拉改为双列，避免超出设置窗口高度。
+const DROPDOWN_TWO_COLUMN_THRESHOLD: usize = 12;
+
+fn dropdown_columns(label_count: usize) -> usize {
+    if label_count > DROPDOWN_TWO_COLUMN_THRESHOLD {
+        2
+    } else {
+        1
+    }
+}
+
+/// 计算下拉浮层位置、列数与行数；纯函数便于测试长列表在窗口内的可达性。
+fn dropdown_layout(
+    anchor: PhysicalRect,
+    label_count: usize,
+    scale: f32,
+    view_w: i32,
+    view_h: i32,
+    header_h: i32,
+) -> (PhysicalRect, usize, usize) {
+    let row_h = (34.0 * scale).round() as i32;
+    let pad = (6.0 * scale).round() as i32;
+    let gap = (8.0 * scale).round() as i32;
+    let cols = dropdown_columns(label_count);
+    let rows = label_count.div_ceil(cols);
+    let pop_w = (anchor.width as i32 * cols as i32 + gap * (cols as i32 - 1))
+        .min((view_w - 16).max(anchor.width as i32));
+    let pop_h = pad * 2 + row_h * rows as i32;
+    let pop_y = if anchor.bottom() + 4 + pop_h <= view_h - 8 {
+        anchor.bottom() + 4
+    } else {
+        (anchor.y - 4 - pop_h).max(header_h + 4)
+    };
+    let pop_x = anchor.x.min((view_w - 8 - pop_w).max(8)).max(8);
+    (
+        PhysicalRect::new(pop_x, pop_y, pop_w as u32, pop_h as u32),
+        cols,
+        rows,
+    )
+}
+
 /// 顶层覆盖合成所需快照参数（供 `blit_surface_with_overlay` 回调安全读取）。
 pub(super) struct OverlaySnapshot<'a> {
     pub width: i32,
@@ -746,22 +788,28 @@ pub(super) fn draw_overlay_layer(
 
     let pad = (6.0 * s).round() as i32;
     let row_h = (34.0 * s).round() as i32;
-    let pop_h = pad * 2 + row_h * labels.len() as i32;
-    let pop_y = if anchor.bottom() + 4 + pop_h <= snap.height - 8 {
-        anchor.bottom() + 4
-    } else {
-        (anchor.y - 4 - pop_h).max(snap.header_h + 4)
-    };
-    let pop_rect = PhysicalRect::new(anchor.x, pop_y, anchor.width, pop_h as u32);
+    let gap = (8.0 * s).round() as i32;
+    let (pop_rect, cols, rows) = dropdown_layout(
+        anchor,
+        labels.len(),
+        s,
+        snap.width,
+        snap.height,
+        snap.header_h,
+    );
     overlay_surface.draw_soft_shadow(pop_rect, 8.0 * s, (3.0 * s).round() as i32);
     overlay_surface.fill_rounded_rect(pop_rect, 8.0 * s, WHITE);
     overlay_surface.stroke_rounded_rect(pop_rect, 8.0 * s, 1.0, pt.border);
 
+    let inner_w = pop_rect.width as i32 - pad * 2;
+    let col_w = ((inner_w - gap * (cols as i32 - 1)) / cols as i32).max(20);
     for (i, label) in labels.iter().enumerate() {
+        let col = (i / rows) as i32;
+        let row = (i % rows) as i32;
         let opt_rect = PhysicalRect::new(
-            pop_rect.x + pad,
-            pop_rect.y + pad + i as i32 * row_h,
-            (pop_rect.width as i32 - pad * 2).max(20) as u32,
+            pop_rect.x + pad + col * (col_w + gap),
+            pop_rect.y + pad + row * row_h,
+            col_w as u32,
             row_h as u32,
         );
         let id = ControlId::DropdownOption(dd_id, i);
@@ -809,5 +857,77 @@ pub(super) fn draw_mini_checkerboard(surface: &mut Surface<'_>, rect: PhysicalRe
         }
         y += cell;
         row += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn overlaps(a: PhysicalRect, b: PhysicalRect) -> bool {
+        a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+    }
+
+    #[test]
+    fn seventeen_language_options_use_two_columns_inside_default_window() {
+        // 设置窗口默认客户区 650×611，吸顶头 64；下拉锚点在页面中部。
+        let anchor = PhysicalRect::new(300, 500, 180, 30);
+        let (pop, cols, rows) = dropdown_layout(anchor, 17, 1.0, 650, 611, 64);
+        assert_eq!(cols, 2);
+        assert_eq!(rows, 9);
+        assert_eq!(pop.height, 6 * 2 + 9 * 34);
+        assert!(pop.y >= 64 + 4);
+        assert!(pop.bottom() <= 611 - 8);
+        assert!(pop.x >= 8);
+        assert!(pop.right() <= 650 - 8);
+    }
+
+    #[test]
+    fn dropdown_near_bottom_is_clamped_without_clipping_last_options() {
+        // 锚点上方也放不下时夹到吸顶头下方，最后一行仍不得超出窗口。
+        let anchor = PhysicalRect::new(300, 300, 180, 30);
+        let (pop, cols, rows) = dropdown_layout(anchor, 17, 1.0, 650, 611, 64);
+        assert_eq!(cols, 2);
+        assert_eq!(rows, 9);
+        assert_eq!(pop.y, 64 + 4);
+        assert!(pop.bottom() <= 611 - 8);
+    }
+
+    #[test]
+    fn short_dropdown_keeps_single_column() {
+        let anchor = PhysicalRect::new(300, 300, 180, 30);
+        let (pop, cols, rows) = dropdown_layout(anchor, 12, 1.0, 650, 611, 64);
+        assert_eq!(cols, 1);
+        assert_eq!(rows, 12);
+        assert_eq!(pop.width, 180);
+        assert!(pop.bottom() <= 611 - 8);
+    }
+
+    #[test]
+    fn two_column_option_rects_stay_inside_popover_and_do_not_overlap() {
+        let anchor = PhysicalRect::new(180, 420, 180, 30);
+        let (pop, cols, rows) = dropdown_layout(anchor, 17, 1.0, 650, 611, 64);
+        let pad = 6;
+        let gap = 8;
+        let inner_w = pop.width as i32 - pad * 2;
+        let col_w = ((inner_w - gap * (cols as i32 - 1)) / cols as i32).max(20);
+        let mut rects = Vec::new();
+        for i in 0..17usize {
+            let col = (i / rows) as i32;
+            let row = (i % rows) as i32;
+            let rect = PhysicalRect::new(
+                pop.x + pad + col * (col_w + gap),
+                pop.y + pad + row * 34,
+                col_w as u32,
+                34,
+            );
+            assert!(rect.x >= pop.x && rect.right() <= pop.right());
+            assert!(rect.y >= pop.y && rect.bottom() <= pop.bottom());
+            for other in &rects {
+                assert!(!overlaps(rect, *other));
+            }
+            rects.push(rect);
+        }
+        assert_eq!(rects.len(), 17);
     }
 }

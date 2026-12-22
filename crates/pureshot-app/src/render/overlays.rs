@@ -2,6 +2,7 @@
 
 use pureshot_core::{PhysicalPoint, PhysicalRect, Rgba};
 
+use crate::floating_ui::{draw_tooltip_card, measure_tooltip};
 use crate::icons::draw_checkmark_icon;
 use crate::session::{compute_region_pill_local_rect, CaptureSession, ResizeHandle};
 use crate::size_editor::{SizeEditorHit, SizeEditorState};
@@ -291,8 +292,8 @@ fn compute_shortcut_guide_rect(
 
 pub(super) struct ShortcutGuideLayout {
     pub(super) panel_rect: PhysicalRect,
-    rows: [(&'static str, &'static str); 13],
-    pill_widths: [i32; 13],
+    rows: [(&'static str, &'static str); 15],
+    pill_widths: [i32; 15],
     pad_x: i32,
     pad_y: i32,
     row_h: i32,
@@ -304,18 +305,14 @@ pub(super) struct ShortcutGuideLayout {
     desc_col_w: i32,
 }
 
-pub(super) fn compute_shortcut_guide_layout(
-    session: &CaptureSession,
-    mb: PhysicalRect,
-    scale: f32,
-    magnifier_rect: Option<PhysicalRect>,
-) -> Option<ShortcutGuideLayout> {
-    let tab_desc = if session.snap_window_only {
+/// 快捷键提示卡内容。`Shift+2` 行说明直线入口的拖拽手势，`Ctrl+E` 行说明图片编辑器入口。
+fn shortcut_guide_rows(snap_window_only: bool) -> [(&'static str, &'static str); 15] {
+    let tab_desc = if snap_window_only {
         "切换检测窗口或元素（仅窗口）"
     } else {
         "切换检测窗口或元素"
     };
-    let rows: [(&'static str, &'static str); 13] = [
+    [
         ("W / A / S / D", "移动鼠标光标"),
         ("鼠标滚轮", "选择上层或下层 UI 元素"),
         ("Tab", tab_desc),
@@ -323,14 +320,24 @@ pub(super) fn compute_shortcut_guide_layout(
         ("R / Shift+R", "恢复 / 重复上次选区"),
         ("M", "开关屏幕像素标尺"),
         ("Shift / C", "切换色值格式 / 复制色值"),
+        ("Shift+2", "直线：拖拽画线"),
         ("方向键", "微调选区（Shift 调大小）"),
         ("Ctrl+A", "全屏选中"),
+        ("Ctrl+E", "在图片编辑器中编辑"),
         ("L / G", "长截图 / 录制视频"),
         ("T", "识别翻译区域文字"),
         ("F2", "贴图"),
         ("Esc / 右键", "取消选区或退出"),
-    ];
+    ]
+}
 
+pub(super) fn compute_shortcut_guide_layout(
+    session: &CaptureSession,
+    mb: PhysicalRect,
+    scale: f32,
+    magnifier_rect: Option<PhysicalRect>,
+) -> Option<ShortcutGuideLayout> {
+    let rows = shortcut_guide_rows(session.snap_window_only);
     let pad_x = (16.0 * scale).round() as i32;
     let pad_y = (14.0 * scale).round() as i32;
     let row_h = (25.0 * scale).round() as i32;
@@ -341,7 +348,7 @@ pub(super) fn compute_shortcut_guide_layout(
     let pill_radius = 6.0 * scale;
     let col_gap = (12.0 * scale).round() as i32;
 
-    let mut pill_widths = [0i32; 13];
+    let mut pill_widths = [0i32; 15];
     let mut key_col_w = 0i32;
     let mut desc_col_w = 0i32;
     for (i, &(key, desc)) in rows.iter().enumerate() {
@@ -409,17 +416,143 @@ pub(super) fn compute_shortcut_guide_layout(
     })
 }
 
-pub(super) fn draw_shortcut_guide(
-    surface: &mut Surface<'_>,
+/// 选区手柄悬浮提示文案：拖动手柄即按新选区裁剪导出。
+pub(super) const HANDLE_HINT_LABEL: &str = "拖动裁剪图像";
+
+fn handle_outward_dir(handle: ResizeHandle) -> (i32, i32) {
+    match handle {
+        ResizeHandle::TopLeft => (-1, -1),
+        ResizeHandle::Top => (0, -1),
+        ResizeHandle::TopRight => (1, -1),
+        ResizeHandle::Right => (1, 0),
+        ResizeHandle::BottomRight => (1, 1),
+        ResizeHandle::Bottom => (0, 1),
+        ResizeHandle::BottomLeft => (-1, 1),
+        ResizeHandle::Left => (-1, 0),
+    }
+}
+
+fn adjacent_hint_rect(
+    anchor: PhysicalPoint,
+    dx: i32,
+    dy: i32,
+    gap: i32,
+    tip_w: i32,
+    tip_h: i32,
+) -> PhysicalRect {
+    let x = if dx < 0 {
+        anchor.x - gap - tip_w
+    } else if dx > 0 {
+        anchor.x + gap
+    } else {
+        anchor.x - tip_w / 2
+    };
+    let y = if dy < 0 {
+        anchor.y - gap - tip_h
+    } else if dy > 0 {
+        anchor.y + gap
+    } else {
+        anchor.y - tip_h / 2
+    };
+    PhysicalRect::new(x, y, tip_w as u32, tip_h as u32)
+}
+
+fn clamp_hint_to_monitor(rect: PhysicalRect, mb: PhysicalRect, scale: f32) -> PhysicalRect {
+    let margin = (6.0 * scale).round() as i32;
+    let max_x = (mb.width as i32 - rect.width as i32 - margin).max(margin);
+    let max_y = (mb.height as i32 - rect.height as i32 - margin).max(margin);
+    PhysicalRect::new(
+        rect.x.clamp(margin, max_x),
+        rect.y.clamp(margin, max_y),
+        rect.width,
+        rect.height,
+    )
+}
+
+/// 在显示器局部坐标系内为悬浮手柄提示选位：优先手柄外侧，其次内侧与上下左右，
+/// 避开工具栏、尺寸胶囊、快捷键提示卡与放大镜，最后回退到外侧并夹紧到显示器内。
+pub(super) fn place_handle_hint(
+    sel: PhysicalRect,
+    handle: ResizeHandle,
+    mb: PhysicalRect,
+    scale: f32,
+    tip_w: i32,
+    tip_h: i32,
+    avoid: &[PhysicalRect],
+) -> PhysicalRect {
+    let anchor = handle.position_on(sel);
+    let local = PhysicalPoint::new(anchor.x - mb.x, anchor.y - mb.y);
+    let gap = (12.0 * scale).round() as i32;
+    let inner_gap = (8.0 * scale).round() as i32;
+    let (dx, dy) = handle_outward_dir(handle);
+    let candidates = [
+        adjacent_hint_rect(local, dx, dy, gap, tip_w, tip_h),
+        adjacent_hint_rect(local, -dx, -dy, inner_gap, tip_w, tip_h),
+        adjacent_hint_rect(local, 0, -1, gap, tip_w, tip_h),
+        adjacent_hint_rect(local, 0, 1, gap, tip_w, tip_h),
+        adjacent_hint_rect(local, -1, 0, gap, tip_w, tip_h),
+        adjacent_hint_rect(local, 1, 0, gap, tip_w, tip_h),
+    ];
+    let pad = (4.0 * scale).round() as i32;
+    let padded: Vec<PhysicalRect> = avoid.iter().map(|&r| expand_rect(r, pad)).collect();
+    for cand in candidates {
+        let rect = clamp_hint_to_monitor(cand, mb, scale);
+        if padded.iter().all(|a| a.intersect(&rect).is_none()) {
+            return rect;
+        }
+    }
+    clamp_hint_to_monitor(candidates[0], mb, scale)
+}
+
+/// 当前是否应显示「拖动裁剪图像」提示；返回提示卡局部矩形与文案。
+pub(super) fn handle_hint_target(
     session: &CaptureSession,
     mb: PhysicalRect,
     scale: f32,
-    magnifier_rect: Option<PhysicalRect>,
+    guide_panel: Option<PhysicalRect>,
+    magnifier_panel: Option<PhysicalRect>,
+) -> Option<(PhysicalRect, &'static str)> {
+    let handle = session.hovered_resize_handle()?;
+    if !mb.contains(session.cursor) {
+        return None;
+    }
+    let sel = session.selection?;
+    let (tip_w, tip_h, _, _) = measure_tooltip(HANDLE_HINT_LABEL, &[], scale);
+    let mut avoid = Vec::with_capacity(4);
+    if let Some(bar) = session
+        .toolbar_layout()
+        .and_then(|l| l.bar_rect.intersect(&mb))
+    {
+        avoid.push(PhysicalRect::new(
+            bar.x - mb.x,
+            bar.y - mb.y,
+            bar.width,
+            bar.height,
+        ));
+    }
+    if let Some(pill) = compute_region_pill_local_rect(sel, mb, scale, &session.region_label(sel)) {
+        avoid.push(pill);
+    }
+    if let Some(panel) = guide_panel {
+        avoid.push(panel);
+    }
+    if let Some(panel) = magnifier_panel {
+        avoid.push(panel);
+    }
+    Some((
+        place_handle_hint(sel, handle, mb, scale, tip_w, tip_h, &avoid),
+        HANDLE_HINT_LABEL,
+    ))
+}
+
+pub(super) fn draw_handle_hint(
+    surface: &mut Surface<'_>,
+    rect: PhysicalRect,
+    label: &str,
+    scale: f32,
     texts: &mut Vec<TextRun>,
 ) {
-    if let Some(gl) = compute_shortcut_guide_layout(session, mb, scale, magnifier_rect) {
-        draw_shortcut_guide_with_layout(surface, &gl, scale, texts);
-    }
+    draw_tooltip_card(surface, rect, label, &[], scale, true, texts);
 }
 
 pub(super) fn draw_shortcut_guide_with_layout(
@@ -1041,6 +1174,41 @@ pub(super) fn draw_size_editor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_guide_mentions_straight_line_and_editor_shortcut() {
+        let rows = shortcut_guide_rows(false);
+        assert!(rows
+            .iter()
+            .any(|&(key, desc)| key == "Shift+2" && desc.contains("拖拽画线")));
+        assert!(rows
+            .iter()
+            .any(|&(key, desc)| key == "Ctrl+E" && desc.contains("图片编辑器")));
+    }
+
+    #[test]
+    fn handle_hint_prefers_outward_side() {
+        let mb = PhysicalRect::new(0, 0, 1920, 1080);
+        let sel = PhysicalRect::new(600, 400, 400, 300);
+        let top = place_handle_hint(sel, ResizeHandle::Top, mb, 1.0, 120, 30, &[]);
+        assert!(top.bottom() <= sel.y);
+        let bottom = place_handle_hint(sel, ResizeHandle::Bottom, mb, 1.0, 120, 30, &[]);
+        assert!(bottom.y >= sel.bottom());
+        let left = place_handle_hint(sel, ResizeHandle::Left, mb, 1.0, 120, 30, &[]);
+        assert!(left.right() <= sel.x);
+        let right = place_handle_hint(sel, ResizeHandle::Right, mb, 1.0, 120, 30, &[]);
+        assert!(right.x >= sel.right());
+    }
+
+    #[test]
+    fn handle_hint_avoids_toolbar_below_selection() {
+        let mb = PhysicalRect::new(0, 0, 1920, 1080);
+        let sel = PhysicalRect::new(600, 400, 400, 300);
+        let toolbar = PhysicalRect::new(300, 710, 1000, 50);
+        let rect = place_handle_hint(sel, ResizeHandle::BottomRight, mb, 1.0, 120, 30, &[toolbar]);
+        assert!(rect.intersect(&toolbar).is_none());
+        assert_eq!(mb.intersect(&rect), Some(rect));
+    }
 
     #[test]
     fn shortcut_guide_defaults_bottom_left_and_dodges_upward() {

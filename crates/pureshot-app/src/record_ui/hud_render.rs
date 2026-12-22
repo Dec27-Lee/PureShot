@@ -347,7 +347,36 @@ fn render_hud_onto_bgra(
         premultiplied,
     };
 
-    // 1. 鼠标点击波纹（左键主题蓝、右键琥珀橙、中键翡翠绿）
+    // 1. 鼠标高亮聚光圈（最底层；点击波纹随后绘制，保证波纹中心不被遮挡）
+    if let Some(cursor) = snapshot.cursor {
+        let halo_r = 16.0 * scale;
+        let outer_r = 24.0 * scale;
+        canvas.fill_circle(cursor.x, cursor.y, halo_r, Rgba::new(37, 137, 255, 26));
+        canvas.stroke_circle(
+            cursor.x,
+            cursor.y,
+            outer_r,
+            (1.5 * scale).max(1.0),
+            Rgba::new(255, 255, 255, 105),
+        );
+        canvas.stroke_circle(
+            cursor.x,
+            cursor.y,
+            halo_r,
+            (3.0 * scale).max(2.0),
+            Rgba::new(37, 137, 255, 210),
+        );
+
+        let pad = (outer_r + 4.0).ceil() as i32;
+        dirty.push(PhysicalRect::new(
+            cursor.x.floor() as i32 - pad,
+            cursor.y.floor() as i32 - pad,
+            (pad * 2 + 2) as u32,
+            (pad * 2 + 2) as u32,
+        ));
+    }
+
+    // 2. 鼠标点击波纹（左键主题蓝、右键琥珀橙、中键翡翠绿）
     let ripple_secs = RIPPLE_LIFETIME_MS as f32 / 1000.0;
     for r in &snapshot.ripples {
         let p =
@@ -374,7 +403,7 @@ fn render_hud_onto_bgra(
         ));
     }
 
-    // 2. 底部居中按键胶囊队列（最多同时展示 3 组最近按键，支持连按 ×N 与平滑淡出）
+    // 3. 底部居中按键胶囊队列（最多同时展示 3 组最近按键，支持连按 ×N 与平滑淡出）
     if snapshot.keys.is_empty() {
         return dirty;
     }
@@ -639,4 +668,73 @@ impl HudCanvas<'_> {
 #[inline]
 fn sd_rounded_box(dx: f32, dy: f32, radius: f32) -> f32 {
     dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record_ui::hud_state::{ClickRipple, HudCursor};
+
+    fn render_snapshot(snapshot: &HudSnapshot, w: usize, h: usize) -> Vec<u8> {
+        let glyphs = HudGlyphCache::new();
+        let mut buf = vec![0u8; w * h * 4];
+        render_hud_onto_bgra(&mut buf, w, h, true, snapshot, &glyphs, 1.0, Instant::now());
+        buf
+    }
+
+    fn pixel(buf: &[u8], w: usize, x: usize, y: usize) -> [u8; 4] {
+        let i = (y * w + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    }
+
+    #[test]
+    fn mouse_highlight_ring_renders_only_inside_selection() {
+        let plain = render_snapshot(&HudSnapshot::default(), 80, 80);
+        assert!(plain.iter().all(|&b| b == 0), "无光标时不应绘制任何内容");
+
+        let with_cursor = HudSnapshot {
+            cursor: Some(HudCursor { x: 40.0, y: 40.0 }),
+            ..Default::default()
+        };
+        let buf = render_snapshot(&with_cursor, 80, 80);
+        let center = pixel(&buf, 80, 40, 40);
+        assert!(center.iter().any(|&b| b != 0), "光标中心应有可见高亮");
+        let on_ring = pixel(&buf, 80, 40 + 14, 40);
+        assert!(on_ring.iter().any(|&b| b != 0), "光标外环应有可见描边");
+
+        // 相对坐标落在选区外（左上方、右下方）时不绘制任何像素。
+        for (x, y) in [(-30.0, 40.0), (40.0, -30.0), (200.0, 40.0), (40.0, 200.0)] {
+            let outside = HudSnapshot {
+                cursor: Some(HudCursor { x, y }),
+                ..Default::default()
+            };
+            let buf = render_snapshot(&outside, 80, 80);
+            assert!(
+                buf.iter().all(|&b| b == 0),
+                "选区外光标 ({x}, {y}) 不应绘制"
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_ring_stays_below_click_ripple_center() {
+        let now = Instant::now();
+        let snap = HudSnapshot {
+            cursor: Some(HudCursor { x: 40.0, y: 40.0 }),
+            ripples: vec![ClickRipple {
+                x: 40.0,
+                y: 40.0,
+                button: ClickButton::Left,
+                created: now,
+            }],
+            ..Default::default()
+        };
+        let buf = render_snapshot(&snap, 80, 80);
+        let [b, g, r, a] = pixel(&buf, 80, 40, 40);
+        assert!(a > 0);
+        assert!(
+            b > r + 20,
+            "波纹中心应保持蓝色主导（环在底层），实际 BGRA = ({b}, {g}, {r}, {a})"
+        );
+    }
 }

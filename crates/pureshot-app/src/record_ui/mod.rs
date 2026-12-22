@@ -28,15 +28,16 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, KillTimer, RegisterClassW,
-    SetTimer, ShowWindow, CS_HREDRAW, CS_VREDRAW, SW_HIDE, SW_SHOWNOACTIVATE, WM_DESTROY,
-    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOVE, WM_PAINT,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    SetTimer, SetWindowDisplayAffinity, ShowWindow, CS_HREDRAW, CS_VREDRAW, SW_HIDE,
+    SW_SHOWNOACTIVATE, WDA_NONE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_MOUSEMOVE, WM_MOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::floating_ui::{
     apply_cursor, apply_rounded_window_region, begin_window_drag, compute_floating_bar_pos,
-    compute_popover_placement, mouse_point, track_mouse_leave, window_scale_factor, CursorKind,
+    compute_popover_placement, exclude_window_from_capture, mouse_point,
+    supports_exclude_from_capture, track_mouse_leave, window_scale_factor, CursorKind,
     FloatingTooltip, GlobalEscGuard, HollowFrameWindow, PopoverPlacement, WM_MOUSELEAVE,
 };
 use crate::text::FontSet;
@@ -45,9 +46,9 @@ use crate::theme::{ACCENT, DANGER};
 use self::hud_render::{HudGlyphCache, InputHudOverlay};
 use self::hud_state::{InputHudShared, LowLevelInputHook};
 use self::layout::{
-    fps_option_indices, render_record_bar, render_record_popup, RecordBarLayout,
-    RecordBarRenderView, RecordBtn, RecordPhase, RecordPopupKind, DELAY_PRESETS, FPS_PRESETS,
-    GIF_FPS_INDICES,
+    fps_option_indices, hide_self_button_clickable, render_record_bar, render_record_popup,
+    RecordBarLayout, RecordBarRenderView, RecordBtn, RecordPhase, RecordPopupKind, DELAY_PRESETS,
+    FPS_PRESETS, GIF_FPS_INDICES,
 };
 use self::worker::{RecorderWorker, WorkerParams};
 
@@ -85,6 +86,9 @@ struct RecordSessionState {
     fps_idx: usize,
     audio_idx: usize,
     show_input_hud: bool,
+    hide_self: bool,
+    hide_self_supported: bool,
+    mouse_highlight: bool,
     hud_shared: Arc<InputHudShared>,
     hud_glyphs: Arc<HudGlyphCache>,
     _hud_hook: LowLevelInputHook,
@@ -111,6 +115,24 @@ impl RecordSessionState {
         self.hud_shared.set_excluded_rects(bar_rect, popup_rect);
     }
 
+    /// HUD 浮窗按需懒加载：键鼠提示与鼠标高亮任一开启时才创建，二者都关闭时不占资源。
+    fn ensure_hud_overlay(&mut self) {
+        if self.hud_overlay.is_none() && (self.show_input_hud || self.mouse_highlight) {
+            self.hud_overlay = InputHudOverlay::new(self.rect, self.layout.m.scale);
+        }
+    }
+
+    /// 把工具栏与弹层排除出录制/截屏画面；不支持的系统不调用 0x11 亲和性。
+    fn apply_capture_exclusion(&self) {
+        let hide = self.hide_self && self.hide_self_supported;
+        set_window_capture_exclusion(self.bar_hwnd, hide);
+        set_window_capture_exclusion(self.popup_hwnd, hide);
+    }
+
+    fn apply_popup_capture_exclusion(&self) {
+        set_window_capture_exclusion(self.popup_hwnd, self.hide_self && self.hide_self_supported);
+    }
+
     fn render_view(&self) -> RecordBarRenderView {
         RecordBarRenderView {
             phase: self.phase,
@@ -119,10 +141,34 @@ impl RecordSessionState {
             fps_idx: self.fps_idx,
             audio_idx: self.audio_idx,
             show_input_hud: self.show_input_hud,
+            hide_self: self.hide_self,
+            hide_self_supported: self.hide_self_supported,
+            mouse_highlight: self.mouse_highlight,
             elapsed_secs: self.elapsed_secs,
             hovered: self.hovered,
             active_popup: self.active_popup,
         }
+    }
+}
+
+fn set_window_capture_exclusion(hwnd: HWND, hide: bool) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    if hide {
+        let _ = exclude_window_from_capture(hwnd);
+    } else if supports_exclude_from_capture() {
+        // 关闭隐藏自身时恢复普通捕获，避免录制画面继续缺少工具栏。
+        unsafe {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+        }
+    }
+}
+
+fn refresh_button_tooltip(state: &mut RecordSessionState, hwnd: HWND, kind: RecordBtn) {
+    if let Some(btn) = state.layout.buttons.iter().find(|b| b.kind == kind) {
+        let (label, keys) = kind.tooltip_parts(&state.render_view());
+        state.tooltip.show_for_button(hwnd, btn.rect, label, keys);
     }
 }
 
@@ -211,18 +257,22 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
         }
     }
 
+    // 恢复上次选择的容器格式、帧率、录制延迟、隐藏自身与鼠标高亮。
+    let saved = crate::config::AppConfig::load();
     let show_input_hud = true;
+    let hide_self_supported = supports_exclude_from_capture();
+    let hide_self = saved.record_hide_self;
+    let mouse_highlight = saved.record_mouse_highlight;
+
     let hud_shared = InputHudShared::new(rect, show_input_hud);
+    hud_shared.set_mouse_highlight(mouse_highlight);
     let hud_glyphs = HudGlyphCache::new();
     let hud_hook = LowLevelInputHook::install(&hud_shared);
-    let hud_overlay = InputHudOverlay::new(rect, scale);
 
     let tooltip = FloatingTooltip::new(scale)?;
     let bar_bgra = vec![0u8; (layout.width as usize) * (layout.m.bar_h as usize) * 4];
     let fonts = FontSet::new(scale);
 
-    // 恢复上次选择的容器格式、帧率与录制延迟（首次运行默认 MP4 / 30FPS / 3 秒）。
-    let saved = crate::config::AppConfig::load();
     let saved_format_idx = usize::from(saved.record_format == "gif");
     let saved_fps_idx = FPS_PRESETS
         .iter()
@@ -241,7 +291,7 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
         .position(|&d| d == saved.record_delay)
         .unwrap_or(3);
 
-    let state = RecordSessionState {
+    let mut state = RecordSessionState {
         rect,
         frame,
         bar_hwnd,
@@ -257,10 +307,13 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
         fps_idx: saved_fps_idx,
         audio_idx: 1, // 默认采集系统声音
         show_input_hud,
+        hide_self,
+        hide_self_supported,
+        mouse_highlight,
         hud_shared,
         hud_glyphs,
         _hud_hook: hud_hook,
-        hud_overlay,
+        hud_overlay: None,
         elapsed_secs: 0,
         worker: None,
         hovered: None,
@@ -271,6 +324,8 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
         popup_hovered: None,
         tracking_popup: false,
     };
+    state.apply_capture_exclusion();
+    state.ensure_hud_overlay();
     state.sync_hud_exclusions();
 
     ACTIVE_RECORD.with(|slot| *slot.borrow_mut() = Some(state));
@@ -296,7 +351,7 @@ fn record_rect_center(state: &RecordSessionState) -> PhysicalPoint {
     )
 }
 
-/// 把当前选择的格式、帧率与录制延迟写回配置，下次打开录屏沿用。
+/// 把当前选择的格式、帧率、录制延迟、隐藏自身与鼠标高亮写回配置，下次打开录屏沿用。
 fn save_record_prefs(state: &RecordSessionState) {
     let format = if RecordFormat::ALL[state.format_idx] == RecordFormat::Gif {
         "gif"
@@ -306,10 +361,17 @@ fn save_record_prefs(state: &RecordSessionState) {
     let fps = FPS_PRESETS[state.fps_idx];
     let delay = DELAY_PRESETS[state.delay_idx];
     let mut cfg = crate::config::AppConfig::load();
-    if cfg.record_format != format || cfg.record_fps != fps || cfg.record_delay != delay {
+    if cfg.record_format != format
+        || cfg.record_fps != fps
+        || cfg.record_delay != delay
+        || cfg.record_hide_self != state.hide_self
+        || cfg.record_mouse_highlight != state.mouse_highlight
+    {
         cfg.record_format = format.to_string();
         cfg.record_fps = fps;
         cfg.record_delay = delay;
+        cfg.record_hide_self = state.hide_self;
+        cfg.record_mouse_highlight = state.mouse_highlight;
         let _ = cfg.save();
     }
 }
@@ -393,6 +455,8 @@ fn set_active_popup(state: &mut RecordSessionState, next: Option<RecordPopupKind
         state.tooltip.hide();
         if update_active_popup_placement(state) {
             render_active_popup(state);
+            // 弹层每次重开都重新应用排除，避免新建/复用时遗漏隐藏自身。
+            state.apply_popup_capture_exclusion();
             unsafe {
                 let _ = ShowWindow(state.popup_hwnd, SW_SHOWNOACTIVATE);
             }
@@ -412,6 +476,7 @@ fn set_active_popup(state: &mut RecordSessionState, next: Option<RecordPopupKind
 fn begin_recording_now(state: &mut RecordSessionState) {
     set_active_popup(state, None);
     state.hud_shared.reset();
+    state.ensure_hud_overlay();
     if let Some(overlay) = state.hud_overlay.as_mut() {
         overlay.hide();
     }
@@ -594,12 +659,7 @@ unsafe extern "system" fn bar_wnd_proc(
                             if popup_matches {
                                 state.tooltip.hide();
                             } else {
-                                let (label, keys) = btn.kind.tooltip_parts(
-                                    state.phase,
-                                    RecordFormat::ALL[state.format_idx],
-                                    AudioSource::ALL[state.audio_idx],
-                                    state.show_input_hud,
-                                );
+                                let (label, keys) = btn.kind.tooltip_parts(&state.render_view());
                                 state.tooltip.show_for_button(hwnd, btn.rect, label, keys);
                             }
                         } else {
@@ -627,6 +687,7 @@ unsafe extern "system" fn bar_wnd_proc(
         WM_SETCURSOR => {
             let kind = ACTIVE_RECORD.with(|slot| {
                 slot.borrow().as_ref().map(|s| {
+                    let view = s.render_view();
                     let clickable = match s.hovered {
                         Some(RecordBtn::TimerDelay | RecordBtn::Format | RecordBtn::Fps) => {
                             s.phase == RecordPhase::Idle
@@ -635,7 +696,8 @@ unsafe extern "system" fn bar_wnd_proc(
                             s.phase == RecordPhase::Idle
                                 && RecordFormat::ALL[s.format_idx] == RecordFormat::Mp4
                         }
-                        Some(RecordBtn::KeyMouseHud) => true,
+                        Some(RecordBtn::HideSelf) => hide_self_button_clickable(&view),
+                        Some(RecordBtn::KeyMouseHud | RecordBtn::MouseHighlight) => true,
                         Some(RecordBtn::PauseToggle) => {
                             matches!(s.phase, RecordPhase::Recording | RecordPhase::Paused)
                         }
@@ -695,30 +757,55 @@ fn handle_bar_click(hwnd: HWND, pt: pureshot_core::PhysicalPoint) {
         Some(Ok(RecordBtn::Format)) => toggle_popup(RecordPopupKind::Format, true),
         Some(Ok(RecordBtn::Fps)) => toggle_popup(RecordPopupKind::Fps, true),
         Some(Ok(RecordBtn::Audio)) => toggle_popup(RecordPopupKind::Audio, false),
+        Some(Ok(RecordBtn::HideSelf)) => {
+            ACTIVE_RECORD.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    if !hide_self_button_clickable(&state.render_view()) {
+                        return;
+                    }
+                    state.hide_self = !state.hide_self;
+                    state.apply_capture_exclusion();
+                    save_record_prefs(state);
+                    refresh_button_tooltip(state, hwnd, RecordBtn::HideSelf);
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            });
+        }
         Some(Ok(RecordBtn::KeyMouseHud)) => {
             ACTIVE_RECORD.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
                     state.show_input_hud = !state.show_input_hud;
                     state.hud_shared.set_enabled(state.show_input_hud);
-                    if !state.show_input_hud {
+                    if state.show_input_hud {
+                        state.ensure_hud_overlay();
+                    } else if !state.mouse_highlight {
                         if let Some(overlay) = state.hud_overlay.as_mut() {
                             overlay.hide();
                         }
                     }
-                    if let Some(btn) = state
-                        .layout
-                        .buttons
-                        .iter()
-                        .find(|b| b.kind == RecordBtn::KeyMouseHud)
-                    {
-                        let (label, keys) = RecordBtn::KeyMouseHud.tooltip_parts(
-                            state.phase,
-                            RecordFormat::ALL[state.format_idx],
-                            AudioSource::ALL[state.audio_idx],
-                            state.show_input_hud,
-                        );
-                        state.tooltip.show_for_button(hwnd, btn.rect, label, keys);
+                    refresh_button_tooltip(state, hwnd, RecordBtn::KeyMouseHud);
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
                     }
+                }
+            });
+        }
+        Some(Ok(RecordBtn::MouseHighlight)) => {
+            ACTIVE_RECORD.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.mouse_highlight = !state.mouse_highlight;
+                    state.hud_shared.set_mouse_highlight(state.mouse_highlight);
+                    if state.mouse_highlight {
+                        state.ensure_hud_overlay();
+                    } else if !state.show_input_hud {
+                        if let Some(overlay) = state.hud_overlay.as_mut() {
+                            overlay.hide();
+                        }
+                    }
+                    save_record_prefs(state);
+                    refresh_button_tooltip(state, hwnd, RecordBtn::MouseHighlight);
                     unsafe {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
@@ -833,14 +920,14 @@ fn handle_bar_timer(timer_id: usize) {
                     should_close = true;
                 }
             } else if timer_id == TIMER_HUD {
-                if let Some(overlay) = state.hud_overlay.as_mut() {
-                    if state.show_input_hud {
-                        let now = Instant::now();
-                        let snap = state.hud_shared.snapshot(now);
+                if state.show_input_hud || state.mouse_highlight {
+                    let now = Instant::now();
+                    let snap = state.hud_shared.snapshot(now);
+                    if let Some(overlay) = state.hud_overlay.as_mut() {
                         overlay.sync(&snap, &state.hud_glyphs, now);
-                    } else {
-                        overlay.hide();
                     }
+                } else if let Some(overlay) = state.hud_overlay.as_mut() {
+                    overlay.hide();
                 }
             } else if timer_id == TIMER_TICK {
                 match state.phase {

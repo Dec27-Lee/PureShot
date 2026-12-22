@@ -25,13 +25,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowTextW, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, ES_AUTOVSCROLL, ES_MULTILINE,
     ES_READONLY, GWLP_USERDATA, HTCLIENT, MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
     WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
-    WM_SIZE, WM_USER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
-    WS_VISIBLE, WS_VSCROLL,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
+    WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_USER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
 };
 
+use crate::config::AppConfig;
 use crate::floating_ui::{
-    apply_cursor, apply_window_app_icon, blit_surface_with_texts, draw_modern_button,
+    apply_cursor, apply_window_app_icon, blit_surface_with_overlay, draw_modern_button,
     draw_panel_card, mouse_point, track_mouse_leave, window_scale_factor, ButtonStyle,
     ButtonVariant, CursorKind, WM_MOUSELEAVE,
 };
@@ -39,12 +40,18 @@ use crate::render::Surface;
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
 use crate::theme::{
     PanelTheme, ACCENT, DANGER, PANEL_CANVAS_BG, SUCCESS_SOFT, SUCCESS_TEXT, TEXT_HINT,
-    TOOLBAR_BORDER, TOOLBAR_ICON, WHITE,
+    TOOLBAR_ACTIVE, TOOLBAR_BORDER, TOOLBAR_GRIP, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE,
 };
 use crate::translate_layout::{compose_translated_frame, InplaceParagraph};
 
 const WM_OCR_DONE: u32 = WM_USER + 41;
 const WM_TRANS_READY: u32 = WM_USER + 42;
+
+/// 翻译弹窗内可选目标语言，顺序与名称与设置页「翻译目标语言」完全一致。
+const TARGET_LANG_OPTIONS: [(&str, &str); 17] = pureshot_ocr::TARGET_LANGUAGES;
+
+/// 目标语言浮层最多同时显示的行数，超出后通过滚轮滚动。
+const LANG_MENU_MAX_ROWS: usize = 10;
 
 static REGISTER_CLASS: Once = Once::new();
 static ACTIVE_TRANSLATE_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -60,6 +67,7 @@ enum BtnId {
     ToggleTranslate,
     ToggleOverlay,
     ToggleCompare,
+    TargetLang,
     CardCopySource,
     CardCopyTrans,
 }
@@ -68,6 +76,220 @@ enum BtnId {
 struct BtnHit {
     id: BtnId,
     rect: PhysicalRect,
+}
+
+/// 底部操作栏按钮的纯几何布局：最右侧为目标语言，其余按钮依次向左排列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FooterLayout {
+    copy: PhysicalRect,
+    translate: PhysicalRect,
+    overlay: PhysicalRect,
+    compare: PhysicalRect,
+    target_lang: PhysicalRect,
+}
+
+fn compute_footer_layout(width: i32, height: i32, scale: f32, btn_h: i32) -> FooterLayout {
+    let s = scale;
+    let footer_h = (64.0 * s).round() as i32;
+    let pad = (16.0 * s).round() as i32;
+    let gap = (8.0 * s).round() as i32;
+    let by = height - footer_h + (footer_h - btn_h) / 2;
+    let btn_rect = |w: i32, right: i32| PhysicalRect::new(right - w, by, w as u32, btn_h as u32);
+
+    let target_lang = btn_rect((120.0 * s).round() as i32, width - pad);
+    let copy = btn_rect((102.0 * s).round() as i32, target_lang.x - gap);
+    let translate = btn_rect((92.0 * s).round() as i32, copy.x - gap);
+    let overlay = btn_rect((94.0 * s).round() as i32, translate.x - gap);
+    let compare = btn_rect((94.0 * s).round() as i32, overlay.x - gap);
+    FooterLayout {
+        copy,
+        translate,
+        overlay,
+        compare,
+        target_lang,
+    }
+}
+
+/// 目标语言浮层的纯几何布局：固定在语言按钮上方展开，超高时按行滚动。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LangMenuLayout {
+    panel: PhysicalRect,
+    row_h: i32,
+    pad_v: i32,
+    pad_h: i32,
+    visible_rows: usize,
+    /// 第一行对应的选项下标。
+    scroll: usize,
+    item_count: usize,
+}
+
+impl LangMenuLayout {
+    fn item_rect(&self, row: usize) -> PhysicalRect {
+        PhysicalRect::new(
+            self.panel.x + self.pad_h,
+            self.panel.y + self.pad_v + row as i32 * self.row_h,
+            (self.panel.width as i32 - self.pad_h * 2).max(1) as u32,
+            self.row_h.max(1) as u32,
+        )
+    }
+
+    fn max_scroll(&self) -> usize {
+        self.item_count.saturating_sub(self.visible_rows)
+    }
+}
+
+fn compute_lang_menu_layout(
+    anchor: PhysicalRect,
+    client_w: i32,
+    scale: f32,
+    scroll: usize,
+    item_count: usize,
+) -> LangMenuLayout {
+    let s = scale.max(1.0);
+    let margin = (4.0 * s).round() as i32;
+    let panel_w = ((232.0 * s).round() as i32)
+        .min((client_w - margin * 2).max((160.0 * s).round() as i32))
+        .max(1);
+    let row_h = ((30.0 * s).round() as i32).max(1);
+    let pad_v = (6.0 * s).round() as i32;
+    let pad_h = (8.0 * s).round() as i32;
+    let gap = (6.0 * s).round() as i32;
+
+    let available_h = (anchor.y - gap - margin).max(row_h + pad_v * 2);
+    let max_rows = ((available_h - pad_v * 2) / row_h).max(1) as usize;
+    let max_rows = max_rows.clamp(1, LANG_MENU_MAX_ROWS);
+    let visible_rows = item_count.clamp(1, max_rows);
+    let panel_h = visible_rows as i32 * row_h + pad_v * 2;
+    let max_x = (client_w - panel_w - margin).max(margin);
+    let panel_x = (anchor.right() - panel_w).clamp(margin, max_x);
+    let panel_y = (anchor.y - gap - panel_h).max(margin);
+    let scroll = scroll.min(item_count.saturating_sub(visible_rows));
+
+    LangMenuLayout {
+        panel: PhysicalRect::new(panel_x, panel_y, panel_w as u32, panel_h.max(1) as u32),
+        row_h,
+        pad_v,
+        pad_h,
+        visible_rows,
+        scroll,
+        item_count,
+    }
+}
+
+/// 打开浮层时把当前选中语言滚动到可见区域；其余情况保持用户滚动位置。
+fn lang_scroll_for_selection(layout: &LangMenuLayout, selected: usize) -> usize {
+    let selected = selected.min(layout.item_count.saturating_sub(1));
+    if selected < layout.scroll {
+        selected
+    } else if selected >= layout.scroll + layout.visible_rows {
+        (selected + 1 - layout.visible_rows).min(layout.max_scroll())
+    } else {
+        layout.scroll
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LangMenuHit {
+    /// 命中某个选项（TARGET_LANG_OPTIONS 下标）。
+    Item(usize),
+    /// 命中浮层留白或滚动条，仅吞掉点击，不关闭。
+    Inside,
+    /// 浮层外，按下即关闭。
+    Outside,
+}
+
+fn hit_lang_menu(layout: &LangMenuLayout, pt: PhysicalPoint) -> LangMenuHit {
+    if !layout.panel.contains(pt) {
+        return LangMenuHit::Outside;
+    }
+    for row in 0..layout.visible_rows {
+        if layout.item_rect(row).contains(pt) {
+            return LangMenuHit::Item(layout.scroll + row);
+        }
+    }
+    LangMenuHit::Inside
+}
+
+/// 空字符串按 `auto` 处理，其余语言代码按原样使用。
+fn normalize_target_lang(code: &str) -> &str {
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        "auto"
+    } else {
+        trimmed
+    }
+}
+
+fn target_lang_option_index(code: &str) -> Option<usize> {
+    let norm = normalize_target_lang(code);
+    TARGET_LANG_OPTIONS.iter().position(|(key, _)| *key == norm)
+}
+
+/// 按钮上显示的短名；未知代码回退显示代码本身，便于用户发现配置异常。
+fn target_lang_short_label(code: &str) -> String {
+    let norm = normalize_target_lang(code);
+    if norm == "auto" {
+        return "自动".to_string();
+    }
+    TARGET_LANG_OPTIONS
+        .iter()
+        .find(|(key, _)| *key == norm)
+        .map(|(_, name)| (*name).to_string())
+        .unwrap_or_else(|| norm.to_string())
+}
+
+/// 选中某个选项；返回目标语言是否真的发生变化。
+fn select_target_lang(config: &mut TranslateConfig, index: usize) -> bool {
+    let Some(&(code, _)) = TARGET_LANG_OPTIONS.get(index) else {
+        return false;
+    };
+    let changed = normalize_target_lang(&config.target_lang) != code;
+    config.target_lang = code.to_string();
+    changed
+}
+
+/// 切换语言后是否需要清空旧译文并重新请求：已有翻译结果、正在翻译或上次翻译失败。
+fn language_change_needs_retranslate(
+    source_text: &str,
+    trans_loading: bool,
+    full_translated: &str,
+    translation_error: Option<&str>,
+) -> bool {
+    !source_text.trim().is_empty()
+        && (trans_loading || !full_translated.trim().is_empty() || translation_error.is_some())
+}
+
+/// 读盘合并后写回目标语言，避免用启动时的内存快照覆盖其他设置。
+fn persist_target_lang(code: &str) -> std::io::Result<()> {
+    let mut config = AppConfig::load();
+    config.translate_target_lang = code.to_string();
+    config.save()
+}
+
+/// 选中浮层选项：更新窗口内配置、写回磁盘，并视情况清空旧译文重新翻译。
+fn apply_lang_selection(hwnd: HWND, st: &mut TranslateWinState, index: usize) {
+    let Some(&(code, _)) = TARGET_LANG_OPTIONS.get(index) else {
+        st.set_lang_menu_open(false);
+        let _ = unsafe { InvalidateRect(hwnd, None, false) };
+        return;
+    };
+    st.set_lang_menu_open(false);
+    if !select_target_lang(&mut st.translate_config, index) {
+        let _ = unsafe { InvalidateRect(hwnd, None, false) };
+        return;
+    }
+    st.toast = persist_target_lang(code)
+        .err()
+        .map(|_| "语言已切换，保存失败");
+    if language_change_needs_retranslate(
+        &st.source_full_text,
+        st.trans_loading,
+        &st.full_translated,
+        st.translation_error.as_deref(),
+    ) {
+        trigger_translation_if_needed(hwnd, st, true);
+    }
+    let _ = unsafe { InvalidateRect(hwnd, None, false) };
 }
 
 struct SelectableWord {
@@ -82,6 +304,8 @@ struct OcrPayload {
 }
 
 struct TransPayload {
+    /// 发起请求时的序号；切换语言后旧请求的结果会被丢弃。
+    seq: u64,
     full_translated: String,
     /// 与 OCR 段落一一对应的译文，用于原位覆盖渲染。
     paragraph_translations: Vec<String>,
@@ -135,6 +359,13 @@ struct TranslateWinState {
     translation_error: Option<String>,
     toast: Option<&'static str>,
     btns: Vec<BtnHit>,
+    lang_menu_open: bool,
+    lang_scroll: usize,
+    lang_menu: Option<LangMenuLayout>,
+    lang_hits: Vec<(usize, PhysicalRect)>,
+    hovered_lang: Option<usize>,
+    /// 翻译请求序号：切换语言后递增，用于丢弃旧语言的过期结果。
+    trans_request_seq: u64,
 }
 
 fn map_img_to_client(
@@ -297,6 +528,42 @@ impl TranslateWinState {
                 let _ = ShowWindow(self.trans_edit, SW_HIDE);
             }
         }
+    }
+
+    /// 打开/关闭目标语言浮层；打开时隐藏原生 EDIT，避免子窗口盖在自绘浮层之上。
+    fn set_lang_menu_open(&mut self, open: bool) {
+        if self.lang_menu_open == open {
+            return;
+        }
+        self.lang_menu_open = open;
+        self.hovered_lang = None;
+        if open {
+            unsafe {
+                let _ = ShowWindow(self.source_edit, SW_HIDE);
+                let _ = ShowWindow(self.trans_edit, SW_HIDE);
+            }
+        } else {
+            self.lang_menu = None;
+            self.lang_hits.clear();
+            self.sync_compare_edits();
+        }
+    }
+
+    /// 展开浮层，并把当前选中的语言滚动到可见区域。
+    fn open_lang_menu(&mut self) {
+        let Some(anchor) = self
+            .btns
+            .iter()
+            .find(|b| b.id == BtnId::TargetLang)
+            .map(|b| b.rect)
+        else {
+            return;
+        };
+        let selected = target_lang_option_index(&self.translate_config.target_lang).unwrap_or(0);
+        let layout =
+            compute_lang_menu_layout(anchor, self.width, self.scale, 0, TARGET_LANG_OPTIONS.len());
+        self.lang_scroll = lang_scroll_for_selection(&layout, selected);
+        self.set_lang_menu_open(true);
     }
 }
 
@@ -469,6 +736,12 @@ pub fn spawn_translate_window(
         translation_error: None,
         toast: None,
         btns: Vec::with_capacity(8),
+        lang_menu_open: false,
+        lang_scroll: 0,
+        lang_menu: None,
+        lang_hits: Vec::new(),
+        hovered_lang: None,
+        trans_request_seq: 0,
     });
     state.sync_compare_edits();
 
@@ -519,16 +792,22 @@ pub fn spawn_translate_window(
 }
 
 /// 按需启动后台翻译（仅当用户主动点击「显示译文」或「译文覆盖」时触发）。
-fn trigger_translation_if_needed(hwnd: HWND, st: &mut TranslateWinState) {
-    if st.trans_loading || st.source_full_text.trim().is_empty() {
+/// `force` 用于切换目标语言后重译：即使上一轮已完成或仍在请求，也发起新请求并用序号丢弃旧结果。
+fn trigger_translation_if_needed(hwnd: HWND, st: &mut TranslateWinState, force: bool) {
+    if st.source_full_text.trim().is_empty() {
+        return;
+    }
+    if st.trans_loading && !force {
         return;
     }
     // 成功翻译后不再重复请求；失败时允许重试。
     let finished = st.translation_error.is_none() && !st.full_translated.is_empty();
-    if finished {
+    if finished && !force {
         return;
     }
 
+    st.trans_request_seq = st.trans_request_seq.wrapping_add(1);
+    let request_seq = st.trans_request_seq;
     st.trans_loading = true;
     st.translation_error = None;
     st.full_translated.clear();
@@ -656,6 +935,7 @@ fn trigger_translation_if_needed(hwnd: HWND, st: &mut TranslateWinState) {
         };
 
         let tp = Box::into_raw(Box::new(TransPayload {
+            seq: request_seq,
             full_translated,
             paragraph_translations,
             translated_frame,
@@ -793,6 +1073,80 @@ fn blit_scaled_frame(
     }
 }
 
+fn draw_lang_menu_overlay(
+    surface: &mut Surface<'_>,
+    texts: &mut Vec<TextRun>,
+    layout: &LangMenuLayout,
+    current_lang: &str,
+    hovered: Option<usize>,
+    pt: PanelTheme,
+) {
+    let s = pt.scale;
+    let panel = layout.panel;
+    surface.draw_soft_shadow(panel, 10.0 * s, (3.0 * s).round() as i32);
+    surface.fill_rounded_rect(panel, pt.card_radius, WHITE);
+    surface.stroke_rounded_rect(panel, pt.card_radius, 1.0, TOOLBAR_BORDER);
+
+    let max_scroll = layout.max_scroll();
+    let scrollbar_w = ((3.0 * s).round() as i32).max(1);
+    let scrollbar_x = panel.right() - (8.0 * s).round() as i32 - scrollbar_w;
+    if max_scroll > 0 {
+        let track_y = panel.y + layout.pad_v;
+        let track_h = (panel.height as i32 - layout.pad_v * 2).max(1);
+        surface.fill_rounded_rect(
+            PhysicalRect::new(scrollbar_x, track_y, scrollbar_w as u32, track_h as u32),
+            scrollbar_w as f32 * 0.5,
+            TOOLBAR_HOVER,
+        );
+        let min_thumb = (18.0 * s).round() as i32;
+        let thumb_h = (track_h * layout.visible_rows as i32 / layout.item_count.max(1) as i32)
+            .clamp(min_thumb, track_h);
+        let thumb_y = track_y + (track_h - thumb_h) * layout.scroll as i32 / max_scroll as i32;
+        surface.fill_rounded_rect(
+            PhysicalRect::new(
+                scrollbar_x,
+                thumb_y,
+                scrollbar_w as u32,
+                thumb_h.max(1) as u32,
+            ),
+            scrollbar_w as f32 * 0.5,
+            TOOLBAR_GRIP,
+        );
+    }
+
+    for row in 0..layout.visible_rows {
+        let index = layout.scroll + row;
+        let Some(&(code, name)) = TARGET_LANG_OPTIONS.get(index) else {
+            continue;
+        };
+        let rc = layout.item_rect(row);
+        let selected = code == current_lang;
+        if selected {
+            surface.fill_rounded_rect(rc, 6.0 * s, TOOLBAR_ACTIVE);
+        } else if hovered == Some(index) {
+            surface.fill_rounded_rect(rc, 6.0 * s, TOOLBAR_HOVER);
+        }
+        let mut text_w = (rc.width as i32 - (16.0 * s).round() as i32).max(20);
+        if max_scroll > 0 {
+            text_w = (text_w - scrollbar_w - (6.0 * s).round() as i32).max(20);
+        }
+        texts.push(TextRun {
+            x: rc.x + (8.0 * s).round() as i32,
+            y: rc.y,
+            width: text_w,
+            height: rc.height as i32,
+            text: name.into(),
+            style: if selected {
+                TextStyle::UiBodySemibold
+            } else {
+                TextStyle::UiBody
+            },
+            align: TextAlign::LeftEllipsis,
+            color: if selected { ACCENT } else { TOOLBAR_ICON },
+        });
+    }
+}
+
 fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
     let w = st.width;
     let h = st.height;
@@ -824,6 +1178,30 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
 
     st.btns.clear();
     let mut texts = Vec::with_capacity(40);
+
+    // 底部按钮与目标语言浮层的几何在绘制前一次算定，供绘制与命中测试共用。
+    let footer = compute_footer_layout(w, h, s, pt.btn_h);
+    let lang_menu_layout = if st.lang_menu_open {
+        let layout = compute_lang_menu_layout(
+            footer.target_lang,
+            w,
+            s,
+            st.lang_scroll,
+            TARGET_LANG_OPTIONS.len(),
+        );
+        st.lang_scroll = layout.scroll;
+        Some(layout)
+    } else {
+        None
+    };
+    st.lang_menu = lang_menu_layout;
+    st.lang_hits.clear();
+    if let Some(layout) = lang_menu_layout {
+        for row in 0..layout.visible_rows {
+            st.lang_hits
+                .push((layout.scroll + row, layout.item_rect(row)));
+        }
+    }
 
     // 1. 铺底画布与左侧原图（译文覆盖开启时直接显示已合成的成品图）
     {
@@ -970,29 +1348,13 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
         surface.fill_rect(0, fy, w, footer_h, WHITE);
         surface.fill_rect(0, fy, w, 1, TOOLBAR_BORDER);
 
-        let b_gap = (8.0 * s).round() as i32;
-        let by = fy + (footer_h - pt.btn_h) / 2;
         let has_words = !st.words.is_empty() || !st.source_full_text.trim().is_empty();
 
-        let cmp_w = (94.0 * s).round() as i32;
-        let ovl_w = (94.0 * s).round() as i32;
-        let trans_w = (92.0 * s).round() as i32;
-        let copy_w = (102.0 * s).round() as i32;
-
-        let cmp_rc = PhysicalRect::new(w - pad - cmp_w, by, cmp_w as u32, pt.btn_h as u32);
-        let ovl_rc = PhysicalRect::new(cmp_rc.x - b_gap - ovl_w, by, ovl_w as u32, pt.btn_h as u32);
-        let trans_rc = PhysicalRect::new(
-            ovl_rc.x - b_gap - trans_w,
-            by,
-            trans_w as u32,
-            pt.btn_h as u32,
-        );
-        let copy_rc = PhysicalRect::new(
-            trans_rc.x - b_gap - copy_w,
-            by,
-            copy_w as u32,
-            pt.btn_h as u32,
-        );
+        let copy_rc = footer.copy;
+        let trans_rc = footer.translate;
+        let ovl_rc = footer.overlay;
+        let cmp_rc = footer.compare;
+        let lang_rc = footer.target_lang;
 
         let overlay_ready = st.show_translation_overlay && st.translated_frame.is_some();
         let copy_label = if overlay_ready {
@@ -1066,6 +1428,19 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
             pt,
             &mut texts,
         );
+        let lang_label = target_lang_short_label(&st.translate_config.target_lang);
+        draw_modern_button(
+            &mut surface,
+            lang_rc,
+            &lang_label,
+            ButtonStyle {
+                variant: ButtonVariant::Secondary,
+                hovered: st.hovered_btn == Some(BtnId::TargetLang),
+                disabled: false,
+            },
+            pt,
+            &mut texts,
+        );
 
         st.btns.push(BtnHit {
             id: BtnId::CopySelection,
@@ -1082,6 +1457,10 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
         st.btns.push(BtnHit {
             id: BtnId::ToggleCompare,
             rect: cmp_rc,
+        });
+        st.btns.push(BtnHit {
+            id: BtnId::TargetLang,
+            rect: lang_rc,
         });
 
         // 左侧状态 / 错误原因 / 复制成功 Toast
@@ -1151,7 +1530,26 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
         }
     }
 
-    blit_surface_with_texts(hdc, w, h, &st.bgra, &st.fonts, &texts);
+    let menu_overlay = st.lang_menu.map(|layout| {
+        (
+            layout,
+            normalize_target_lang(&st.translate_config.target_lang).to_string(),
+            st.hovered_lang,
+        )
+    });
+    blit_surface_with_overlay(
+        hdc,
+        w,
+        h,
+        &st.bgra,
+        &st.fonts,
+        &texts,
+        move |surface, overlay_texts| {
+            if let Some((layout, current_lang, hovered)) = menu_overlay {
+                draw_lang_menu_overlay(surface, overlay_texts, &layout, &current_lang, hovered, pt);
+            }
+        },
+    );
 }
 
 unsafe extern "system" fn translate_wnd_proc(
@@ -1188,7 +1586,10 @@ unsafe extern "system" fn translate_wnd_proc(
                 if nw > 0 && nh > 0 {
                     st.width = nw;
                     st.height = nh;
-                    st.sync_compare_edits();
+                    // 浮层打开时 EDIT 保持隐藏，关闭浮层后再统一恢复。
+                    if !st.lang_menu_open {
+                        st.sync_compare_edits();
+                    }
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
@@ -1252,7 +1653,7 @@ unsafe extern "system" fn translate_wnd_proc(
                                 st.show_translation_pane = true;
                                 st.show_translation_overlay = true;
                                 st.sync_compare_edits();
-                                trigger_translation_if_needed(hwnd, st);
+                                trigger_translation_if_needed(hwnd, st, false);
                             }
                         }
                         Err(e) => {
@@ -1274,25 +1675,28 @@ unsafe extern "system" fn translate_wnd_proc(
                 let tp = Box::from_raw(lparam.0 as *mut TransPayload);
                 if !ptr.is_null() {
                     let st = &mut *ptr;
-                    st.trans_loading = false;
-                    st.full_translated = tp.full_translated;
-                    st.paragraph_translations = tp.paragraph_translations;
-                    st.translated_frame = tp.translated_frame;
-                    st.translation_error = tp.error;
-                    let display = if let Some(err) = &st.translation_error {
-                        format!(
-                            "翻译失败：{err}\r\n\r\n排查建议：\r\n\
-                             1. 在线免 Key 翻译（Google）在部分网络会被限流，建议优先配置 AI 翻译\r\n\
-                             2. 「设置中心 → 翻译」分页可独立配置 AI 翻译（无需与 OCR 共用接口），未配置时会使用免 Key 在线翻译\r\n\
-                             3. 检查网络代理，或更换可用的 AI 翻译服务"
-                        )
-                    } else if st.full_translated.trim().is_empty() {
-                        "翻译结果为空。".to_string()
-                    } else {
-                        to_crlf(&st.full_translated)
-                    };
-                    let _ = SetWindowTextW(st.trans_edit, &HSTRING::from(display));
-                    let _ = InvalidateRect(hwnd, None, false);
+                    // 切换语言后旧请求的结果直接丢弃，避免覆盖新语言的翻译状态。
+                    if tp.seq == st.trans_request_seq {
+                        st.trans_loading = false;
+                        st.full_translated = tp.full_translated;
+                        st.paragraph_translations = tp.paragraph_translations;
+                        st.translated_frame = tp.translated_frame;
+                        st.translation_error = tp.error;
+                        let display = if let Some(err) = &st.translation_error {
+                            format!(
+                                "翻译失败：{err}\r\n\r\n排查建议：\r\n\
+                                 1. 在线免 Key 翻译（Google）在部分网络会被限流，建议优先配置 AI 翻译\r\n\
+                                 2. 「设置中心 → 翻译」分页可独立配置 AI 翻译（无需与 OCR 共用接口），未配置时会使用免 Key 在线翻译\r\n\
+                                 3. 检查网络代理，或更换可用的 AI 翻译服务"
+                            )
+                        } else if st.full_translated.trim().is_empty() {
+                            "翻译结果为空。".to_string()
+                        } else {
+                            to_crlf(&st.full_translated)
+                        };
+                        let _ = SetWindowTextW(st.trans_edit, &HSTRING::from(display));
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
             }
             LRESULT(0)
@@ -1313,6 +1717,31 @@ unsafe extern "system" fn translate_wnd_proc(
                 if !st.tracking {
                     track_mouse_leave(hwnd);
                     st.tracking = true;
+                }
+                if st.lang_menu_open {
+                    let next_lang =
+                        st.lang_menu
+                            .as_ref()
+                            .and_then(|layout| match hit_lang_menu(layout, pt) {
+                                LangMenuHit::Item(index) => Some(index),
+                                _ => None,
+                            });
+                    if next_lang != st.hovered_lang {
+                        let prev_lang = st.hovered_lang;
+                        st.hovered_lang = next_lang;
+                        for index in [prev_lang, next_lang].into_iter().flatten() {
+                            if let Some((_, rc)) = st.lang_hits.iter().find(|(i, _)| *i == index) {
+                                let rc = RECT {
+                                    left: rc.x - 2,
+                                    top: rc.y - 2,
+                                    right: rc.right() + 2,
+                                    bottom: rc.bottom() + 2,
+                                };
+                                let _ = InvalidateRect(hwnd, Some(&rc), false);
+                            }
+                        }
+                    }
+                    return LRESULT(0);
                 }
                 if st.drag_anchor.is_some() {
                     st.drag_current = Some(pt);
@@ -1355,6 +1784,17 @@ unsafe extern "system" fn translate_wnd_proc(
             if !ptr.is_null() {
                 let st = &mut *ptr;
                 st.tracking = false;
+                if let Some(index) = st.hovered_lang.take() {
+                    if let Some((_, rc)) = st.lang_hits.iter().find(|(i, _)| *i == index) {
+                        let rc = RECT {
+                            left: rc.x - 2,
+                            top: rc.y - 2,
+                            right: rc.right() + 2,
+                            bottom: rc.bottom() + 2,
+                        };
+                        let _ = InvalidateRect(hwnd, Some(&rc), false);
+                    }
+                }
                 let prev_btn = st.hovered_btn.take();
                 let prev_word = st.hovered_word.take();
                 if prev_word.is_some() {
@@ -1373,11 +1813,37 @@ unsafe extern "system" fn translate_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_MOUSEWHEEL => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                if st.lang_menu_open {
+                    let delta = ((wparam.0 >> 16) as i16) as i32;
+                    let step = if delta > 0 {
+                        -1
+                    } else if delta < 0 {
+                        1
+                    } else {
+                        0
+                    };
+                    if step != 0 {
+                        let max_scroll = st.lang_menu.as_ref().map_or(0, |m| m.max_scroll()) as i32;
+                        let next = (st.lang_scroll as i32 + step).clamp(0, max_scroll) as usize;
+                        if next != st.lang_scroll {
+                            st.lang_scroll = next;
+                            st.hovered_lang = None;
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                    return LRESULT(0);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_SETCURSOR => {
             let hit_test = (lparam.0 & 0xFFFF) as u32;
             if !ptr.is_null() && wparam.0 == hwnd.0 as usize && hit_test == HTCLIENT {
                 let st = &*ptr;
-                let kind = if st.hovered_btn.is_some() {
+                let kind = if st.hovered_btn.is_some() || st.hovered_lang.is_some() {
                     CursorKind::Hand
                 } else if st.drag_anchor.is_some() || st.hovered_word.is_some() {
                     CursorKind::IBeam
@@ -1411,6 +1877,22 @@ unsafe extern "system" fn translate_wnd_proc(
             if !ptr.is_null() {
                 let st = &mut *ptr;
                 let pt = mouse_point(lparam);
+                // 目标语言浮层命中优先于底层按钮与原图划选；浮层外点击只负责关闭。
+                if st.lang_menu_open {
+                    match st
+                        .lang_menu
+                        .as_ref()
+                        .map(|layout| hit_lang_menu(layout, pt))
+                    {
+                        Some(LangMenuHit::Item(index)) => apply_lang_selection(hwnd, st, index),
+                        Some(LangMenuHit::Inside) => {}
+                        _ => {
+                            st.set_lang_menu_open(false);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 if let Some(btn) = st.btns.iter().find(|b| b.rect.contains(pt)).map(|b| b.id) {
                     match btn {
                         BtnId::CopySelection => {
@@ -1446,7 +1928,7 @@ unsafe extern "system" fn translate_wnd_proc(
                                 st.show_translation_pane = !st.show_translation_pane;
                                 if st.show_translation_pane {
                                     st.show_compare_pane = true;
-                                    trigger_translation_if_needed(hwnd, st);
+                                    trigger_translation_if_needed(hwnd, st, false);
                                 }
                                 st.sync_compare_edits();
                                 st.toast = None;
@@ -1463,7 +1945,7 @@ unsafe extern "system" fn translate_wnd_proc(
                             if !st.source_full_text.trim().is_empty() {
                                 st.show_translation_overlay = !st.show_translation_overlay;
                                 if st.show_translation_overlay {
-                                    trigger_translation_if_needed(hwnd, st);
+                                    trigger_translation_if_needed(hwnd, st, false);
                                 }
                                 st.toast = None;
                             }
@@ -1471,6 +1953,10 @@ unsafe extern "system" fn translate_wnd_proc(
                         BtnId::ToggleCompare => {
                             st.show_compare_pane = !st.show_compare_pane;
                             st.sync_compare_edits();
+                            st.toast = None;
+                        }
+                        BtnId::TargetLang => {
+                            st.open_lang_menu();
                             st.toast = None;
                         }
                     }
@@ -1505,7 +1991,12 @@ unsafe extern "system" fn translate_wnd_proc(
             if !ptr.is_null() {
                 let st = &mut *ptr;
                 if vk == VK_ESCAPE.0 {
-                    let _ = DestroyWindow(hwnd);
+                    if st.lang_menu_open {
+                        st.set_lang_menu_open(false);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    } else {
+                        let _ = DestroyWindow(hwnd);
+                    }
                 } else if ctrl_down && vk == b'C' as u16 {
                     let text = st.selected_text();
                     if !text.trim().is_empty() && write_text_to_clipboard(&text).is_ok() {
@@ -1540,4 +2031,106 @@ unsafe extern "system" fn translate_wnd_proc(
 
 fn to_crlf(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn option_codes() -> Vec<&'static str> {
+        TARGET_LANG_OPTIONS.iter().map(|(code, _)| *code).collect()
+    }
+
+    #[test]
+    fn target_lang_options_match_settings_page_order() {
+        assert_eq!(TARGET_LANG_OPTIONS.len(), 17);
+        assert_eq!(
+            TARGET_LANG_OPTIONS,
+            crate::settings_ui::TRANSLATE_LANG_OPTIONS
+        );
+        assert_eq!(
+            option_codes(),
+            vec![
+                "auto", "zh-CN", "zh-TW", "en", "ja", "ko", "fr", "de", "es", "pt", "ru", "it",
+                "ar", "th", "vi", "id", "hi",
+            ]
+        );
+    }
+
+    #[test]
+    fn target_lang_label_defaults_to_auto_and_falls_back_to_code() {
+        assert_eq!(target_lang_short_label(""), "自动");
+        assert_eq!(target_lang_short_label("auto"), "自动");
+        assert_eq!(target_lang_short_label("zh-CN"), "简体中文");
+        assert_eq!(target_lang_short_label("fr"), "法文");
+        assert_eq!(target_lang_short_label("xx-YY"), "xx-YY");
+    }
+
+    #[test]
+    fn selecting_option_updates_translate_config_target() {
+        let mut config = TranslateConfig::default();
+        assert_eq!(config.target_lang, "auto");
+        assert!(select_target_lang(&mut config, 6));
+        assert_eq!(config.target_lang, "fr");
+        assert!(!select_target_lang(&mut config, 6));
+        assert!(select_target_lang(&mut config, 0));
+        assert_eq!(config.target_lang, "auto");
+        assert!(!select_target_lang(&mut config, 99));
+        assert_eq!(config.target_lang, "auto");
+    }
+
+    #[test]
+    fn lang_menu_fits_window_and_last_item_reachable_by_scroll() {
+        let footer = compute_footer_layout(660, 400, 1.0, 36);
+        assert!(footer.target_lang.right() <= 660);
+        assert!(footer.target_lang.x > footer.compare.x);
+        assert_eq!(target_lang_option_index(""), Some(0));
+        assert_eq!(target_lang_option_index("fr"), Some(6));
+        let layout = compute_lang_menu_layout(footer.target_lang, 660, 1.0, 0, 17);
+        assert!(layout.visible_rows >= 1);
+        assert!(layout.visible_rows < 17, "默认窗口高度下 17 项应需要滚动");
+        assert!(layout.panel.x >= 0);
+        assert!(layout.panel.right() <= 660);
+        assert!(layout.panel.y >= 0);
+        assert!(layout.panel.bottom() <= footer.target_lang.y);
+
+        let last_scroll = lang_scroll_for_selection(&layout, 16);
+        assert_eq!(last_scroll, layout.max_scroll());
+        let scrolled = compute_lang_menu_layout(footer.target_lang, 660, 1.0, last_scroll, 17);
+        assert_eq!(scrolled.scroll + scrolled.visible_rows - 1, 16);
+        let last_rect = scrolled.item_rect(scrolled.visible_rows - 1);
+        assert!(scrolled
+            .panel
+            .contains(PhysicalPoint::new(last_rect.x + 1, last_rect.y + 1)));
+        assert!(last_rect.bottom() <= scrolled.panel.bottom());
+    }
+
+    #[test]
+    fn lang_menu_hit_distinguishes_item_padding_and_outside() {
+        let footer = compute_footer_layout(900, 600, 1.0, 36);
+        let layout = compute_lang_menu_layout(footer.target_lang, 900, 1.0, 3, 17);
+        let row0 = layout.item_rect(0);
+        let item_pt = PhysicalPoint::new(row0.x + 4, row0.y + row0.height as i32 / 2);
+        assert_eq!(hit_lang_menu(&layout, item_pt), LangMenuHit::Item(3));
+        let padding_pt = PhysicalPoint::new(layout.panel.x + 1, layout.panel.y + 1);
+        assert_eq!(hit_lang_menu(&layout, padding_pt), LangMenuHit::Inside);
+        let outside = PhysicalPoint::new(layout.panel.x - 5, layout.panel.y + 10);
+        assert_eq!(hit_lang_menu(&layout, outside), LangMenuHit::Outside);
+    }
+
+    #[test]
+    fn language_switch_retranslates_only_when_translation_exists() {
+        assert!(!language_change_needs_retranslate("", false, "", None));
+        assert!(!language_change_needs_retranslate("hello", false, "", None));
+        assert!(language_change_needs_retranslate("hello", true, "", None));
+        assert!(language_change_needs_retranslate(
+            "hello", false, "你好", None
+        ));
+        assert!(language_change_needs_retranslate(
+            "hello",
+            false,
+            "",
+            Some("err")
+        ));
+    }
 }

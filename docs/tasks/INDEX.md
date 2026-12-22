@@ -19,5 +19,5 @@
 
 | 任务 ID | 任务 | 涉及模块 | 当前状态 | 相关文档 | 任务概述 |
 | --- | --- | --- | --- | --- | --- |
-| 20261218-dec27lee-PFAVLFPM | 飞书对齐与架构优化方案 | `docs/`<br>`crates/`<br>`CLAUDE.md` | 本地性能调查完成，转入人工／外部验证 | [文档](202612/20261218-dec27lee-PFAVLFPM-飞书对齐与架构优化方案.md) | 当前 180 个测试定义，第 20 轮滑窗优化及复审完成。行主序候选在 12/12 对比更慢已否决；实际 app 副本确认离屏马赛克特效约 174–187 ms 为主导，不新增性能重写，不等于风险已解决。剩余 Windows 人工验证、macOS runner/真机、Actions 执行、配置消费契约及早期冒烟待补证。 |
+| 20261218-dec27lee-PFAVLFPM | 飞书对齐与架构优化方案 | `docs/`<br>`crates/`<br>`CLAUDE.md` | 飞书 P0/P1 与第 37 轮工程遗留均完成并通过用户验收 | [文档](202612/20261218-dec27lee-PFAVLFPM-飞书对齐与架构优化方案.md) | 第 37 轮：截图态草稿导出改为先完成草稿再合成（含橡皮擦），修复无图元丢草稿与虚线烘入；主工具栏按显示器宽度拟合有效缩放，窄屏高 DPI 不再裁切且常规尺寸不变；`settings_ui` 5524 行拆为 pages/ 与 state/render/hit/input/dialogs/update，纯移动；依赖感知缓存经核实非缺陷、仍待冻结设计。293 个测试定义、release 2,055,168 字节；用户实机验证通过。剩余：P2 三项、macOS 路线、发版流程未开始。 |
 | 20261218-dec27lee-D7MSAHQ7 | 品牌独立迁移 | `Cargo.toml`<br>`crates/`<br>`docs/`<br>`CLAUDE.md` | 已完成 | [文档](202612/20261218-dec27lee-D7MSAHQ7-品牌独立迁移.md) | 脱离 RustPin 上游：更名 PureShot、仓库独立、历史清零、crate 改名 pureshot-*、移除 CNB 更新源、按 lingcub 方案搭建 docs 与任务台账。三件套门禁全绿。 |

@@ -43,6 +43,20 @@ use windows::Win32::Graphics::Gdi::{
 
 use crate::theme::FONT_UI_FAMILY;
 
+pub(crate) const CANVAS_TEXT_MASK_MAX_WIDTH: i32 = 2048;
+pub(crate) const CANVAS_TEXT_MASK_MAX_HEIGHT: i32 = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CanvasTextMetrics {
+    pub width: f32,
+    pub height: f32,
+    pub mask_width: i32,
+    pub mask_height: i32,
+    pub pad_left: i32,
+    pub pad_top: i32,
+    pub clipped: bool,
+}
+
 fn dwrite_font_weight(weight: FontWeight) -> DWRITE_FONT_WEIGHT {
     match weight {
         FontWeight::Normal => DWRITE_FONT_WEIGHT_NORMAL,
@@ -68,6 +82,7 @@ struct DwriteEngine {
     measure_formats: HashMap<(TextStyle, u16), IDWriteTextFormat>,
     width_cache: HashMap<(TextStyle, u16, String), f32>,
     px_width_cache: HashMap<(i32, bool, String), f32>,
+    canvas_metrics_cache: HashMap<(i32, bool, bool, String), CanvasTextMetrics>,
     caret_offset_cache: HashMap<(i32, bool, bool), (i32, i32)>,
 }
 
@@ -177,6 +192,7 @@ impl DwriteEngine {
                 measure_formats: HashMap::with_capacity(24),
                 width_cache: HashMap::with_capacity(256),
                 px_width_cache: HashMap::with_capacity(256),
+                canvas_metrics_cache: HashMap::with_capacity(256),
                 caret_offset_cache: HashMap::with_capacity(16),
             };
             eng.apply_ui_text_mode();
@@ -362,6 +378,27 @@ impl DwriteEngine {
         self.px_width_cache.insert(cache_key, width);
         width
     }
+
+    fn measure_canvas_metrics_px(
+        &mut self,
+        text: &str,
+        font_px: i32,
+        bold: bool,
+        italic: bool,
+    ) -> CanvasTextMetrics {
+        let px = font_px.max(10);
+        let cache_key = (px, bold, italic, text.to_string());
+        if let Some(&metrics) = self.canvas_metrics_cache.get(&cache_key) {
+            return metrics;
+        }
+        let metrics =
+            measure_canvas_text_metrics_with_factory(&self.dwrite, text, px as f32, bold, italic);
+        if self.canvas_metrics_cache.len() >= 1024 {
+            self.canvas_metrics_cache.clear();
+        }
+        self.canvas_metrics_cache.insert(cache_key, metrics);
+        metrics
+    }
 }
 
 thread_local! {
@@ -451,6 +488,92 @@ pub(crate) fn create_canvas_text_layout(
         let text_h = metrics.height;
         Some((layout, metrics.left, metrics.top, text_w, text_h))
     }
+}
+
+fn canvas_text_metrics_from_layout(
+    layout: &IDWriteTextLayout,
+    font_px: i32,
+    italic: bool,
+    width: f32,
+    height: f32,
+) -> CanvasTextMetrics {
+    let overhang = unsafe { layout.GetOverhangMetrics().unwrap_or_default() };
+    let pad_left = overhang.left.max(0.0).ceil() as i32 + 2;
+    let pad_top = overhang.top.max(0.0).ceil() as i32 + 2;
+    let pad_right =
+        overhang.right.max(0.0).ceil() as i32 + if italic { (font_px / 4).max(4) } else { 3 };
+    let pad_bottom = overhang.bottom.max(0.0).ceil() as i32 + 2;
+    let raw_width = width.ceil() as i32 + pad_left + pad_right;
+    let raw_height = height.ceil() as i32 + pad_top + pad_bottom;
+    CanvasTextMetrics {
+        width,
+        height,
+        mask_width: raw_width.clamp(4, CANVAS_TEXT_MASK_MAX_WIDTH),
+        mask_height: raw_height.clamp(4, CANVAS_TEXT_MASK_MAX_HEIGHT),
+        pad_left,
+        pad_top,
+        clipped: raw_width > CANVAS_TEXT_MASK_MAX_WIDTH || raw_height > CANVAS_TEXT_MASK_MAX_HEIGHT,
+    }
+}
+
+fn fallback_canvas_text_metrics(text: &str, font_px: i32, italic: bool) -> CanvasTextMetrics {
+    let px = font_px.max(10);
+    let width = if text.is_empty() {
+        0.0
+    } else {
+        fallback_estimate_width_px(text, px)
+    };
+    let height = if text.is_empty() {
+        0.0
+    } else {
+        px as f32 * 1.4
+    };
+    let pad_left = 2;
+    let pad_top = 2;
+    let pad_right = if italic { (px / 4).max(4) } else { 3 };
+    let pad_bottom = 2;
+    let raw_width = width.ceil() as i32 + pad_left + pad_right;
+    let raw_height = height.ceil() as i32 + pad_top + pad_bottom;
+    CanvasTextMetrics {
+        width,
+        height,
+        mask_width: raw_width.clamp(4, CANVAS_TEXT_MASK_MAX_WIDTH),
+        mask_height: raw_height.clamp(4, CANVAS_TEXT_MASK_MAX_HEIGHT),
+        pad_left,
+        pad_top,
+        clipped: raw_width > CANVAS_TEXT_MASK_MAX_WIDTH || raw_height > CANVAS_TEXT_MASK_MAX_HEIGHT,
+    }
+}
+
+/// 直接使用调用方的 factory 获取与软件 mask 相同的度量，避免 D2D 闭包内重入缓存。
+pub(crate) fn measure_canvas_text_metrics_with_factory(
+    dwrite: &IDWriteFactory,
+    text: &str,
+    font_px: f32,
+    bold: bool,
+    italic: bool,
+) -> CanvasTextMetrics {
+    let px = font_px.max(10.0);
+    if text.is_empty() {
+        return fallback_canvas_text_metrics(text, px as i32, italic);
+    }
+    create_canvas_text_layout(dwrite, text, px, bold, italic)
+        .map(|(layout, _, _, width, height)| {
+            canvas_text_metrics_from_layout(&layout, px as i32, italic, width, height)
+        })
+        .unwrap_or_else(|| fallback_canvas_text_metrics(text, px as i32, italic))
+}
+
+/// 供软件渲染、命中测试和 D2D 前置检查使用的缓存度量入口。
+pub(crate) fn measure_canvas_text_metrics_px(
+    text: &str,
+    font_px: i32,
+    bold: bool,
+    italic: bool,
+) -> CanvasTextMetrics {
+    let px = font_px.max(10);
+    with_dwrite(|eng| eng.measure_canvas_metrics_px(text, px, bold, italic))
+        .unwrap_or_else(|| fallback_canvas_text_metrics(text, px, italic))
 }
 
 fn with_dwrite<R>(f: impl FnOnce(&mut DwriteEngine) -> R) -> Option<R> {
@@ -553,21 +676,16 @@ pub fn rasterize_text_mask(
             .ok()?;
         let mut metrics = Default::default();
         layout.GetMetrics(&mut metrics).ok()?;
-        let overhang = layout.GetOverhangMetrics().unwrap_or_default();
-
-        let pad_left = overhang.left.max(0.0).ceil() as i32 + 2;
-        let pad_top = overhang.top.max(0.0).ceil() as i32 + 2;
-        let pad_right =
-            overhang.right.max(0.0).ceil() as i32 + if italic { (font_px / 4).max(4) } else { 3 };
-        let pad_bottom = overhang.bottom.max(0.0).ceil() as i32 + 2;
-
-        let text_w = metrics
-            .widthIncludingTrailingWhitespace
-            .max(metrics.width)
-            .ceil() as i32;
-        let text_h = metrics.height.ceil() as i32;
-        let w = (text_w + pad_left + pad_right).clamp(4, 2048);
-        let h = (text_h + pad_top + pad_bottom).clamp(4, 512);
+        let text_w = metrics.widthIncludingTrailingWhitespace.max(metrics.width);
+        let text_h = metrics.height;
+        let canvas_metrics =
+            canvas_text_metrics_from_layout(&layout, font_px, italic, text_w, text_h);
+        let pad_left = canvas_metrics.pad_left;
+        let pad_top = canvas_metrics.pad_top;
+        let text_w = text_w.ceil() as i32;
+        let text_h = text_h.ceil() as i32;
+        let w = canvas_metrics.mask_width;
+        let h = canvas_metrics.mask_height;
 
         let dc = CreateCompatibleDC(HDC::default());
         if dc.is_invalid() {

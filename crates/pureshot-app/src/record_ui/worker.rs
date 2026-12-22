@@ -287,7 +287,7 @@ fn run_encode_loop(
                     bounds: params.rect,
                     bgra: job.bgra,
                 };
-                if params.burn_hud && params.hud.is_enabled() {
+                if params.burn_hud && params.hud.is_active() {
                     let snap = params.hud.snapshot(job.captured_at);
                     draw_hud_onto_frame(
                         &mut frame,

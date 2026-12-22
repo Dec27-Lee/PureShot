@@ -34,8 +34,8 @@ use crate::render::Surface;
 use crate::session::ToolbarAction;
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
 use crate::theme::{
-    ACCENT, CONTROL_BORDER, FEEDBACK_BG, SUCCESS_GREEN, SUCCESS_SOFT, SUCCESS_TEXT, TEXT_HINT,
-    TEXT_MUTED, TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE,
+    ACCENT, ACCENT_ON_DARK, CONTROL_BORDER, FEEDBACK_BG, SUCCESS_GREEN, SUCCESS_SOFT, SUCCESS_TEXT,
+    TEXT_HINT, TEXT_MUTED, TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE,
 };
 
 const TOAST_CLASS: windows::core::PCWSTR = w!("PureShot.FloatingToastWindow");
@@ -746,7 +746,7 @@ fn render_pill(st: &mut PillState, hdc: HDC) {
                 text: st.text.clone(),
                 style: TextStyle::UiBodySemibold,
                 align: TextAlign::Left,
-                color: TOOLBAR_ICON,
+                color: WHITE,
             });
             texts.push(TextRun {
                 x: seconds_x,
@@ -756,7 +756,7 @@ fn render_pill(st: &mut PillState, hdc: HDC) {
                 text: format!("{} 秒", remaining.as_secs_f32().ceil() as u32),
                 style: TextStyle::UiBodySemibold,
                 align: TextAlign::Center,
-                color: ACCENT,
+                color: ACCENT_ON_DARK,
             });
         } else {
             let text_inset = if copied { (40.0 * s).round() as i32 } else { 0 };
@@ -768,7 +768,7 @@ fn render_pill(st: &mut PillState, hdc: HDC) {
                 text: st.text.clone(),
                 style: TextStyle::UiBodySemibold,
                 align: TextAlign::Center,
-                color: TOOLBAR_ICON,
+                color: WHITE,
             });
         }
     }
@@ -845,6 +845,7 @@ unsafe extern "system" fn pill_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pureshot_core::Rgba;
 
     #[test]
     fn close_button_fits_top_right_without_overlapping_subtitle() {
@@ -862,5 +863,29 @@ mod tests {
                 sub_y
             );
         }
+    }
+
+    #[test]
+    fn pill_text_on_dark_background_meets_contrast() {
+        fn channel(v: u8) -> f32 {
+            let c = v as f32 / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn luminance(c: Rgba) -> f32 {
+            0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+        }
+        fn contrast(a: Rgba, b: Rgba) -> f32 {
+            let (la, lb) = (luminance(a), luminance(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        }
+        // pill 提示使用近黑深色底：正文必须白字，倒计时秒数用深底高亮蓝。
+        assert!(contrast(WHITE, FEEDBACK_BG) >= 4.5);
+        assert!(contrast(ACCENT_ON_DARK, FEEDBACK_BG) >= 3.0);
+        // 旧深灰文字在深底上对比不足，锁住这次修复。
+        assert!(contrast(TOOLBAR_ICON, FEEDBACK_BG) < 4.5);
     }
 }

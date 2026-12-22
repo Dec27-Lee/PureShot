@@ -18,13 +18,45 @@ use std::hash::{Hash, Hasher};
 
 use pureshot_core::{CapturedFrame, PhysicalPoint, PhysicalRect, Rgba};
 
+use crate::text::CanvasTextMetrics;
+
 use self::draw::{
     dist_to_segment, draw_annotation, draw_styled_segment, draw_text_label, quad_bezier_bounds,
     to_alpha, to_chinese, to_roman,
 };
 const DEFAULT_COLOR: Rgba = Rgba::new(0xD9, 0x4B, 0x38, 0xFF);
 const DEFAULT_WATERMARK_COLOR: Rgba = Rgba::new(0x88, 0x90, 0x9E, 0xFF);
+const PEN_HIGHLIGHT_ALPHA: u8 = 0x59;
+const PEN_HIGHLIGHT_THICKNESS: f32 = 20.0;
 pub(super) const WHITE: Rgba = Rgba::new(0xFF, 0xFF, 0xFF, 0xFF);
+/// 标签几何全部取自飞书 8.12.4 截图实测（1636×970 原图），单位为物理像素。
+pub(super) const LABEL_DOT_RADIUS: i32 = 5;
+pub(super) const LABEL_DOT_GAP: i32 = 4;
+pub(super) const LABEL_TAIL_WIDTH: i32 = 9;
+pub(super) const LABEL_TAIL_HALF_HEIGHT: i32 = 9;
+pub(super) const LABEL_BOX_PADDING_X: i32 = 15;
+pub(super) const LABEL_BOX_PADDING_Y: i32 = 18;
+pub(super) const LABEL_BOX_RADIUS: f32 = 6.0;
+pub(super) const LABEL_SELECTION_MARGIN: i32 = 14;
+pub(super) const LABEL_SELECTION_STROKE: f32 = 2.0;
+pub(super) const LABEL_SELECTION_RADIUS: f32 = 10.0;
+pub(super) const LABEL_BOX_COLOR: Rgba = Rgba::new(0x34, 0x30, 0x44, 0xFF);
+pub(super) const LABEL_SELECTION_COLOR: Rgba = Rgba::new(0x5D, 0x92, 0xF0, 0xFF);
+/// 12pt 在 96 DPI 下对应 16 物理像素；按点击所在显示器缩放换算，上限对应 48pt@300%。
+pub const LABEL_DEFAULT_FONT_PT: u32 = 12;
+
+/// pt → 物理像素。范围与配置、滑块保持一致（8–48pt，10–192px）。
+pub(crate) fn label_pt_to_px(pt: u32, scale: f32) -> u32 {
+    ((pt.clamp(8, 48) as f32) * 4.0 / 3.0 * scale.clamp(1.0, 3.0))
+        .round()
+        .clamp(10.0, 192.0) as u32
+}
+
+pub(crate) fn label_px_to_pt(px: u32, scale: f32) -> u32 {
+    (px as f32 * 3.0 / 4.0 / scale.clamp(1.0, 3.0))
+        .round()
+        .clamp(8.0, 48.0) as u32
+}
 
 pub const COLOR_PALETTE: [Rgba; 6] = [
     Rgba::new(0xD9, 0x4B, 0x38, 0xFF),
@@ -40,8 +72,12 @@ pub enum ToolKind {
     Shape,
     Pen,
     Arrow,
+    /// 直线：拖拽两个端点即提交，不进入连续折线态。
+    Line,
+    /// 折线：拖拽即直线，原地单击可连续点选折角。
     Polyline,
     Text,
+    Label,
     Watermark,
     Step,
     Mosaic,
@@ -151,14 +187,46 @@ impl StepFormat {
 
 #[derive(Debug, Clone)]
 pub struct TextEdit {
-    pub anchor: PhysicalPoint,
-    pub pos: PhysicalPoint,
-    pub text: String,
-    pub color: Rgba,
-    pub font_size: u32,
-    pub bold: bool,
-    pub italic: bool,
-    pub outline: bool,
+    anchor: PhysicalPoint,
+    pos: PhysicalPoint,
+    text: String,
+    color: Rgba,
+    font_size: u32,
+    bold: bool,
+    italic: bool,
+    outline: bool,
+}
+
+impl TextEdit {
+    /// 壳层只读取 IME 定位所需字段；文本和样式只能经 `AnnotationCanvas` 方法修改，避免绕过 mask 上限守卫。
+    pub(crate) fn pos(&self) -> PhysicalPoint {
+        self.pos
+    }
+
+    pub(crate) fn font_size(&self) -> u32 {
+        self.font_size
+    }
+}
+
+/// 标签文字编辑态：圆点位置即点击处，方框与尾巴由共享几何推导。
+#[derive(Debug, Clone)]
+pub struct LabelEdit {
+    dot: PhysicalPoint,
+    text: String,
+    color: Rgba,
+    font_px: u32,
+    /// 双击已有标签时记录原 Z 序位置；新建标签为 `None`。
+    editing_index: Option<usize>,
+}
+
+impl LabelEdit {
+    pub(crate) fn dot(&self) -> PhysicalPoint {
+        self.dot
+    }
+
+    pub(crate) fn font_px(&self) -> u32 {
+        self.font_px
+    }
 }
 
 fn compute_text_edit_pos(
@@ -224,6 +292,13 @@ pub enum Annotation {
         italic: bool,
         outline: bool,
     },
+    /// 圆点＋三角尾巴＋圆角文字框的标签；`dot` 为圆点中心。
+    Label {
+        dot: PhysicalPoint,
+        text: String,
+        color: Rgba,
+        font_px: u32,
+    },
     Step {
         center: PhysicalPoint,
         number: u32,
@@ -249,6 +324,93 @@ pub enum Annotation {
         offset_x: i32,
         offset_y: i32,
     },
+}
+
+/// 标签几何：圆点、三角尾巴、圆角文字框与选中框全部由圆点位置和文字测量推导。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct LabelGeometry {
+    pub dot: PhysicalRect,
+    pub tail: [PhysicalPoint; 3],
+    pub text: PhysicalRect,
+    pub box_rect: PhysicalRect,
+    /// 圆点、尾巴和文字框的可见并集，不含选中外扩边距。
+    pub content: PhysicalRect,
+    pub selection: PhysicalRect,
+    pub clipped: bool,
+}
+
+/// 软件、D2D 和命中测试共用同一套标签几何；测量闭包允许 D2D 直接借用 factory，避免缓存重入。
+pub(super) fn label_geometry(
+    dot: PhysicalPoint,
+    text: &str,
+    font_px: u32,
+    measure: &dyn Fn(&str, i32, bool, bool) -> CanvasTextMetrics,
+) -> LabelGeometry {
+    let font = font_px.max(10).min(i32::MAX as u32) as i32;
+    let content = measure(text, font, false, false);
+    let text_w = content.mask_width.max(1);
+    let text_h = content.mask_height.max(1);
+    let box_w = text_w + LABEL_BOX_PADDING_X * 2;
+    let box_h = (text_h + LABEL_BOX_PADDING_Y * 2).max(LABEL_TAIL_HALF_HEIGHT * 2);
+    let box_left = dot.x + LABEL_DOT_RADIUS + LABEL_DOT_GAP + LABEL_TAIL_WIDTH;
+    let box_top = dot.y - box_h / 2;
+    let box_rect = PhysicalRect::new(box_left, box_top, box_w as u32, box_h as u32);
+    let text_rect = PhysicalRect::new(
+        box_left + (box_w - text_w) / 2,
+        box_top + (box_h - text_h) / 2,
+        text_w as u32,
+        text_h as u32,
+    );
+    let dot_rect = PhysicalRect::new(
+        dot.x - LABEL_DOT_RADIUS,
+        dot.y - LABEL_DOT_RADIUS,
+        (LABEL_DOT_RADIUS * 2) as u32,
+        (LABEL_DOT_RADIUS * 2) as u32,
+    );
+    let tail = [
+        PhysicalPoint::new(box_left - LABEL_TAIL_WIDTH, dot.y),
+        PhysicalPoint::new(box_left, dot.y - LABEL_TAIL_HALF_HEIGHT),
+        PhysicalPoint::new(box_left, dot.y + LABEL_TAIL_HALF_HEIGHT),
+    ];
+    let content_left = dot_rect.x;
+    let content_right = box_rect.right();
+    let content_top = box_rect
+        .y
+        .min(dot_rect.y)
+        .min(dot.y - LABEL_TAIL_HALF_HEIGHT);
+    let content_bottom = box_rect
+        .bottom()
+        .max(dot_rect.bottom())
+        .max(dot.y + LABEL_TAIL_HALF_HEIGHT);
+    let content_rect = PhysicalRect::new(
+        content_left,
+        content_top,
+        (content_right - content_left).max(1) as u32,
+        (content_bottom - content_top).max(1) as u32,
+    );
+    let selection = PhysicalRect::new(
+        content_left - LABEL_SELECTION_MARGIN,
+        content_top - LABEL_SELECTION_MARGIN,
+        (content_right - content_left + LABEL_SELECTION_MARGIN * 2).max(1) as u32,
+        (content_bottom - content_top + LABEL_SELECTION_MARGIN * 2).max(1) as u32,
+    );
+    LabelGeometry {
+        dot: dot_rect,
+        tail,
+        text: text_rect,
+        box_rect,
+        content: content_rect,
+        selection,
+        clipped: content.clipped,
+    }
+}
+
+pub(super) fn text_label_halo_color(color: Rgba, dark_alpha: u8, light_alpha: u8) -> Rgba {
+    if color == WHITE {
+        Rgba::new(0x18, 0x1A, 0x20, dark_alpha)
+    } else {
+        Rgba::new(0xFF, 0xFF, 0xFF, light_alpha)
+    }
 }
 
 impl Annotation {
@@ -300,14 +462,31 @@ impl Annotation {
                 pos,
                 text,
                 font_size,
+                bold,
+                italic,
                 ..
             } => {
-                let w = ((text.chars().count().max(1) as f32) * (*font_size as f32 * 0.85)) as i32;
-                let h = (*font_size as f32 * 1.4) as i32;
-                pt.x >= pos.x - pad
-                    && pt.x <= pos.x + w + pad
-                    && pt.y >= pos.y - pad
-                    && pt.y <= pos.y + h + pad
+                let measure = |text: &str, px: i32, bold: bool, italic: bool| {
+                    crate::text::measure_canvas_text_metrics_px(text, px, bold, italic)
+                };
+                let geometry = text_geometry(*pos, text, *font_size, *bold, *italic, &measure);
+                let rect = geometry;
+                pt.x >= rect.x - pad
+                    && pt.x <= rect.right() + pad
+                    && pt.y >= rect.y - pad
+                    && pt.y <= rect.bottom() + pad
+            }
+            Self::Label {
+                dot, text, font_px, ..
+            } => {
+                let measure = |text: &str, px: i32, bold: bool, italic: bool| {
+                    crate::text::measure_canvas_text_metrics_px(text, px, bold, italic)
+                };
+                let geometry = label_geometry(*dot, text, *font_px, &measure);
+                pt.x >= geometry.content.x - pad
+                    && pt.x <= geometry.content.right() + pad
+                    && pt.y >= geometry.content.y - pad
+                    && pt.y <= geometry.content.bottom() + pad
             }
             Self::Step { center, size, .. } => {
                 let r = *size as f32 * 0.5 + radius.max(6.0);
@@ -347,7 +526,31 @@ impl Annotation {
                 }) || points.iter().any(|&p| area.contains(p))
             }
             Self::Pen { points, .. } => points.iter().any(|&p| area.contains(p)),
-            Self::Text { pos, .. } => area.contains(*pos),
+            Self::Text {
+                pos,
+                text,
+                font_size,
+                bold,
+                italic,
+                ..
+            } => {
+                let measure = |text: &str, px: i32, bold: bool, italic: bool| {
+                    crate::text::measure_canvas_text_metrics_px(text, px, bold, italic)
+                };
+                let rect = text_geometry(*pos, text, *font_size, *bold, *italic, &measure);
+                rect.intersect(&area).is_some()
+            }
+            Self::Label {
+                dot, text, font_px, ..
+            } => {
+                let measure = |text: &str, px: i32, bold: bool, italic: bool| {
+                    crate::text::measure_canvas_text_metrics_px(text, px, bold, italic)
+                };
+                label_geometry(*dot, text, *font_px, &measure)
+                    .content
+                    .intersect(&area)
+                    .is_some()
+            }
             Self::Step { center, size, .. } => {
                 let r = (*size / 2) as i32;
                 PhysicalRect::new(center.x - r, center.y - r, *size, *size)
@@ -366,11 +569,14 @@ pub struct AnnotationCanvas {
     pub draft: Option<Annotation>,
     pub polyline_draft: Option<PolylineDraft>,
     pub editing_text: Option<TextEdit>,
+    pub label_edit: Option<LabelEdit>,
     pub editing_watermark: bool,
     pub eraser_rect: Option<PhysicalRect>,
     pub palette: [Rgba; 6],
     pub color: Rgba,
     pub thickness: f32,
+    pub pen_highlight: bool,
+    pub(crate) pen_highlight_thickness: f32,
     pub shape_kind: ShapeKind,
     pub shape_filled: bool,
     pub shape_corner_radius: u32,
@@ -380,6 +586,9 @@ pub struct AnnotationCanvas {
     pub text_bold: bool,
     pub text_italic: bool,
     pub text_outline: bool,
+    /// 标签字号以 pt 为源，按 `label_scale`（点击/选中所在显示器缩放）换算成物理像素。
+    pub label_font_pt: u32,
+    pub label_scale: f32,
     pub watermark_text: String,
     pub watermark_color: Rgba,
     pub watermark_size: u32,
@@ -396,6 +605,8 @@ pub struct AnnotationCanvas {
     pub eraser_mode: StrokeMode,
     pub eraser_size: u32,
     last_drawn_index: Option<usize>,
+    last_drawn_highlight: bool,
+    draft_pen_highlight: bool,
 }
 
 impl Default for AnnotationCanvas {
@@ -407,11 +618,14 @@ impl Default for AnnotationCanvas {
             draft: None,
             polyline_draft: None,
             editing_text: None,
+            label_edit: None,
             editing_watermark: false,
             eraser_rect: None,
             palette: COLOR_PALETTE,
             color: DEFAULT_COLOR,
             thickness: 6.0,
+            pen_highlight: false,
+            pen_highlight_thickness: PEN_HIGHLIGHT_THICKNESS,
             shape_kind: ShapeKind::Rect,
             shape_filled: false,
             shape_corner_radius: 0,
@@ -421,6 +635,8 @@ impl Default for AnnotationCanvas {
             text_bold: true,
             text_italic: false,
             text_outline: true,
+            label_font_pt: LABEL_DEFAULT_FONT_PT,
+            label_scale: 1.0,
             watermark_text: "仅供内部使用".into(),
             watermark_color: DEFAULT_WATERMARK_COLOR,
             watermark_size: 24,
@@ -437,13 +653,57 @@ impl Default for AnnotationCanvas {
             eraser_mode: StrokeMode::Brush,
             eraser_size: 16,
             last_drawn_index: None,
+            last_drawn_highlight: false,
+            draft_pen_highlight: false,
         }
     }
 }
 
+pub(super) fn canvas_text_is_clipped(text: &str, font_size: u32, bold: bool, italic: bool) -> bool {
+    let font_px = font_size.max(10).min(i32::MAX as u32) as i32;
+    crate::text::measure_canvas_text_metrics_px(text, font_px, bold, italic).clipped
+}
+
+fn text_edit_candidate_is_clipped(text: &str, font_size: u32, bold: bool, italic: bool) -> bool {
+    // 编辑态实际光栅化的是「正文＋光标」；正文单独检查也覆盖标签背景的测量。
+    canvas_text_is_clipped(text, font_size, bold, italic)
+        || canvas_text_is_clipped(&format!("{text}|"), font_size, bold, italic)
+}
+
+/// 标签编辑器同样先光栅化「正文＋光标」，两侧都不得越过 mask 上限。
+fn label_edit_candidate_is_clipped(text: &str, font_px: u32) -> bool {
+    let px = font_px.max(10).min(i32::MAX as u32) as i32;
+    crate::text::measure_canvas_text_metrics_px(text, px, false, false).clipped
+        || crate::text::measure_canvas_text_metrics_px(&format!("{text}|"), px, false, false)
+            .clipped
+}
+
+/// 普通文字图元（无背景）的正文区域。
+fn text_geometry(
+    pos: PhysicalPoint,
+    text: &str,
+    font_size: u32,
+    bold: bool,
+    italic: bool,
+    measure: &dyn Fn(&str, i32, bool, bool) -> CanvasTextMetrics,
+) -> PhysicalRect {
+    let font = font_size.max(10).min(i32::MAX as u32) as i32;
+    let metrics = measure(text, font, bold, italic);
+    PhysicalRect::new(
+        pos.x,
+        pos.y,
+        metrics.mask_width.max(1) as u32,
+        metrics.mask_height.max(1) as u32,
+    )
+}
+
+pub(super) fn text_edit_is_clipped(edit: &TextEdit) -> bool {
+    text_edit_candidate_is_clipped(&edit.text, edit.font_size, edit.bold, edit.italic)
+}
+
 impl AnnotationCanvas {
     pub fn is_editing_text(&self) -> bool {
-        self.editing_text.is_some() || self.editing_watermark
+        self.editing_text.is_some() || self.label_edit.is_some() || self.editing_watermark
     }
 
     /// 激活水印工具时若尚无水印则立即创建一条全选区斜铺水印，做到即点即见。
@@ -551,6 +811,42 @@ impl AnnotationCanvas {
         }
     }
 
+    pub fn toggle_pen_highlight(&mut self) {
+        let was_highlight = self.pen_highlight;
+        self.pen_highlight = !was_highlight;
+        // 只有关闭前最近提交的是高亮 Pen，才断开基准样式控件的追溯编辑。
+        // 普通 Pen 即使数值与预设相同，往返开关也保留既有编辑关联。
+        if was_highlight && self.last_drawn_highlight {
+            self.set_last_drawn_index(None);
+        }
+    }
+
+    fn set_last_drawn_index(&mut self, index: Option<usize>) {
+        self.last_drawn_index = index;
+        self.last_drawn_highlight = false;
+    }
+
+    fn pen_highlight_edit_locked(&self) -> bool {
+        self.active_tool == Some(ToolKind::Pen)
+            && (self.pen_highlight || self.draft_pen_highlight || self.last_drawn_highlight)
+    }
+
+    fn pen_draw_style(&self) -> (Rgba, f32) {
+        if self.pen_highlight {
+            (
+                Rgba::new(
+                    self.color.r,
+                    self.color.g,
+                    self.color.b,
+                    PEN_HIGHLIGHT_ALPHA,
+                ),
+                self.pen_highlight_thickness,
+            )
+        } else {
+            (self.color, self.thickness)
+        }
+    }
+
     pub fn is_drawing_polyline(&self) -> bool {
         self.polyline_draft.is_some()
     }
@@ -564,7 +860,9 @@ impl AnnotationCanvas {
     pub fn active_polyline_with_controls(
         &self,
     ) -> Option<(&[PhysicalPoint], &[Option<PhysicalPoint>])> {
-        if self.active_tool != Some(ToolKind::Polyline) || self.polyline_draft.is_some() {
+        if !matches!(self.active_tool, Some(ToolKind::Line | ToolKind::Polyline))
+            || self.polyline_draft.is_some()
+        {
             return None;
         }
         match self.last_drawn_index.and_then(|i| self.items.get(i)) {
@@ -594,7 +892,7 @@ impl AnnotationCanvas {
         }) else {
             return false;
         };
-        self.last_drawn_index = Some(idx);
+        self.set_last_drawn_index(Some(idx));
         if let Annotation::Polyline {
             color,
             thickness,
@@ -713,7 +1011,7 @@ impl AnnotationCanvas {
                 dragging_segment: true,
                 drag_start: pt,
             });
-            self.last_drawn_index = None;
+            self.set_last_drawn_index(None);
         }
     }
 
@@ -757,6 +1055,9 @@ impl AnnotationCanvas {
         }
         if should_commit {
             self.commit_polyline();
+        } else if self.active_tool == Some(ToolKind::Line) {
+            // 直线只支持拖拽两个端点；原地单击不进入连续折线态。
+            self.polyline_draft = None;
         }
     }
 
@@ -788,7 +1089,7 @@ impl AnnotationCanvas {
                 thickness: d.thickness,
                 line_style: d.line_style,
             });
-            self.last_drawn_index = Some(self.items.len() - 1);
+            self.set_last_drawn_index(Some(self.items.len() - 1));
             true
         } else {
             false
@@ -799,15 +1100,29 @@ impl AnnotationCanvas {
         self.polyline_draft.take().is_some()
     }
 
+    fn active_stroke_thickness(&self) -> f32 {
+        if self.active_tool == Some(ToolKind::Pen) && self.pen_highlight {
+            self.pen_highlight_thickness
+        } else {
+            self.thickness
+        }
+    }
+
     pub fn current_size_value(&self) -> u32 {
         match self.active_tool {
             Some(ToolKind::Text) => self.text_size,
+            Some(ToolKind::Label) => self.label_font_pt,
             Some(ToolKind::Watermark) => self.watermark_size,
             Some(ToolKind::Step) => self.step_size,
             Some(ToolKind::Mosaic) => self.mosaic_brush_size,
             Some(ToolKind::Eraser) => self.eraser_size,
-            _ => self.thickness.round() as u32,
+            _ => self.active_stroke_thickness().round() as u32,
         }
+    }
+
+    /// 当前标签字号对应的物理像素（由 pt 和所在显示器缩放推导）。
+    pub(crate) fn label_font_px(&self) -> u32 {
+        label_pt_to_px(self.label_font_pt, self.label_scale)
     }
 
     pub fn set_shape_kind(&mut self, kind: ShapeKind) {
@@ -903,7 +1218,7 @@ impl AnnotationCanvas {
             } => shape_hit_for_select(*kind, *rect, *thickness, *filled, pt),
             _ => false,
         })?;
-        self.last_drawn_index = Some(idx);
+        self.set_last_drawn_index(Some(idx));
         if let Annotation::Shape {
             kind,
             rect,
@@ -959,7 +1274,7 @@ impl AnnotationCanvas {
             }
             _ => false,
         })?;
-        self.last_drawn_index = Some(idx);
+        self.set_last_drawn_index(Some(idx));
         if let Annotation::Arrow {
             start,
             end,
@@ -1025,7 +1340,7 @@ impl AnnotationCanvas {
             } => rect.contains(pt),
             _ => false,
         })?;
-        self.last_drawn_index = Some(idx);
+        self.set_last_drawn_index(Some(idx));
         if let Annotation::Mosaic {
             rect,
             effect,
@@ -1108,13 +1423,66 @@ impl AnnotationCanvas {
         }
     }
 
+    /// 一键打码批量落图：为每个全局物理矩形追加一个 Pixelate 框选马赛克。
+    ///
+    /// 矩形顺序即 Z 序；空矩形或空列表不产生图元，也不改动撤销/重做状态。
+    /// 成功追加时清空 redo 并断开最近图元的样式追溯（与手绘提交一致）。
+    pub fn add_mosaic_rects(&mut self, rects: &[PhysicalRect]) -> usize {
+        if rects.is_empty() {
+            return 0;
+        }
+        let brush_radius = self.mosaic_brush_size as f32 * 0.5;
+        let strength = self.mosaic_strength;
+        let mut added = 0;
+        for &rect in rects {
+            if rect.is_empty() {
+                continue;
+            }
+            self.items.push(Annotation::Mosaic {
+                mode: StrokeMode::Rect,
+                rect,
+                points: Vec::new(),
+                brush_radius,
+                effect: MosaicEffect::Pixelate,
+                strength,
+            });
+            added += 1;
+        }
+        if added > 0 {
+            self.redo_stack.clear();
+            self.set_last_drawn_index(None);
+        }
+        added
+    }
+
+    fn text_style_fits(&self, font_size: u32, bold: bool, italic: bool) -> bool {
+        if let Some(edit) = &self.editing_text {
+            return !text_edit_candidate_is_clipped(&edit.text, font_size, bold, italic);
+        }
+        if let Some(Annotation::Text { text, .. }) =
+            self.last_drawn_index.and_then(|i| self.items.get(i))
+        {
+            // 最近 Text 后续仍可进入相同的样式编辑路径，保留与编辑态一致的光标余量。
+            return !text_edit_candidate_is_clipped(text, font_size, bold, italic);
+        }
+        true
+    }
+
     pub fn toggle_text_bold(&mut self) {
-        self.text_bold = !self.text_bold;
+        let next = !self.text_bold;
+        if !self.text_style_fits(self.text_size, next, self.text_italic) {
+            return;
+        }
+        self.text_bold = next;
         self.sync_active_text();
     }
 
     pub fn toggle_text_italic(&mut self) {
-        self.text_italic = !self.text_italic;
+        let next = !self.text_italic;
+        if !self.text_style_fits(self.text_size, self.text_bold, next) {
+            return;
+        }
+        self.text_italic = next;
         self.sync_active_text();
     }
 
@@ -1124,6 +1492,10 @@ impl AnnotationCanvas {
     }
 
     fn sync_active_text(&mut self) {
+        // 颜色、描边等入口也会同步整组样式；防御 crate 内直接预设写入，不能借此产生裁剪态。
+        if !self.text_style_fits(self.text_size, self.text_bold, self.text_italic) {
+            return;
+        }
         if let Some(edit) = self.editing_text.as_mut() {
             edit.bold = self.text_bold;
             edit.italic = self.text_italic;
@@ -1148,11 +1520,88 @@ impl AnnotationCanvas {
         }
     }
 
+    /// 把当前字号和颜色同步到正在编辑或刚提交的标签。
+    fn sync_active_label(&mut self) {
+        let font_px = self.label_font_px();
+        if let Some(edit) = self.label_edit.as_mut() {
+            edit.font_px = font_px;
+            edit.color = self.color;
+        } else if let Some(Annotation::Label {
+            font_px: f, color, ..
+        }) = self.last_drawn_index.and_then(|i| self.items.get_mut(i))
+        {
+            *f = font_px;
+            *color = self.color;
+        }
+    }
+
+    /// 标签字号变化后仍要能继续编辑（正文＋光标），不得把 mask 推进裁剪态。
+    fn label_style_fits(&self, font_px: u32) -> bool {
+        if let Some(edit) = &self.label_edit {
+            return !label_edit_candidate_is_clipped(&edit.text, font_px);
+        }
+        if let Some(Annotation::Label { text, .. }) =
+            self.last_drawn_index.and_then(|i| self.items.get(i))
+        {
+            return !label_edit_candidate_is_clipped(text, font_px);
+        }
+        true
+    }
+
+    /// 以 pt 设置标签字号；按当前 `label_scale` 推导像素后做输入上限校验。
+    pub fn set_label_font_pt(&mut self, pt: u32) -> bool {
+        let pt = pt.clamp(8, 48);
+        if pt == self.label_font_pt {
+            return false;
+        }
+        if !self.label_style_fits(label_pt_to_px(pt, self.label_scale)) {
+            return false;
+        }
+        self.label_font_pt = pt;
+        self.sync_active_label();
+        true
+    }
+
+    fn set_active_stroke_thickness(&mut self, next: f32) {
+        if self.active_tool == Some(ToolKind::Pen) && self.pen_highlight {
+            self.pen_highlight_thickness = next;
+            self.sync_highlight_thickness(next);
+        } else {
+            self.thickness = next;
+            self.sync_last_thickness(next);
+        }
+    }
+
+    fn sync_highlight_thickness(&mut self, next: f32) {
+        if self.draft_pen_highlight {
+            if let Some(Annotation::Pen { thickness, .. }) = self.draft.as_mut() {
+                *thickness = next;
+            }
+        }
+        if self.last_drawn_highlight {
+            if let Some(Annotation::Pen { thickness, .. }) =
+                self.last_drawn_index.and_then(|i| self.items.get_mut(i))
+            {
+                *thickness = next;
+            }
+        }
+    }
+
     pub fn set_thickness_value(&mut self, value: f32) {
         match self.active_tool {
             Some(ToolKind::Text) => {
-                self.text_size = (value.round() as u32).clamp(12, 80);
+                let next = (value.round() as u32).clamp(12, 80);
+                if next != self.text_size
+                    && !self.text_style_fits(next, self.text_bold, self.text_italic)
+                {
+                    return;
+                }
+                self.text_size = next;
                 self.sync_active_text();
+            }
+            Some(ToolKind::Label) => {
+                let pt = label_px_to_pt((value.round() as u32).clamp(10, 192), self.label_scale);
+                self.set_label_font_pt(pt);
             }
             Some(ToolKind::Watermark) => {
                 self.watermark_size = (value.round() as u32).clamp(12, 64);
@@ -1180,10 +1629,15 @@ impl AnnotationCanvas {
             Some(ToolKind::Eraser) => {
                 self.eraser_size = (value.round() as u32).clamp(6, 100);
             }
-            Some(ToolKind::Shape | ToolKind::Pen | ToolKind::Arrow | ToolKind::Polyline) => {
+            Some(
+                ToolKind::Shape
+                | ToolKind::Pen
+                | ToolKind::Arrow
+                | ToolKind::Line
+                | ToolKind::Polyline,
+            ) => {
                 let next = value.round().clamp(1.0, 100.0);
-                self.thickness = next;
-                self.sync_last_thickness(next);
+                self.set_active_stroke_thickness(next);
             }
             None => {}
         }
@@ -1204,6 +1658,14 @@ impl AnnotationCanvas {
             self.sync_active_text();
             return;
         }
+        if self.label_edit.is_some() {
+            self.sync_active_label();
+            return;
+        }
+        // 高亮开关、草稿或最近图元处于预设态时，颜色控件只更新普通基准色。
+        if self.pen_highlight_edit_locked() {
+            return;
+        }
         if let Some(item) = self.last_drawn_index.and_then(|i| self.items.get_mut(i)) {
             match item {
                 Annotation::Shape { color: c, .. }
@@ -1211,6 +1673,7 @@ impl AnnotationCanvas {
                 | Annotation::Polyline { color: c, .. }
                 | Annotation::Pen { color: c, .. }
                 | Annotation::Text { color: c, .. }
+                | Annotation::Label { color: c, .. }
                 | Annotation::Step { color: c, .. } => *c = color,
                 Annotation::Mosaic { .. } | Annotation::Watermark { .. } => {}
             }
@@ -1222,11 +1685,18 @@ impl AnnotationCanvas {
             Some(ToolKind::Text) => {
                 let next = (self.text_size as i32 + delta * 2).clamp(12, 80) as u32;
                 let changed = next != self.text_size;
+                if changed && !self.text_style_fits(next, self.text_bold, self.text_italic) {
+                    return false;
+                }
                 self.text_size = next;
                 if changed {
                     self.sync_active_text();
                 }
                 changed
+            }
+            Some(ToolKind::Label) => {
+                let next = (self.label_font_pt as i32 + delta * 2).clamp(8, 48) as u32;
+                self.set_label_font_pt(next)
             }
             Some(ToolKind::Watermark) => {
                 let next = (self.watermark_size as i32 + delta * 2).clamp(12, 64) as u32;
@@ -1263,21 +1733,25 @@ impl AnnotationCanvas {
                 self.eraser_size = next;
                 changed
             }
-            Some(ToolKind::Shape | ToolKind::Pen | ToolKind::Arrow | ToolKind::Polyline) => {
-                let step = if self.thickness < 12.0 {
+            Some(
+                ToolKind::Shape
+                | ToolKind::Pen
+                | ToolKind::Arrow
+                | ToolKind::Line
+                | ToolKind::Polyline,
+            ) => {
+                let current = self.active_stroke_thickness();
+                let step = if current < 12.0 {
                     1.0
-                } else if self.thickness < 30.0 {
+                } else if current < 30.0 {
                     2.0
                 } else {
                     4.0
                 };
-                let next = (self.thickness + delta as f32 * step)
-                    .round()
-                    .clamp(1.0, 100.0);
-                let changed = (next - self.thickness).abs() > f32::EPSILON;
-                self.thickness = next;
+                let next = (current + delta as f32 * step).round().clamp(1.0, 100.0);
+                let changed = (next - current).abs() > f32::EPSILON;
                 if changed {
-                    self.sync_last_thickness(next);
+                    self.set_active_stroke_thickness(next);
                 }
                 changed
             }
@@ -1286,6 +1760,10 @@ impl AnnotationCanvas {
     }
 
     fn sync_last_thickness(&mut self, next: f32) {
+        // 普通分支不得回写高亮草稿或最近高亮图元；高亮态调粗走 sync_highlight_thickness。
+        if self.pen_highlight_edit_locked() {
+            return;
+        }
         if let Some(d) = self.polyline_draft.as_mut() {
             d.thickness = next;
         }
@@ -1304,8 +1782,9 @@ impl AnnotationCanvas {
         self.commit_text();
         self.commit_polyline();
         self.draft = None;
+        self.draft_pen_highlight = false;
         self.eraser_rect = None;
-        self.last_drawn_index = None;
+        self.set_last_drawn_index(None);
         if self.active_tool == Some(tool) {
             self.active_tool = None;
         } else {
@@ -1327,8 +1806,9 @@ impl AnnotationCanvas {
         self.commit_text();
         self.commit_polyline();
         self.draft = None;
+        self.draft_pen_highlight = false;
         self.eraser_rect = None;
-        self.last_drawn_index = None;
+        self.set_last_drawn_index(None);
         self.active_tool = Some(tool);
         if tool == ToolKind::Watermark {
             self.ensure_watermark();
@@ -1343,9 +1823,20 @@ impl AnnotationCanvas {
         if self.pop_polyline_vertex() {
             return true;
         }
+        // 重编辑已有标签时，撤销先放弃本次未提交的编辑，不能提交后再弹出无关图元。
+        if self
+            .label_edit
+            .as_ref()
+            .is_some_and(|edit| edit.editing_index.is_some())
+        {
+            self.label_edit = None;
+            self.set_last_drawn_index(None);
+            return true;
+        }
         self.commit_text();
         self.draft = None;
-        self.last_drawn_index = None;
+        self.draft_pen_highlight = false;
+        self.set_last_drawn_index(None);
         let Some(item) = self.items.pop() else {
             return false;
         };
@@ -1357,7 +1848,7 @@ impl AnnotationCanvas {
     }
 
     pub fn redo(&mut self) -> bool {
-        self.last_drawn_index = None;
+        self.set_last_drawn_index(None);
         let Some(item) = self.redo_stack.pop() else {
             return false;
         };
@@ -1370,13 +1861,15 @@ impl AnnotationCanvas {
 
     pub fn clear_annotations(&mut self) {
         self.editing_text = None;
+        self.label_edit = None;
         self.editing_watermark = false;
         self.draft = None;
+        self.draft_pen_highlight = false;
         self.polyline_draft = None;
         self.eraser_rect = None;
         self.items.clear();
         self.redo_stack.clear();
-        self.last_drawn_index = None;
+        self.set_last_drawn_index(None);
         self.next_step = 1;
     }
 
@@ -1406,6 +1899,9 @@ impl AnnotationCanvas {
             return true;
         }
         let Some(edit) = self.editing_text.as_mut() else {
+            if self.label_edit.is_some() {
+                return self.push_label_char(ch);
+            }
             return false;
         };
         if ch == '\x08' {
@@ -1417,7 +1913,12 @@ impl AnnotationCanvas {
             return true;
         }
         if !ch.is_control() {
-            edit.text.push(ch);
+            let mut candidate = edit.text.clone();
+            candidate.push(ch);
+            if text_edit_candidate_is_clipped(&candidate, edit.font_size, edit.bold, edit.italic) {
+                return false;
+            }
+            edit.text = candidate;
             return true;
         }
         false
@@ -1430,6 +1931,9 @@ impl AnnotationCanvas {
                 self.watermark_text = "仅供内部使用".into();
                 self.sync_active_watermark();
             }
+        }
+        if let Some(edit) = self.label_edit.take() {
+            self.commit_label(edit);
         }
         let Some(edit) = self.editing_text.take() else {
             return;
@@ -1445,7 +1949,209 @@ impl AnnotationCanvas {
                 italic: edit.italic,
                 outline: edit.outline,
             });
-            self.last_drawn_index = Some(self.items.len() - 1);
+            self.set_last_drawn_index(Some(self.items.len() - 1));
+        }
+    }
+
+    /// 在 `dot` 处新建标签并立即进入文字编辑。
+    pub fn begin_label(&mut self, dot: PhysicalPoint) {
+        self.commit_text();
+        self.label_edit = Some(LabelEdit {
+            dot,
+            text: String::new(),
+            color: self.color,
+            font_px: self.label_font_px(),
+            editing_index: None,
+        });
+    }
+
+    /// 点击/双击标签时使用选中外扩范围，比可见内容更易点中。
+    fn label_selection_hit(item: &Annotation, pt: PhysicalPoint) -> bool {
+        let Annotation::Label {
+            dot, text, font_px, ..
+        } = item
+        else {
+            return false;
+        };
+        let measure = |text: &str, px: i32, bold: bool, italic: bool| {
+            crate::text::measure_canvas_text_metrics_px(text, px, bold, italic)
+        };
+        label_geometry(*dot, text, *font_px, &measure)
+            .selection
+            .contains(pt)
+    }
+
+    /// 返回点击位置命中的最上层标签下标。
+    pub fn label_hit_index_at(&self, pt: PhysicalPoint) -> Option<usize> {
+        self.items
+            .iter()
+            .rposition(|item| Self::label_selection_hit(item, pt))
+    }
+
+    /// 选中已有标签并同步样式条颜色与字号；返回其下标。
+    pub fn select_label_at(&mut self, pt: PhysicalPoint, scale: f32) -> Option<usize> {
+        let idx = self.label_hit_index_at(pt)?;
+        self.label_scale = scale.clamp(1.0, 3.0);
+        if let Annotation::Label { color, font_px, .. } = &self.items[idx] {
+            self.color = *color;
+            self.label_font_pt = label_px_to_pt(*font_px, self.label_scale);
+        }
+        self.set_last_drawn_index(Some(idx));
+        Some(idx)
+    }
+
+    /// 双击已有标签时原地进入编辑；提交时就地更新，Z 序不变。
+    pub fn begin_label_edit_at(&mut self, pt: PhysicalPoint, scale: f32) -> bool {
+        // 未命中任何标签时保持当前编辑态不变，避免空白处双击丢掉刚输入的内容。
+        if self.label_hit_index_at(pt).is_none() {
+            return false;
+        }
+        self.commit_text();
+        let Some(idx) = self.label_hit_index_at(pt) else {
+            return false;
+        };
+        let Some(Annotation::Label {
+            dot,
+            text,
+            color,
+            font_px,
+        }) = self.items.get(idx).cloned()
+        else {
+            return false;
+        };
+        self.label_scale = scale.clamp(1.0, 3.0);
+        self.color = color;
+        self.label_font_pt = label_px_to_pt(font_px, self.label_scale);
+        self.set_last_drawn_index(None);
+        self.label_edit = Some(LabelEdit {
+            dot,
+            text,
+            color,
+            font_px,
+            editing_index: Some(idx),
+        });
+        true
+    }
+
+    /// 拖拽已有标签：整组可见内容（圆点、尾巴、文字框）保持在画布范围内。
+    pub fn move_label(&mut self, index: usize, dot: PhysicalPoint, bounds: PhysicalRect) {
+        let measure = |text: &str, px: i32, bold: bool, italic: bool| {
+            crate::text::measure_canvas_text_metrics_px(text, px, bold, italic)
+        };
+        if let Some(Annotation::Label {
+            dot: d,
+            text,
+            font_px,
+            ..
+        }) = self.items.get_mut(index)
+        {
+            let geometry = label_geometry(*d, text, *font_px, &measure);
+            let left = geometry.content.x - d.x;
+            let right = geometry.content.right() - d.x;
+            let top = geometry.content.y - d.y;
+            let bottom = geometry.content.bottom() - d.y;
+            let clamp_axis = |v: i32, rel_min: i32, rel_max: i32, lo: i32, hi: i32| {
+                let axis_min = lo - rel_min;
+                let axis_max = (hi - rel_max).max(axis_min);
+                v.clamp(axis_min, axis_max)
+            };
+            *d = PhysicalPoint::new(
+                clamp_axis(dot.x, left, right, bounds.x, bounds.right()),
+                clamp_axis(dot.y, top, bottom, bounds.y, bounds.bottom()),
+            );
+        }
+    }
+
+    /// 指定标签的圆点位置（供拖拽起点保存）。
+    pub fn label_dot(&self, index: usize) -> Option<PhysicalPoint> {
+        match self.items.get(index) {
+            Some(Annotation::Label { dot, .. }) => Some(*dot),
+            _ => None,
+        }
+    }
+
+    /// 当前选中（样式条可追溯编辑）的标签下标。
+    pub fn selected_label_index(&self) -> Option<usize> {
+        if self.active_tool != Some(ToolKind::Label) || self.label_edit.is_some() {
+            return None;
+        }
+        match self.last_drawn_index.and_then(|i| self.items.get(i)) {
+            Some(Annotation::Label { .. }) => self.last_drawn_index,
+            _ => None,
+        }
+    }
+
+    /// 绘制选中标签的蓝色圆角外框所需的几何信息；编辑态按「正文＋光标」测量。
+    pub fn active_label_geometry(&self) -> Option<LabelGeometry> {
+        let measure = |text: &str, px: i32, bold: bool, italic: bool| {
+            crate::text::measure_canvas_text_metrics_px(text, px, bold, italic)
+        };
+        if let Some(edit) = &self.label_edit {
+            let display = format!("{}|", edit.text);
+            return Some(label_geometry(edit.dot, &display, edit.font_px, &measure));
+        }
+        let idx = self.selected_label_index()?;
+        let Annotation::Label {
+            dot, text, font_px, ..
+        } = &self.items[idx]
+        else {
+            return None;
+        };
+        Some(label_geometry(*dot, text, *font_px, &measure))
+    }
+
+    fn push_label_char(&mut self, ch: char) -> bool {
+        if ch == '\r' || ch == '\n' {
+            self.commit_text();
+            return true;
+        }
+        let Some(edit) = self.label_edit.as_mut() else {
+            return false;
+        };
+        if ch == '\x08' {
+            edit.text.pop();
+            return true;
+        }
+        if !ch.is_control() {
+            let mut candidate = edit.text.clone();
+            candidate.push(ch);
+            if label_edit_candidate_is_clipped(&candidate, edit.font_px) {
+                return false;
+            }
+            edit.text = candidate;
+            return true;
+        }
+        false
+    }
+
+    fn commit_label(&mut self, edit: LabelEdit) {
+        // 空正文提交视为放弃本次编辑：新建不留图元，重编辑保留原文字。
+        if edit.text.trim().is_empty() {
+            if edit.editing_index.is_some() {
+                self.set_last_drawn_index(edit.editing_index);
+            }
+            return;
+        }
+        self.redo_stack.clear();
+        let annotation = Annotation::Label {
+            dot: edit.dot,
+            text: edit.text,
+            color: edit.color,
+            font_px: edit.font_px,
+        };
+        match edit.editing_index {
+            Some(idx) if idx < self.items.len() => {
+                self.items[idx] = annotation;
+                self.set_last_drawn_index(Some(idx));
+            }
+            Some(idx) => {
+                self.items.push(annotation);
+                self.set_last_drawn_index(Some(idx.min(self.items.len().saturating_sub(1))));
+            }
+            None => {
+                self.items.push(annotation);
+                self.set_last_drawn_index(Some(self.items.len() - 1));
+            }
         }
     }
 
@@ -1456,6 +2162,7 @@ impl AnnotationCanvas {
         if tool != ToolKind::Text {
             self.commit_text();
         }
+        self.draft_pen_highlight = false;
         match tool {
             ToolKind::Shape => {
                 self.draft = Some(Annotation::Shape {
@@ -1478,14 +2185,16 @@ impl AnnotationCanvas {
                     style: self.arrow_style,
                 });
             }
-            ToolKind::Polyline => {
+            ToolKind::Line | ToolKind::Polyline => {
                 self.click_polyline_point(pt, false);
             }
             ToolKind::Pen => {
+                self.draft_pen_highlight = self.pen_highlight;
+                let (color, thickness) = self.pen_draw_style();
                 self.draft = Some(Annotation::Pen {
                     points: vec![pt],
-                    color: self.color,
-                    thickness: self.thickness,
+                    color,
+                    thickness,
                     line_style: self.line_style,
                 });
             }
@@ -1504,6 +2213,9 @@ impl AnnotationCanvas {
                     outline: self.text_outline,
                 });
             }
+            ToolKind::Label => {
+                self.begin_label(pt);
+            }
             ToolKind::Watermark => {
                 self.ensure_watermark();
             }
@@ -1518,7 +2230,7 @@ impl AnnotationCanvas {
                     color: self.color,
                     size: self.step_size,
                 });
-                self.last_drawn_index = Some(self.items.len() - 1);
+                self.set_last_drawn_index(Some(self.items.len() - 1));
             }
             ToolKind::Mosaic => {
                 self.draft = Some(Annotation::Mosaic {
@@ -1584,16 +2296,19 @@ impl AnnotationCanvas {
             },
             Annotation::Polyline { .. }
             | Annotation::Text { .. }
+            | Annotation::Label { .. }
             | Annotation::Step { .. }
             | Annotation::Watermark { .. } => {}
         }
     }
 
     pub fn finish_draw(&mut self) {
+        let draft_pen_highlight = self.draft_pen_highlight;
+        self.draft_pen_highlight = false;
         if let Some(area) = self.eraser_rect.take() {
             if area.width >= 4 && area.height >= 4 {
                 self.items.retain(|item| !item.intersects_rect(area));
-                self.last_drawn_index = None;
+                self.set_last_drawn_index(None);
             }
             return;
         }
@@ -1614,14 +2329,20 @@ impl AnnotationCanvas {
             Annotation::Polyline { points, .. } | Annotation::Pen { points, .. } => {
                 points.len() >= 2
             }
-            Annotation::Text { .. } | Annotation::Step { .. } | Annotation::Watermark { .. } => {
-                true
-            }
+            Annotation::Text { .. }
+            | Annotation::Label { .. }
+            | Annotation::Step { .. }
+            | Annotation::Watermark { .. } => true,
         };
         if valid {
+            let is_highlight = draft_pen_highlight && matches!(&draft, Annotation::Pen { .. });
             self.redo_stack.clear();
             self.items.push(draft);
-            self.last_drawn_index = Some(self.items.len() - 1);
+            self.set_last_drawn_index(Some(self.items.len() - 1));
+            self.last_drawn_highlight = is_highlight;
+            if is_highlight && !self.pen_highlight {
+                self.set_last_drawn_index(None);
+            }
         }
     }
 
@@ -1630,7 +2351,7 @@ impl AnnotationCanvas {
         if let Some(idx) = self.items.iter().rposition(|item| item.hit_test(pt, r)) {
             let removed = self.items.remove(idx);
             self.redo_stack.push(removed);
-            self.last_drawn_index = None;
+            self.set_last_drawn_index(None);
         }
     }
 
@@ -1640,6 +2361,7 @@ impl AnnotationCanvas {
             || self.draft.is_some()
             || self.polyline_draft.is_some()
             || self.editing_text.is_some()
+            || self.label_edit.is_some()
             || self.eraser_rect.is_some()
     }
 
@@ -1671,6 +2393,12 @@ impl AnnotationCanvas {
             (e.color.r, e.color.g, e.color.b, e.color.a).hash(&mut h);
             e.text.hash(&mut h);
         }
+        self.label_edit.is_some().hash(&mut h);
+        if let Some(e) = &self.label_edit {
+            (e.dot.x, e.dot.y, e.font_px).hash(&mut h);
+            (e.color.r, e.color.g, e.color.b, e.color.a).hash(&mut h);
+            e.text.hash(&mut h);
+        }
         if let Some(r) = self.eraser_rect {
             (1u8, r.x, r.y, r.width, r.height).hash(&mut h);
         } else {
@@ -1693,7 +2421,14 @@ impl AnnotationCanvas {
         if d2d::render_canvas_d2d(self, bgra, width, height, origin, clip, watermark_origin) {
             return;
         }
-        for item in self.items.iter().chain(self.draft.iter()) {
+        let editing_label = self.label_edit.as_ref().and_then(|edit| edit.editing_index);
+        for (index, item) in self.items.iter().enumerate() {
+            if Some(index) == editing_label {
+                continue;
+            }
+            draw_annotation(item, bgra, width, height, origin, clip, watermark_origin);
+        }
+        if let Some(item) = self.draft.as_ref() {
             draw_annotation(item, bgra, width, height, origin, clip, watermark_origin);
         }
         // 框选拖拽打码过程中实时绘制高对比度虚线引导框线（导出合成时 draft 为 None，不会写入成图）。
@@ -1819,6 +2554,20 @@ impl AnnotationCanvas {
                 clip,
             );
         }
+        if let Some(edit) = &self.label_edit {
+            let display = format!("{}|", edit.text);
+            draw::draw_label_annotation(
+                edit.dot,
+                &display,
+                edit.color,
+                edit.font_px,
+                bgra,
+                width,
+                height,
+                origin,
+                clip,
+            );
+        }
         if let Some(area) = self.eraser_rect {
             let tl = PhysicalPoint::new(area.x, area.y);
             let tr = PhysicalPoint::new(area.right(), area.y);
@@ -1881,9 +2630,14 @@ impl AnnotationCanvas {
     }
 
     /// 将标注合成到裁剪后的导出帧中。
+    ///
+    /// 导出前先完成当前草稿，语义与鼠标松开一致：有效草稿提交为图元，不足阈值的草稿丢弃，
+    /// 橡皮擦按当前预览范围执行删除；随后只渲染已提交图元，避免未完成草稿以及仅用于绘制
+    /// 提示的高对比虚线引导框被烘入导出图。
     pub fn composite_onto_frame(&mut self, frame: &mut CapturedFrame) {
         self.commit_text();
         self.commit_polyline();
+        self.finish_draw();
         if self.items.is_empty() {
             return;
         }
@@ -2033,6 +2787,17 @@ fn hash_annotation(item: &Annotation, h: &mut DefaultHasher) {
             (color.r, color.g, color.b, color.a).hash(h);
             text.hash(h);
         }
+        Annotation::Label {
+            dot,
+            text,
+            color,
+            font_px,
+        } => {
+            8u8.hash(h);
+            (dot.x, dot.y, font_px).hash(h);
+            (color.r, color.g, color.b, color.a).hash(h);
+            text.hash(h);
+        }
         Annotation::Step {
             center,
             number,
@@ -2083,6 +2848,134 @@ fn hash_annotation(item: &Annotation, h: &mut DefaultHasher) {
 mod tests {
     use super::*;
 
+    fn text_fits_for_test(
+        text: &str,
+        font_size: u32,
+        bold: bool,
+        italic: bool,
+        editing: bool,
+    ) -> bool {
+        let px = font_size.max(10).min(i32::MAX as u32) as i32;
+        let content = crate::text::measure_canvas_text_metrics_px(text, px, bold, italic);
+        if content.clipped {
+            return false;
+        }
+        !editing
+            || !crate::text::measure_canvas_text_metrics_px(&format!("{text}|"), px, bold, italic)
+                .clipped
+    }
+
+    fn overflow_style_fixture(
+        target_size: u32,
+        target_bold: bool,
+        target_italic: bool,
+        target_editing: bool,
+    ) -> String {
+        (1..300)
+            .flat_map(|count| {
+                ["界", "W", "i", ".", " ", "|", "'", "`"]
+                    .map(|ch| ch.repeat(count))
+            })
+            .find(|text| {
+                text_fits_for_test(text, 40, false, false, true)
+                    && !text_fits_for_test(
+                        text,
+                        target_size,
+                        target_bold,
+                        target_italic,
+                        target_editing,
+                    )
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "fixture must fit the baseline and overflow target size={target_size}, bold={target_bold}, italic={target_italic}, editing={target_editing}"
+                )
+            })
+    }
+
+    fn text_canvas() -> AnnotationCanvas {
+        AnnotationCanvas {
+            text_size: 40,
+            text_bold: false,
+            text_italic: false,
+            text_outline: false,
+            ..Default::default()
+        }
+    }
+
+    fn assert_edit_style_rejected(
+        target_size: u32,
+        target_bold: bool,
+        target_italic: bool,
+        action: impl FnOnce(&mut AnnotationCanvas),
+    ) {
+        let text = overflow_style_fixture(target_size, target_bold, target_italic, true);
+        let mut canvas = text_canvas();
+        canvas.select_tool(ToolKind::Text);
+        canvas.begin_draw(PhysicalPoint::new(40, 40));
+        for ch in text.chars() {
+            assert!(canvas.push_text_char(ch));
+        }
+        let before = canvas.editing_text.clone().expect("editing text");
+        action(&mut canvas);
+        let edit = canvas.editing_text.as_ref().expect("editing text");
+        assert_eq!(canvas.text_size, 40);
+        assert!(!canvas.text_bold);
+        assert!(!canvas.text_italic);
+        assert_eq!(edit.text, before.text);
+        assert_eq!(edit.font_size, before.font_size);
+        assert_eq!(edit.bold, before.bold);
+        assert_eq!(edit.italic, before.italic);
+        assert!(!text_edit_is_clipped(edit));
+    }
+
+    fn assert_recent_style_rejected(
+        target_size: u32,
+        target_bold: bool,
+        target_italic: bool,
+        action: impl FnOnce(&mut AnnotationCanvas),
+    ) {
+        let text = overflow_style_fixture(target_size, target_bold, target_italic, true);
+        let mut canvas = text_canvas();
+        canvas.select_tool(ToolKind::Text);
+        canvas.begin_draw(PhysicalPoint::new(40, 40));
+        for ch in text.chars() {
+            assert!(canvas.push_text_char(ch));
+        }
+        canvas.commit_text();
+        let before = match &canvas.items[0] {
+            Annotation::Text {
+                text,
+                font_size,
+                bold,
+                italic,
+                ..
+            } => (text.clone(), *font_size, *bold, *italic),
+            _ => panic!("expected committed text"),
+        };
+        action(&mut canvas);
+        let Annotation::Text {
+            text,
+            font_size,
+            bold,
+            italic,
+            ..
+        } = &canvas.items[0]
+        else {
+            panic!("expected committed text");
+        };
+        assert_eq!(canvas.text_size, 40);
+        assert!(!canvas.text_bold);
+        assert!(!canvas.text_italic);
+        assert_eq!(text, &before.0);
+        assert_eq!(*font_size, before.1);
+        assert_eq!(*bold, before.2);
+        assert_eq!(*italic, before.3);
+        assert!(!text_edit_candidate_is_clipped(
+            text, *font_size, *bold, *italic
+        ));
+    }
+
     #[test]
     fn text_edit_centers_caret_on_click_and_updates_when_resizing() {
         let mut canvas = AnnotationCanvas::default();
@@ -2104,5 +2997,1385 @@ mod tests {
             pos_64 < pos_default,
             "larger font size must shift render origin higher to keep caret centered on click"
         );
+    }
+
+    #[test]
+    fn pen_highlight_preserves_base_style_and_blends_absolute_pixels() {
+        let mut canvas = AnnotationCanvas::default();
+        let base_color = Rgba::new(0xFF, 0, 0, 0xFF);
+        canvas.color = base_color;
+        canvas.thickness = 6.0;
+        canvas.select_tool(ToolKind::Pen);
+        canvas.toggle_pen_highlight();
+        canvas.begin_draw(PhysicalPoint::new(8, 32));
+        canvas.update_draw(PhysicalPoint::new(8, 32), PhysicalPoint::new(56, 32));
+
+        let draft = canvas.draft.clone().expect("pen draft should exist");
+        match &draft {
+            Annotation::Pen {
+                color, thickness, ..
+            } => {
+                assert_eq!(*color, Rgba::new(0xFF, 0, 0, PEN_HIGHLIGHT_ALPHA));
+                assert_eq!(*thickness, PEN_HIGHLIGHT_THICKNESS);
+            }
+            _ => panic!("expected a pen draft"),
+        }
+        assert_eq!(canvas.color, base_color);
+        assert_eq!(canvas.thickness, 6.0);
+
+        let mut bgra = vec![0xFF; 64 * 64 * 4];
+        draw_annotation(
+            &draft,
+            &mut bgra,
+            64,
+            64,
+            PhysicalPoint::new(0, 0),
+            None,
+            None,
+        );
+        let offset = (32 * 64 + 32) * 4;
+        assert_eq!(&bgra[offset..offset + 4], &[166, 166, 255, 255]);
+
+        canvas.finish_draw();
+
+        let changed_color = Rgba::new(0x00, 0xFF, 0x00, 0xFF);
+        canvas.set_color(changed_color);
+        assert_eq!(canvas.color, changed_color);
+        assert_eq!(canvas.thickness, 6.0);
+        assert_eq!(canvas.current_size_value(), PEN_HIGHLIGHT_THICKNESS as u32);
+        match &canvas.items[0] {
+            Annotation::Pen {
+                color, thickness, ..
+            } => {
+                assert_eq!(*color, Rgba::new(0xFF, 0, 0, PEN_HIGHLIGHT_ALPHA));
+                assert_eq!(*thickness, PEN_HIGHLIGHT_THICKNESS);
+            }
+            _ => panic!("expected a committed pen"),
+        }
+
+        canvas.set_color(base_color);
+        canvas.toggle_pen_highlight();
+
+        // 关闭预设后继续调整基准样式，也不应追溯修改已提交的高亮图元。
+        canvas.set_color(changed_color);
+        canvas.set_thickness_value(12.0);
+        match &canvas.items[0] {
+            Annotation::Pen {
+                color, thickness, ..
+            } => {
+                assert_eq!(*color, Rgba::new(0xFF, 0, 0, PEN_HIGHLIGHT_ALPHA));
+                assert_eq!(*thickness, PEN_HIGHLIGHT_THICKNESS);
+            }
+            _ => panic!("expected a committed pen"),
+        }
+        canvas.set_color(base_color);
+        canvas.set_thickness_value(6.0);
+        canvas.select_tool(ToolKind::Shape);
+        canvas.begin_draw(PhysicalPoint::new(4, 4));
+        match canvas.draft.as_ref().expect("shape draft should exist") {
+            Annotation::Shape {
+                color, thickness, ..
+            } => {
+                assert_eq!(*color, base_color);
+                assert_eq!(*thickness, 6.0);
+            }
+            _ => panic!("expected a shape draft"),
+        }
+        assert_eq!(canvas.color, base_color);
+        assert_eq!(canvas.thickness, 6.0);
+        assert!(matches!(
+            &canvas.items[0],
+            Annotation::Pen { color, .. } if color.a == PEN_HIGHLIGHT_ALPHA
+        ));
+    }
+
+    #[test]
+    fn pen_highlight_toggle_preserves_ordinary_pen_reedit() {
+        let mut canvas = AnnotationCanvas::default();
+        let original = Rgba::new(0xFF, 0, 0, 0xFF);
+        canvas.color = original;
+        canvas.thickness = 6.0;
+        canvas.select_tool(ToolKind::Pen);
+        canvas.begin_draw(PhysicalPoint::new(8, 32));
+        canvas.update_draw(PhysicalPoint::new(8, 32), PhysicalPoint::new(56, 32));
+        canvas.finish_draw();
+
+        // 没有绘制高亮时，往返开关不能丢失普通 Pen 的最近图元编辑关联。
+        canvas.toggle_pen_highlight();
+        canvas.toggle_pen_highlight();
+        let changed = Rgba::new(0x00, 0xFF, 0x00, 0xFF);
+        canvas.set_color(changed);
+        canvas.set_thickness_value(12.0);
+        match &canvas.items[0] {
+            Annotation::Pen {
+                color, thickness, ..
+            } => {
+                assert_eq!(*color, changed);
+                assert_eq!(*thickness, 12.0);
+            }
+            _ => panic!("expected an ordinary committed pen"),
+        }
+
+        // 即使普通 Pen 的数值恰好与预设相同，也不能靠 alpha／线宽猜测图元类型。
+        let mut same_style = AnnotationCanvas {
+            color: Rgba::new(0x12, 0x34, 0x56, PEN_HIGHLIGHT_ALPHA),
+            thickness: PEN_HIGHLIGHT_THICKNESS,
+            ..Default::default()
+        };
+        same_style.select_tool(ToolKind::Pen);
+        same_style.begin_draw(PhysicalPoint::new(8, 32));
+        same_style.update_draw(PhysicalPoint::new(8, 32), PhysicalPoint::new(56, 32));
+        same_style.finish_draw();
+        same_style.toggle_pen_highlight();
+        same_style.toggle_pen_highlight();
+        same_style.set_color(changed);
+        same_style.set_thickness_value(8.0);
+        match &same_style.items[0] {
+            Annotation::Pen {
+                color, thickness, ..
+            } => {
+                assert_eq!(*color, changed);
+                assert_eq!(*thickness, 8.0);
+            }
+            _ => panic!("expected a same-style ordinary committed pen"),
+        }
+    }
+
+    #[test]
+    fn pen_highlight_thickness_is_independent_and_editable() {
+        let mut canvas = AnnotationCanvas {
+            color: Rgba::new(0xFF, 0, 0, 0xFF),
+            thickness: 6.0,
+            ..Default::default()
+        };
+        canvas.select_tool(ToolKind::Pen);
+        canvas.toggle_pen_highlight();
+        assert_eq!(canvas.current_size_value(), 20);
+        assert!(canvas.adjust_thickness(1));
+        assert_eq!(canvas.current_size_value(), 22);
+        assert_eq!(canvas.thickness, 6.0);
+        assert!(canvas.adjust_thickness(-1));
+        assert_eq!(canvas.current_size_value(), 20);
+
+        canvas.set_thickness_value(32.0);
+        assert_eq!(canvas.current_size_value(), 32);
+        assert_eq!(canvas.thickness, 6.0);
+        canvas.begin_draw(PhysicalPoint::new(8, 32));
+        canvas.update_draw(PhysicalPoint::new(8, 32), PhysicalPoint::new(56, 32));
+        match canvas.draft.as_ref().expect("highlight draft") {
+            Annotation::Pen {
+                color, thickness, ..
+            } => {
+                assert_eq!(*color, Rgba::new(0xFF, 0, 0, PEN_HIGHLIGHT_ALPHA));
+                assert_eq!(*thickness, 32.0);
+            }
+            _ => panic!("expected a highlight pen draft"),
+        }
+        canvas.finish_draw();
+
+        // 开启状态下调整最近高亮，普通基准粗细仍隔离。
+        canvas.set_thickness_value(40.0);
+        assert_eq!(canvas.current_size_value(), 40);
+        assert_eq!(canvas.thickness, 6.0);
+        match &canvas.items[0] {
+            Annotation::Pen {
+                color, thickness, ..
+            } => {
+                assert_eq!(*color, Rgba::new(0xFF, 0, 0, PEN_HIGHLIGHT_ALPHA));
+                assert_eq!(*thickness, 40.0);
+            }
+            _ => panic!("expected a committed highlight pen"),
+        }
+
+        // 关闭后普通控件不得追溯修改高亮；重新开启保留会话内宽度。
+        canvas.toggle_pen_highlight();
+        canvas.set_thickness_value(12.0);
+        assert_eq!(canvas.thickness, 12.0);
+        assert_eq!(canvas.current_size_value(), 12);
+        match &canvas.items[0] {
+            Annotation::Pen { thickness, .. } => assert_eq!(*thickness, 40.0),
+            _ => panic!("expected a committed highlight pen"),
+        }
+        canvas.toggle_pen_highlight();
+        assert_eq!(canvas.current_size_value(), 40);
+        assert_eq!(canvas.thickness, 12.0);
+        canvas.begin_draw(PhysicalPoint::new(8, 64));
+        canvas.update_draw(PhysicalPoint::new(8, 64), PhysicalPoint::new(56, 64));
+        canvas.finish_draw();
+        match &canvas.items[1] {
+            Annotation::Pen {
+                color, thickness, ..
+            } => {
+                assert_eq!(*color, Rgba::new(0xFF, 0, 0, PEN_HIGHLIGHT_ALPHA));
+                assert_eq!(*thickness, 40.0);
+            }
+            _ => panic!("expected a second highlight pen"),
+        }
+
+        // 最近图元是普通 Pen 时，高亮态调粗只改预设，不改普通图元。
+        let mut ordinary = AnnotationCanvas {
+            thickness: 6.0,
+            ..Default::default()
+        };
+        ordinary.select_tool(ToolKind::Pen);
+        ordinary.begin_draw(PhysicalPoint::new(8, 32));
+        ordinary.update_draw(PhysicalPoint::new(8, 32), PhysicalPoint::new(56, 32));
+        ordinary.finish_draw();
+        ordinary.toggle_pen_highlight();
+        ordinary.set_thickness_value(30.0);
+        assert_eq!(ordinary.current_size_value(), 30);
+        assert_eq!(ordinary.thickness, 6.0);
+        match &ordinary.items[0] {
+            Annotation::Pen { thickness, .. } => assert_eq!(*thickness, 6.0),
+            _ => panic!("expected an ordinary pen"),
+        }
+        ordinary.toggle_pen_highlight();
+        ordinary.set_thickness_value(10.0);
+        match &ordinary.items[0] {
+            Annotation::Pen { thickness, .. } => assert_eq!(*thickness, 10.0),
+            _ => panic!("expected an ordinary pen"),
+        }
+    }
+
+    #[test]
+    fn pen_highlight_thickness_updates_only_matching_draft() {
+        let mut highlighted = AnnotationCanvas {
+            color: Rgba::new(0xFF, 0, 0, 0xFF),
+            thickness: 6.0,
+            ..Default::default()
+        };
+        highlighted.select_tool(ToolKind::Pen);
+        highlighted.toggle_pen_highlight();
+        highlighted.begin_draw(PhysicalPoint::new(8, 32));
+        highlighted.update_draw(PhysicalPoint::new(8, 32), PhysicalPoint::new(56, 32));
+        highlighted.set_thickness_value(36.0);
+        assert_eq!(highlighted.thickness, 6.0);
+        assert_eq!(highlighted.current_size_value(), 36);
+        match highlighted.draft.as_ref().expect("highlight draft") {
+            Annotation::Pen {
+                color, thickness, ..
+            } => {
+                assert_eq!(*color, Rgba::new(0xFF, 0, 0, PEN_HIGHLIGHT_ALPHA));
+                assert_eq!(*thickness, 36.0);
+            }
+            _ => panic!("expected a highlight pen draft"),
+        }
+        highlighted.finish_draw();
+        match &highlighted.items[0] {
+            Annotation::Pen { thickness, .. } => assert_eq!(*thickness, 36.0),
+            _ => panic!("expected a committed highlight pen"),
+        }
+
+        let mut ordinary = AnnotationCanvas {
+            thickness: 6.0,
+            ..Default::default()
+        };
+        ordinary.select_tool(ToolKind::Pen);
+        ordinary.begin_draw(PhysicalPoint::new(8, 32));
+        ordinary.update_draw(PhysicalPoint::new(8, 32), PhysicalPoint::new(56, 32));
+        ordinary.toggle_pen_highlight();
+        ordinary.set_thickness_value(28.0);
+        assert_eq!(ordinary.thickness, 6.0);
+        assert_eq!(ordinary.current_size_value(), 28);
+        match ordinary.draft.as_ref().expect("ordinary draft") {
+            Annotation::Pen { thickness, .. } => assert_eq!(*thickness, 6.0),
+            _ => panic!("expected an ordinary pen draft"),
+        }
+        ordinary.finish_draw();
+        ordinary.toggle_pen_highlight();
+        ordinary.set_thickness_value(10.0);
+        match &ordinary.items[0] {
+            Annotation::Pen { thickness, .. } => assert_eq!(*thickness, 10.0),
+            _ => panic!("expected an ordinary committed pen"),
+        }
+    }
+
+    #[test]
+    fn pen_highlight_draft_style_is_captured_at_begin_draw() {
+        let changed = Rgba::new(0x00, 0xFF, 0x00, 0xFF);
+        let mut highlighted = AnnotationCanvas {
+            color: Rgba::new(0xFF, 0, 0, 0xFF),
+            thickness: 6.0,
+            ..Default::default()
+        };
+        highlighted.select_tool(ToolKind::Pen);
+        highlighted.toggle_pen_highlight();
+        highlighted.begin_draw(PhysicalPoint::new(8, 32));
+        highlighted.update_draw(PhysicalPoint::new(8, 32), PhysicalPoint::new(56, 32));
+        // 直接状态机调用也要保留草稿创建时的派生样式，不能按提交瞬间的开关反推。
+        highlighted.toggle_pen_highlight();
+        highlighted.finish_draw();
+        highlighted.set_color(changed);
+        highlighted.set_thickness_value(12.0);
+        match &highlighted.items[0] {
+            Annotation::Pen {
+                color, thickness, ..
+            } => {
+                assert_eq!(*color, Rgba::new(0xFF, 0, 0, PEN_HIGHLIGHT_ALPHA));
+                assert_eq!(*thickness, PEN_HIGHLIGHT_THICKNESS);
+            }
+            _ => panic!("expected a committed highlight pen"),
+        }
+
+        let mut ordinary = AnnotationCanvas {
+            color: Rgba::new(0xFF, 0, 0, 0xFF),
+            thickness: 6.0,
+            ..Default::default()
+        };
+        ordinary.select_tool(ToolKind::Pen);
+        ordinary.begin_draw(PhysicalPoint::new(8, 32));
+        ordinary.toggle_pen_highlight();
+        ordinary.update_draw(PhysicalPoint::new(8, 32), PhysicalPoint::new(56, 32));
+        ordinary.finish_draw();
+        ordinary.toggle_pen_highlight();
+        ordinary.set_color(changed);
+        ordinary.set_thickness_value(12.0);
+        match &ordinary.items[0] {
+            Annotation::Pen {
+                color, thickness, ..
+            } => {
+                assert_eq!(*color, changed);
+                assert_eq!(*thickness, 12.0);
+            }
+            _ => panic!("expected an ordinary committed pen"),
+        }
+    }
+
+    #[test]
+    fn text_hit_test_rejects_empty_space_after_narrow_ascii() {
+        let annotation = Annotation::Text {
+            pos: PhysicalPoint::new(10, 10),
+            text: "iiiiiiiiii".into(),
+            color: DEFAULT_COLOR,
+            font_size: 40,
+            bold: false,
+            italic: false,
+            outline: false,
+        };
+
+        assert!(!annotation.hit_test(PhysicalPoint::new(250, 20), 0.0));
+    }
+
+    fn fixed_label_measure() -> impl Fn(&str, i32, bool, bool) -> CanvasTextMetrics {
+        |_text: &str, _px: i32, _bold: bool, _italic: bool| CanvasTextMetrics {
+            width: 40.0,
+            height: 20.0,
+            mask_width: 40,
+            mask_height: 20,
+            pad_left: 0,
+            pad_top: 0,
+            clipped: false,
+        }
+    }
+
+    fn label_canvas() -> AnnotationCanvas {
+        AnnotationCanvas {
+            color: Rgba::new(0xFF, 0, 0, 0xFF),
+            label_font_pt: 15,
+            label_scale: 1.0,
+            ..Default::default()
+        }
+    }
+
+    fn label_annotation(dot: PhysicalPoint, text: &str, color: Rgba, font_px: u32) -> Annotation {
+        Annotation::Label {
+            dot,
+            text: text.into(),
+            color,
+            font_px,
+        }
+    }
+
+    #[test]
+    fn label_geometry_matches_frozen_feishu_pixels() {
+        let measure = fixed_label_measure();
+        let geometry = label_geometry(PhysicalPoint::new(100, 100), "Tag", 20, &measure);
+        assert_eq!(geometry.dot, PhysicalRect::new(95, 95, 10, 10));
+        assert_eq!(geometry.box_rect, PhysicalRect::new(118, 72, 70, 56));
+        assert_eq!(geometry.text, PhysicalRect::new(133, 90, 40, 20));
+        assert_eq!(
+            geometry.tail,
+            [
+                PhysicalPoint::new(109, 100),
+                PhysicalPoint::new(118, 91),
+                PhysicalPoint::new(118, 109),
+            ]
+        );
+        assert_eq!(geometry.selection, PhysicalRect::new(81, 58, 121, 84));
+        assert_eq!(
+            geometry.content,
+            PhysicalRect::new(95, 72, 93, 56),
+            "content must exclude the selection margin"
+        );
+        assert!(!geometry.clipped);
+        assert_eq!(LABEL_BOX_COLOR, Rgba::new(0x34, 0x30, 0x44, 0xFF));
+        assert_eq!(LABEL_SELECTION_COLOR, Rgba::new(0x5D, 0x92, 0xF0, 0xFF));
+    }
+
+    #[test]
+    fn label_pt_px_scaling_matches_ui_and_prefs_range() {
+        assert_eq!(label_pt_to_px(12, 1.0), 16);
+        assert_eq!(label_pt_to_px(12, 1.5), 24);
+        assert_eq!(label_pt_to_px(48, 3.0), 192);
+        assert_eq!(label_px_to_pt(24, 1.5), 12);
+        assert_eq!(label_px_to_pt(192, 3.0), 48);
+
+        let mut canvas = label_canvas();
+        canvas.select_tool(ToolKind::Label);
+        assert_eq!(canvas.label_font_px(), 20);
+        canvas.set_label_font_pt(48);
+        assert_eq!(canvas.label_font_px(), 64);
+        assert!(!canvas.adjust_thickness(1), "wheel must stop at 48pt");
+        assert_eq!(canvas.label_font_pt, 48);
+        canvas.label_scale = 1.5;
+        assert_eq!(canvas.label_font_px(), 96);
+        canvas.label_scale = 3.0;
+        assert_eq!(canvas.label_font_px(), 192);
+    }
+
+    #[test]
+    fn label_click_enters_edit_and_commit_pushes_annotation() {
+        let mut canvas = label_canvas();
+        canvas.select_tool(ToolKind::Label);
+        let dot = PhysicalPoint::new(120, 80);
+        canvas.begin_draw(dot);
+
+        let edit = canvas.label_edit.as_ref().expect("label edit active");
+        assert_eq!(edit.dot(), dot);
+        assert_eq!(edit.font_px(), 20);
+        assert_eq!(edit.color, Rgba::new(0xFF, 0, 0, 0xFF));
+        assert!(canvas.is_editing_text());
+        assert!(canvas.has_renderables());
+
+        for ch in "标签".chars() {
+            assert!(canvas.push_text_char(ch));
+        }
+        assert!(canvas.push_text_char('\r'));
+        assert!(canvas.label_edit.is_none());
+        assert!(!canvas.is_editing_text());
+        match &canvas.items[0] {
+            Annotation::Label {
+                dot: d,
+                text,
+                color,
+                font_px,
+            } => {
+                assert_eq!(*d, dot);
+                assert_eq!(text, "标签");
+                assert_eq!(*color, Rgba::new(0xFF, 0, 0, 0xFF));
+                assert_eq!(*font_px, 20);
+            }
+            _ => panic!("expected committed label"),
+        }
+        assert!(canvas.undo());
+        assert!(canvas.redo());
+
+        // 空文本提交不留下图元。
+        canvas.begin_draw(PhysicalPoint::new(10, 10));
+        assert!(canvas.push_text_char('\r'));
+        assert_eq!(canvas.items.len(), 1);
+    }
+
+    #[test]
+    fn label_fingerprint_tracks_editing_text() {
+        let mut canvas = label_canvas();
+        canvas.select_tool(ToolKind::Label);
+        canvas.begin_draw(PhysicalPoint::new(100, 100));
+        let empty = canvas.render_fingerprint();
+        assert!(canvas.push_text_char('A'));
+        assert_ne!(empty, canvas.render_fingerprint());
+        canvas.push_text_char('\r');
+        assert_eq!(canvas.selected_label_index(), Some(0));
+        assert!(canvas.active_label_geometry().is_some());
+    }
+
+    #[test]
+    fn label_select_drag_and_undo_redo() {
+        let mut canvas = label_canvas();
+        canvas.select_tool(ToolKind::Label);
+        canvas.items.push(label_annotation(
+            PhysicalPoint::new(60, 60),
+            "A",
+            Rgba::new(0, 0xFF, 0, 0xFF),
+            16,
+        ));
+        let second_color = Rgba::new(0, 0, 0xFF, 0xFF);
+        canvas.items.push(label_annotation(
+            PhysicalPoint::new(120, 60),
+            "B",
+            second_color,
+            24,
+        ));
+
+        let measure = fixed_label_measure();
+        let geometry = label_geometry(PhysicalPoint::new(120, 60), "B", 24, &measure);
+        let hit = PhysicalPoint::new(geometry.box_rect.x + 5, geometry.box_rect.y + 5);
+        assert_eq!(canvas.label_hit_index_at(hit), Some(1));
+        assert_eq!(canvas.select_label_at(hit, 1.0), Some(1));
+        assert_eq!(canvas.color, second_color);
+        assert_eq!(canvas.label_font_pt, 18);
+        assert_eq!(canvas.selected_label_index(), Some(1));
+
+        canvas.move_label(
+            1,
+            PhysicalPoint::new(-50, 9999),
+            PhysicalRect::new(0, 0, 500, 300),
+        );
+        // 整组可见内容（含框）保持在画布内：圆点最多贴到内容边界对应的位置。
+        let real_measure = |text: &str, px: i32, bold: bool, italic: bool| {
+            crate::text::measure_canvas_text_metrics_px(text, px, bold, italic)
+        };
+        if let Annotation::Label {
+            dot, text, font_px, ..
+        } = &canvas.items[1]
+        {
+            let moved = label_geometry(*dot, text, *font_px, &real_measure).content;
+            assert_eq!(dot.x, 5, "horizontal clamp must keep the dot inside");
+            assert!(moved.x >= 0 && moved.y >= 0);
+            assert!(moved.right() <= 500 && moved.bottom() <= 300);
+        }
+
+        assert!(canvas.undo());
+        assert!(matches!(
+            &canvas.items[0],
+            Annotation::Label { text, .. } if text == "A"
+        ));
+        assert!(canvas.redo());
+        assert_eq!(canvas.items.len(), 2);
+    }
+
+    #[test]
+    fn label_double_click_edit_preserves_z_order() {
+        let mut canvas = label_canvas();
+        canvas.select_tool(ToolKind::Label);
+        canvas.items.push(label_annotation(
+            PhysicalPoint::new(60, 60),
+            "A",
+            Rgba::new(0, 0xFF, 0, 0xFF),
+            16,
+        ));
+        canvas.items.push(label_annotation(
+            PhysicalPoint::new(200, 60),
+            "B",
+            Rgba::new(0, 0, 0xFF, 0xFF),
+            16,
+        ));
+
+        let measure = fixed_label_measure();
+        let geometry = label_geometry(PhysicalPoint::new(60, 60), "A", 16, &measure);
+        let hit = PhysicalPoint::new(geometry.box_rect.x + 4, geometry.box_rect.y + 4);
+        assert!(canvas.begin_label_edit_at(hit, 1.0));
+        // 编辑期间原图元保留在列表中（渲染时跳过），Z 序与撤销不会误伤其他图元。
+        assert_eq!(canvas.items.len(), 2);
+        assert_eq!(canvas.label_edit.as_ref().unwrap().text, "A");
+        assert!(canvas.push_text_char('!'));
+        // 撤销先放弃本次编辑，不提交、不弹出无关图元。
+        assert!(canvas.undo());
+        assert!(canvas.label_edit.is_none());
+        assert_eq!(canvas.items.len(), 2);
+        assert!(matches!(
+            &canvas.items[0],
+            Annotation::Label { text, .. } if text == "A"
+        ));
+
+        assert!(canvas.begin_label_edit_at(hit, 1.0));
+        assert!(canvas.push_text_char('!'));
+        assert!(canvas.push_text_char('\r'));
+
+        assert_eq!(canvas.items.len(), 2);
+        assert!(matches!(
+            &canvas.items[0],
+            Annotation::Label { text, .. } if text == "A!"
+        ));
+        assert!(matches!(
+            &canvas.items[1],
+            Annotation::Label { text, .. } if text == "B"
+        ));
+    }
+
+    #[test]
+    fn label_click_uses_selection_but_eraser_uses_visible_content() {
+        let mut canvas = label_canvas();
+        canvas.items.push(label_annotation(
+            PhysicalPoint::new(80, 80),
+            "A",
+            Rgba::new(0xFF, 0, 0, 0xFF),
+            20,
+        ));
+        let measure = fixed_label_measure();
+        let geometry = label_geometry(PhysicalPoint::new(80, 80), "A", 20, &measure);
+        // 点击/双击使用选中外扩范围，边缘也容易命中。
+        let inside_margin = PhysicalPoint::new(geometry.selection.x + 2, geometry.selection.y + 2);
+        assert_eq!(canvas.label_hit_index_at(inside_margin), Some(0));
+        // 橡皮擦与框选只认可见内容，不能擦掉选中外扩的不可见区域。
+        assert!(!canvas.items[0].hit_test(inside_margin, 0.0));
+        assert!(!canvas.items[0].intersects_rect(PhysicalRect::new(
+            geometry.selection.x,
+            geometry.selection.y,
+            2,
+            2
+        )));
+        let inside_content = PhysicalPoint::new(geometry.content.x + 2, geometry.content.y + 2);
+        assert!(canvas.items[0].hit_test(inside_content, 0.0));
+        assert!(canvas.items[0].intersects_rect(PhysicalRect::new(
+            geometry.content.x,
+            geometry.content.y,
+            2,
+            2
+        )));
+
+        // 在选中边距内擦除不应删除标签；擦到可见内容才删除。
+        canvas.eraser_size = 10;
+        canvas.erase_at(inside_margin);
+        assert_eq!(canvas.items.len(), 1);
+        canvas.erase_at(inside_content);
+        assert!(canvas.items.is_empty());
+    }
+
+    #[test]
+    fn label_software_render_draws_dot_box_and_text_in_color() {
+        let dot = PhysicalPoint::new(60, 60);
+        let color = Rgba::new(0xFF, 0x30, 0x30, 0xFF);
+        let annotation = label_annotation(dot, "A", color, 20);
+        let measure = |text: &str, px: i32, bold: bool, italic: bool| {
+            crate::text::measure_canvas_text_metrics_px(text, px, bold, italic)
+        };
+        let geometry = label_geometry(dot, "A", 20, &measure);
+        let mut pixels = vec![0xFF; 300 * 200 * 4];
+        draw_annotation(
+            &annotation,
+            &mut pixels,
+            300,
+            200,
+            PhysicalPoint::new(0, 0),
+            None,
+            None,
+        );
+        let px = |x: i32, y: i32| -> [u8; 4] {
+            let offset = (y as usize * 300 + x as usize) * 4;
+            pixels[offset..offset + 4].try_into().unwrap()
+        };
+        assert_eq!(px(dot.x, dot.y), [0x30, 0x30, 0xFF, 0xFF]);
+        let box_bgra = [
+            LABEL_BOX_COLOR.b,
+            LABEL_BOX_COLOR.g,
+            LABEL_BOX_COLOR.r,
+            0xFF,
+        ];
+        assert_eq!(
+            px(geometry.box_rect.x + 3, geometry.box_rect.y + 3),
+            box_bgra
+        );
+        assert_eq!(px(dot.x + 14, dot.y), box_bgra);
+        let mut text_pixels = 0;
+        for y in geometry.text.y..geometry.text.bottom() {
+            for x in geometry.text.x..geometry.text.right() {
+                if px(x, y) != box_bgra {
+                    text_pixels += 1;
+                }
+            }
+        }
+        assert!(text_pixels > 0, "label text must be visible inside the box");
+    }
+
+    #[test]
+    fn label_d2d_render_matches_shared_geometry_colors() {
+        let dot = PhysicalPoint::new(60, 60);
+        let color = Rgba::new(0xFF, 0x30, 0x30, 0xFF);
+        let canvas = AnnotationCanvas {
+            items: vec![label_annotation(dot, "A", color, 20)],
+            ..Default::default()
+        };
+        let mut pixels = vec![0xFF; 300 * 200 * 4];
+        assert!(d2d::render_canvas_d2d(
+            &canvas,
+            &mut pixels,
+            300,
+            200,
+            PhysicalPoint::new(0, 0),
+            None,
+            None,
+        ));
+        let px = |data: &[u8], x: i32, y: i32| -> [u8; 4] {
+            let offset = (y as usize * 300 + x as usize) * 4;
+            data[offset..offset + 4].try_into().unwrap()
+        };
+        let measure = |text: &str, px: i32, bold: bool, italic: bool| {
+            crate::text::measure_canvas_text_metrics_px(text, px, bold, italic)
+        };
+        let geometry = label_geometry(dot, "A", 20, &measure);
+        let box_bgra = [
+            LABEL_BOX_COLOR.b,
+            LABEL_BOX_COLOR.g,
+            LABEL_BOX_COLOR.r,
+            0xFF,
+        ];
+        assert_eq!(px(&pixels, dot.x, dot.y), [0x30, 0x30, 0xFF, 0xFF]);
+        assert_eq!(
+            px(&pixels, geometry.box_rect.x + 3, geometry.box_rect.y + 3),
+            box_bgra
+        );
+        assert_eq!(
+            px(
+                &pixels,
+                geometry.box_rect.right() + 10,
+                geometry.box_rect.y + 10
+            ),
+            [0xFF; 4]
+        );
+
+        let mut editing = label_canvas();
+        editing.select_tool(ToolKind::Label);
+        editing.begin_draw(dot);
+        assert!(editing.push_text_char('A'));
+        let mut editing_pixels = vec![0xFF; 300 * 200 * 4];
+        assert!(d2d::render_canvas_d2d(
+            &editing,
+            &mut editing_pixels,
+            300,
+            200,
+            PhysicalPoint::new(0, 0),
+            None,
+            None,
+        ));
+        let editing_geometry = label_geometry(dot, "A|", 20, &measure);
+        assert_eq!(px(&editing_pixels, dot.x, dot.y), [0, 0, 0xFF, 0xFF]);
+        assert_eq!(
+            px(
+                &editing_pixels,
+                editing_geometry.box_rect.x + 3,
+                editing_geometry.box_rect.y + 3
+            ),
+            box_bgra
+        );
+    }
+
+    #[test]
+    fn label_editing_caret_stays_inside_box() {
+        let mut canvas = label_canvas();
+        canvas.select_tool(ToolKind::Label);
+        canvas.begin_draw(PhysicalPoint::new(50, 50));
+        for ch in "标签".chars() {
+            assert!(canvas.push_text_char(ch));
+        }
+        let edit = canvas.label_edit.as_ref().expect("editing label").clone();
+        let measure = |text: &str, px: i32, bold: bool, italic: bool| {
+            crate::text::measure_canvas_text_metrics_px(text, px, bold, italic)
+        };
+        let editing_geometry = label_geometry(edit.dot(), &format!("{}|", edit.text), 20, &measure);
+        let mut committed = AnnotationCanvas::default();
+        committed.items.push(label_annotation(
+            edit.dot(),
+            &edit.text,
+            edit.color,
+            edit.font_px(),
+        ));
+        let mut editing_pixels = vec![0xFF; 400 * 160 * 4];
+        let mut committed_pixels = vec![0xFF; 400 * 160 * 4];
+        canvas.render_onto(
+            &mut editing_pixels,
+            400,
+            160,
+            PhysicalPoint::new(0, 0),
+            None,
+            None,
+        );
+        committed.render_onto(
+            &mut committed_pixels,
+            400,
+            160,
+            PhysicalPoint::new(0, 0),
+            None,
+            None,
+        );
+        let mut caret = None;
+        for y in 0..160 {
+            for x in 0..400 {
+                let offset = (y * 400 + x) * 4;
+                if editing_pixels[offset..offset + 4] != committed_pixels[offset..offset + 4] {
+                    let point = PhysicalPoint::new(x as i32, y as i32);
+                    assert!(
+                        point.x >= editing_geometry.box_rect.x
+                            && point.x <= editing_geometry.box_rect.right()
+                            && point.y >= editing_geometry.box_rect.y
+                            && point.y <= editing_geometry.box_rect.bottom(),
+                        "caret changed pixels outside the editing box at {point:?}"
+                    );
+                    caret = Some(point);
+                }
+            }
+        }
+        assert!(caret.is_some(), "editing caret must change rendered pixels");
+    }
+
+    #[test]
+    fn label_input_cap_preserves_backspace_and_style_sync() {
+        let mut canvas = label_canvas();
+        canvas.select_tool(ToolKind::Label);
+        canvas.begin_draw(PhysicalPoint::new(40, 40));
+        let mut accepted = 0;
+        for ch in "界".repeat(300).chars() {
+            if !canvas.push_text_char(ch) {
+                break;
+            }
+            accepted += 1;
+        }
+        assert!(accepted > 0 && accepted < 300);
+        let before = canvas
+            .label_edit
+            .as_ref()
+            .expect("editing label")
+            .text
+            .clone();
+        assert!(!label_edit_candidate_is_clipped(&before, 20));
+        assert!(!canvas.push_text_char('界'));
+        assert!(canvas.push_text_char('\x08'));
+        assert!(canvas.push_text_char('界'));
+        assert_eq!(
+            canvas.label_edit.as_ref().expect("editing label").text,
+            before
+        );
+
+        // 长文本已接近 mask 上限，清空后重输短文本，再验证颜色与字号同步。
+        while canvas.push_text_char('\x08') {
+            if canvas
+                .label_edit
+                .as_ref()
+                .is_some_and(|edit| edit.text.is_empty())
+            {
+                break;
+            }
+        }
+        assert!(canvas.push_text_char('A'));
+        let changed = Rgba::new(0, 0xFF, 0, 0xFF);
+        canvas.set_color(changed);
+        canvas.set_label_font_pt(24);
+        let edit = canvas.label_edit.as_ref().expect("editing label");
+        assert_eq!(edit.color, changed);
+        assert_eq!(edit.font_px, label_pt_to_px(24, 1.0));
+        assert!(canvas.push_text_char('\r'));
+
+        canvas.set_color(Rgba::new(0, 0, 0xFF, 0xFF));
+        canvas.set_label_font_pt(18);
+        match &canvas.items[0] {
+            Annotation::Label { color, font_px, .. } => {
+                assert_eq!(*color, Rgba::new(0, 0, 0xFF, 0xFF));
+                assert_eq!(*font_px, label_pt_to_px(18, 1.0));
+            }
+            _ => panic!("expected committed label"),
+        }
+
+        // 已提交标签改回超长文本后，再把字号推高必须被拒绝，避免正文＋光标越过 mask 上限。
+        if let Annotation::Label { text, .. } = &mut canvas.items[0] {
+            *text = "界".repeat(accepted);
+        }
+        canvas.set_label_font_pt(48);
+        assert_eq!(canvas.label_font_pt, 18);
+    }
+
+    #[test]
+    fn text_style_guards_cover_edit_and_recent_text() {
+        assert_edit_style_rejected(80, false, false, |canvas| {
+            canvas.set_thickness_value(80.0);
+        });
+        assert_edit_style_rejected(42, false, false, |canvas| {
+            assert!(!canvas.adjust_thickness(1));
+        });
+        assert_edit_style_rejected(40, true, false, |canvas| {
+            canvas.toggle_text_bold();
+        });
+        assert_edit_style_rejected(40, false, true, |canvas| {
+            canvas.toggle_text_italic();
+        });
+
+        assert_recent_style_rejected(80, false, false, |canvas| {
+            canvas.set_thickness_value(80.0);
+        });
+        assert_recent_style_rejected(42, false, false, |canvas| {
+            assert!(!canvas.adjust_thickness(1));
+        });
+        assert_recent_style_rejected(40, true, false, |canvas| {
+            canvas.toggle_text_bold();
+        });
+        assert_recent_style_rejected(40, false, true, |canvas| {
+            canvas.toggle_text_italic();
+        });
+    }
+
+    #[test]
+    fn text_fully_transparent_has_no_software_halo() {
+        let background = [0x20, 0x20, 0x20, 0xFF];
+        let make_pixels = || -> Vec<u8> {
+            background
+                .iter()
+                .copied()
+                .cycle()
+                .take(160 * 120 * 4)
+                .collect()
+        };
+        let mut pixels = make_pixels();
+        let before = pixels.clone();
+        draw_text_label(
+            PhysicalPoint::new(40, 40),
+            "A",
+            Rgba::new(0, 0, 0, 0),
+            40,
+            false,
+            false,
+            true,
+            &mut pixels,
+            160,
+            120,
+            PhysicalPoint::new(0, 0),
+            None,
+        );
+        assert_eq!(pixels, before, "transparent halo changed pixels");
+
+        let mut control = make_pixels();
+        draw_text_label(
+            PhysicalPoint::new(40, 40),
+            "A",
+            Rgba::new(0, 0, 0, 0xFF),
+            40,
+            false,
+            false,
+            true,
+            &mut control,
+            160,
+            120,
+            PhysicalPoint::new(0, 0),
+            None,
+        );
+        assert_ne!(control, before, "control must be non-vacuous");
+    }
+
+    #[test]
+    fn label_long_text_uses_shared_software_fallback() {
+        let text = "界".repeat(60);
+        let dot = PhysicalPoint::new(0, 20);
+        let annotation = label_annotation(dot, &text, Rgba::new(0xFF, 0, 0, 0xFF), 40);
+        let measure = |text: &str, px: i32, bold: bool, italic: bool| {
+            crate::text::measure_canvas_text_metrics_px(text, px, bold, italic)
+        };
+        let geometry = label_geometry(dot, &text, 40, &measure);
+        assert!(geometry.clipped);
+        let (_, mask_width, mask_height) =
+            crate::text::rasterize_text_mask(&text, 40, false, false, false)
+                .expect("DirectWrite mask should rasterize");
+        assert_eq!(geometry.text.width as usize, mask_width);
+        assert_eq!(geometry.text.height as usize, mask_height);
+        assert_eq!(mask_width, 2048);
+
+        let mut software = vec![0xFF; 3000 * 160 * 4];
+        draw_annotation(
+            &annotation,
+            &mut software,
+            3000,
+            160,
+            PhysicalPoint::new(0, 0),
+            None,
+            None,
+        );
+        let canvas = AnnotationCanvas {
+            items: vec![annotation],
+            ..Default::default()
+        };
+        let mut d2d_pixels = vec![0xFF; 3000 * 160 * 4];
+        assert!(d2d::render_canvas_d2d(
+            &canvas,
+            &mut d2d_pixels,
+            3000,
+            160,
+            PhysicalPoint::new(0, 0),
+            None,
+            None,
+        ));
+        assert_eq!(d2d_pixels, software, "label item fallback differs");
+    }
+
+    #[test]
+    fn label_overflow_preserves_surrounding_z_order() {
+        let before = Annotation::Shape {
+            kind: ShapeKind::Rect,
+            rect: PhysicalRect::new(90, 30, 50, 50),
+            color: Rgba::new(0, 0xFF, 0, 0xFF),
+            thickness: 1.0,
+            line_style: LineStyle::Solid,
+            filled: true,
+            corner_radius: 0.0,
+        };
+        let long = label_annotation(
+            PhysicalPoint::new(100, 100),
+            &"界".repeat(60),
+            Rgba::new(0xFF, 0, 0, 0xFF),
+            40,
+        );
+        let after = Annotation::Shape {
+            kind: ShapeKind::Rect,
+            rect: PhysicalRect::new(200, 30, 50, 50),
+            color: Rgba::new(0, 0, 0xFF, 0xFF),
+            thickness: 1.0,
+            line_style: LineStyle::Solid,
+            filled: true,
+            corner_radius: 0.0,
+        };
+        let canvas = AnnotationCanvas {
+            items: vec![before, long, after],
+            ..Default::default()
+        };
+        let mut pixels = vec![0xFF; 3000 * 200 * 4];
+        assert!(d2d::render_canvas_d2d(
+            &canvas,
+            &mut pixels,
+            3000,
+            200,
+            PhysicalPoint::new(0, 0),
+            None,
+            None,
+        ));
+        let pixel = |x: usize, y: usize| &pixels[(y * 3000 + x) * 4..(y * 3000 + x) * 4 + 4];
+        let box_bgra = [
+            LABEL_BOX_COLOR.b,
+            LABEL_BOX_COLOR.g,
+            LABEL_BOX_COLOR.r,
+            0xFF,
+        ];
+        // 两个采样点都位于标签框顶部 padding，避免正文墨迹影响遮挡断言。
+        assert_eq!(pixel(120, 60), &box_bgra);
+        assert_eq!(pixel(220, 60), &[0xFF, 0, 0, 0xFF]);
+    }
+
+    #[test]
+    fn label_overflow_preserves_neighboring_d2d_batches() {
+        let long = label_annotation(
+            PhysicalPoint::new(0, 50),
+            &"界".repeat(60),
+            Rgba::new(0xFF, 0, 0, 0xFF),
+            40,
+        );
+        let short_text = Annotation::Text {
+            pos: PhysicalPoint::new(2300, 10),
+            text: "A".into(),
+            color: Rgba::new(0, 0, 0xFF, 0xFF),
+            font_size: 40,
+            bold: false,
+            italic: false,
+            outline: true,
+        };
+        let short_shape = Annotation::Shape {
+            kind: ShapeKind::Rect,
+            rect: PhysicalRect::new(2600, 20, 100, 60),
+            color: Rgba::new(0, 0xFF, 0, 0xFF),
+            thickness: 4.0,
+            line_style: LineStyle::Solid,
+            filled: false,
+            corner_radius: 0.0,
+        };
+        let render = |items: &[Annotation]| {
+            let canvas = AnnotationCanvas {
+                items: items.to_vec(),
+                ..Default::default()
+            };
+            let mut pixels = vec![0xFF; 3000 * 100 * 4];
+            assert!(d2d::render_canvas_d2d(
+                &canvas,
+                &mut pixels,
+                3000,
+                100,
+                PhysicalPoint::new(0, 0),
+                None,
+                None,
+            ));
+            pixels
+        };
+        let neighbors = render(&[short_text.clone(), short_shape.clone()]);
+        let mixed = render(&[long, short_text, short_shape]);
+        for y in 0..100 {
+            for x in 2200..3000 {
+                let offset = (y * 3000 + x) * 4;
+                assert_eq!(
+                    &mixed[offset..offset + 4],
+                    &neighbors[offset..offset + 4],
+                    "neighbor pixel changed at ({x},{y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn add_mosaic_rects_pushes_pixelated_rects_and_clears_redo() {
+        let mut canvas = AnnotationCanvas {
+            mosaic_strength: 21,
+            mosaic_brush_size: 30,
+            ..Default::default()
+        };
+        canvas.items.push(Annotation::Step {
+            center: PhysicalPoint::new(10, 10),
+            number: 1,
+            format: StepFormat::Arabic,
+            color: Rgba::new(0xFF, 0, 0, 0xFF),
+            size: 36,
+        });
+        assert!(canvas.undo());
+        assert!(!canvas.redo_stack.is_empty());
+        canvas.last_drawn_index = Some(0);
+
+        let added = canvas.add_mosaic_rects(&[
+            PhysicalRect::new(10, 10, 50, 20),
+            PhysicalRect::new(100, 100, 30, 40),
+        ]);
+        assert_eq!(added, 2);
+        assert_eq!(canvas.items.len(), 2);
+        assert!(canvas.redo_stack.is_empty());
+        assert_eq!(canvas.last_drawn_index, None);
+        match &canvas.items[0] {
+            Annotation::Mosaic {
+                mode,
+                rect,
+                points,
+                brush_radius,
+                effect,
+                strength,
+            } => {
+                assert_eq!(*mode, StrokeMode::Rect);
+                assert_eq!(*rect, PhysicalRect::new(10, 10, 50, 20));
+                assert!(points.is_empty());
+                assert_eq!(*brush_radius, 15.0);
+                assert_eq!(*effect, MosaicEffect::Pixelate);
+                assert_eq!(*strength, 21);
+            }
+            other => panic!("expected mosaic annotation, got {other:?}"),
+        }
+        assert!(matches!(
+            &canvas.items[1],
+            Annotation::Mosaic {
+                rect,
+                strength: 21,
+                ..
+            } if *rect == PhysicalRect::new(100, 100, 30, 40)
+        ));
+    }
+
+    #[test]
+    fn add_mosaic_rects_renders_visible_pixelation() {
+        let mut canvas = AnnotationCanvas::default();
+        let (w, h) = (200u32, 100u32);
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                pixels[off] = (x % 256) as u8;
+                pixels[off + 1] = (y % 256) as u8;
+                pixels[off + 2] = 128;
+                pixels[off + 3] = 255;
+            }
+        }
+        let before = pixels.clone();
+        assert_eq!(
+            canvas.add_mosaic_rects(&[PhysicalRect::new(40, 20, 80, 40)]),
+            1
+        );
+        canvas.render_onto(
+            &mut pixels,
+            w as usize,
+            h as usize,
+            PhysicalPoint::new(0, 0),
+            None,
+            None,
+        );
+        let changed = (0..pixels.len())
+            .step_by(4)
+            .filter(|&i| pixels[i..i + 3] != before[i..i + 3])
+            .count();
+        assert!(changed > 0, "批量打码矩形必须产生可见像素化");
+        let outside = ((10u32 * w + 10) * 4) as usize;
+        assert_eq!(
+            &pixels[outside..outside + 3],
+            &before[outside..outside + 3],
+            "打码区外像素不应变化"
+        );
+    }
+
+    #[test]
+    fn add_mosaic_rects_ignores_empty_calls_without_side_effects() {
+        let mut canvas = AnnotationCanvas::default();
+        canvas.items.push(Annotation::Step {
+            center: PhysicalPoint::new(10, 10),
+            number: 1,
+            format: StepFormat::Arabic,
+            color: Rgba::new(0xFF, 0, 0, 0xFF),
+            size: 36,
+        });
+        assert!(canvas.undo());
+        canvas.last_drawn_index = Some(0);
+
+        assert_eq!(canvas.add_mosaic_rects(&[]), 0);
+        assert_eq!(
+            canvas.add_mosaic_rects(&[PhysicalRect::new(5, 5, 0, 20)]),
+            0
+        );
+        assert!(canvas.items.is_empty());
+        assert_eq!(canvas.redo_stack.len(), 1);
+        assert_eq!(canvas.last_drawn_index, Some(0));
+    }
+
+    fn gradient_frame(width: u32, height: u32) -> CapturedFrame {
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let off = ((y * width + x) * 4) as usize;
+                pixels[off] = (x % 256) as u8;
+                pixels[off + 1] = (y % 256) as u8;
+                pixels[off + 2] = 128;
+                pixels[off + 3] = 255;
+            }
+        }
+        CapturedFrame::new(PhysicalRect::new(0, 0, width, height), pixels).expect("frame")
+    }
+
+    fn changed_pixels(after: &[u8], before: &[u8]) -> usize {
+        (0..after.len())
+            .step_by(4)
+            .filter(|&i| after[i..i + 3] != before[i..i + 3])
+            .count()
+    }
+
+    fn mosaic_rect_draft() -> Annotation {
+        Annotation::Mosaic {
+            mode: StrokeMode::Rect,
+            rect: PhysicalRect::new(40, 20, 80, 40),
+            points: vec![PhysicalPoint::new(40, 20)],
+            brush_radius: 12.0,
+            effect: MosaicEffect::Pixelate,
+            strength: 14,
+        }
+    }
+
+    #[test]
+    fn composite_onto_frame_commits_in_progress_shape_when_no_items() {
+        let mut canvas = AnnotationCanvas {
+            draft: Some(Annotation::Shape {
+                kind: ShapeKind::Rect,
+                rect: PhysicalRect::new(40, 20, 80, 40),
+                color: Rgba::new(0xD9, 0x4B, 0x38, 0xFF),
+                thickness: 4.0,
+                line_style: LineStyle::Solid,
+                filled: true,
+                corner_radius: 0.0,
+            }),
+            ..Default::default()
+        };
+        let mut frame = gradient_frame(200, 100);
+        let before = frame.bgra.clone();
+
+        canvas.composite_onto_frame(&mut frame);
+
+        assert_eq!(canvas.items.len(), 1, "导出前的有效图形草稿必须提交为图元");
+        assert!(canvas.draft.is_none(), "提交后不应残留草稿");
+        assert!(
+            changed_pixels(&frame.bgra, &before) > 0,
+            "未提交的图形草稿也必须出现在导出图中"
+        );
+    }
+
+    #[test]
+    fn composite_onto_frame_pixelates_in_progress_mosaic_draft() {
+        let mut canvas = AnnotationCanvas {
+            draft: Some(mosaic_rect_draft()),
+            ..Default::default()
+        };
+        let mut frame = gradient_frame(200, 100);
+        let before = frame.bgra.clone();
+
+        canvas.composite_onto_frame(&mut frame);
+
+        assert_eq!(
+            canvas.items.len(),
+            1,
+            "导出前的有效马赛克草稿必须提交为图元"
+        );
+        assert!(canvas.draft.is_none(), "提交后不应残留草稿");
+        assert!(
+            changed_pixels(&frame.bgra, &before) > 0,
+            "未提交的马赛克草稿也必须产生像素化"
+        );
+        let outside = ((10 * 200 + 10) * 4) as usize;
+        assert_eq!(
+            &frame.bgra[outside..outside + 3],
+            &before[outside..outside + 3],
+            "打码区外像素不应变化"
+        );
+    }
+
+    #[test]
+    fn composite_onto_frame_does_not_bake_mosaic_guide_line() {
+        let mut direct = AnnotationCanvas {
+            draft: Some(mosaic_rect_draft()),
+            ..Default::default()
+        };
+        let mut direct_frame = gradient_frame(200, 100);
+        let before = direct_frame.bgra.clone();
+        direct.composite_onto_frame(&mut direct_frame);
+
+        let mut staged = AnnotationCanvas {
+            draft: Some(mosaic_rect_draft()),
+            ..Default::default()
+        };
+        staged.finish_draw();
+        let mut staged_frame = gradient_frame(200, 100);
+        staged.composite_onto_frame(&mut staged_frame);
+
+        assert!(
+            changed_pixels(&direct_frame.bgra, &before) > 0,
+            "马赛克草稿应产生像素化输出"
+        );
+        assert_eq!(
+            direct_frame.bgra, staged_frame.bgra,
+            "直接导出与先完成草稿再导出必须逐像素一致，虚线引导框不得进入成图"
+        );
+    }
+
+    #[test]
+    fn composite_onto_frame_applies_pending_eraser_drag() {
+        let mut canvas = AnnotationCanvas::default();
+        canvas.items.push(Annotation::Step {
+            center: PhysicalPoint::new(60, 50),
+            number: 1,
+            format: StepFormat::Arabic,
+            color: Rgba::new(0xFF, 0x3B, 0x30, 0xFF),
+            size: 36,
+        });
+        let original = gradient_frame(200, 100);
+        let mut visible = original.clone();
+        canvas.composite_onto_frame(&mut visible);
+        assert!(
+            changed_pixels(&visible.bgra, &original.bgra) > 0,
+            "测试图元在导出图中应可见"
+        );
+
+        canvas.eraser_rect = Some(PhysicalRect::new(30, 20, 60, 60));
+        let mut erased = original.clone();
+        canvas.composite_onto_frame(&mut erased);
+
+        assert!(
+            canvas.items.is_empty(),
+            "橡皮擦拖拽范围覆盖的图元必须被删除"
+        );
+        assert!(canvas.eraser_rect.is_none(), "导出后不应残留橡皮擦预览框");
+        assert_eq!(erased.bgra, original.bgra, "删除图元后导出像素应恢复为原图");
+    }
+
+    #[test]
+    fn composite_onto_frame_empty_canvas_leaves_frame_untouched() {
+        let mut canvas = AnnotationCanvas::default();
+        let mut frame = gradient_frame(200, 100);
+        let before = frame.bgra.clone();
+
+        canvas.composite_onto_frame(&mut frame);
+
+        assert_eq!(frame.bgra, before, "空画布导出不应改变任何像素");
+        assert!(canvas.items.is_empty());
+        assert!(canvas.draft.is_none());
+        assert!(canvas.eraser_rect.is_none());
     }
 }

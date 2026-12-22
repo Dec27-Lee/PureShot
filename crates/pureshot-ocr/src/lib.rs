@@ -3,6 +3,7 @@ pub mod local_ocr;
 pub mod mmmojo_ocr;
 pub mod paragraph;
 pub mod pp_ocr;
+mod privacy;
 pub mod qr;
 pub mod translate;
 pub mod windows_native;
@@ -14,11 +15,14 @@ pub use ai_ocr::{AiApiProtocol, AiVisionOcrConfig, AiVisionOcrEngine};
 pub use local_ocr::{detect_local_ocr_paths, DetectedLocalOcr, LocalOcrConfig, LocalOcrEngine};
 pub use paragraph::{group_paragraphs, OcrParagraph};
 pub use pp_ocr::{PpOcrConfig, PpOcrEngine};
+pub use privacy::{
+    decode_qr_bgra_with_bounds, detect_sensitive_text, SensitiveKind, SensitiveRegion,
+};
 pub use qr::{decode_qr_bgra, is_safe_http_url, QrDetection};
 pub use translate::{
     auto_target_lang, ocr_and_translate, AiTranslator, AiTranslatorConfig, FreeTranslateChannel,
     FreeWebTranslator, TranslateConfig, TranslateEngineKind, TranslateError, TranslateLine,
-    TranslateRequest, TranslateResult, Translator, TranslatorKind,
+    TranslateRequest, TranslateResult, Translator, TranslatorKind, TARGET_LANGUAGES,
 };
 pub use windows_native::{WindowsOcrConfig, WindowsOcrEngine};
 

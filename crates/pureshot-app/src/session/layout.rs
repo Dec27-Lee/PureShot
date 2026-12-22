@@ -16,7 +16,7 @@ use crate::theme::ToolbarTheme;
 use super::{
     CaptureOutcome, CaptureSession, DragMode, PopupLayout, QrMenuLayout, SliderTarget, StyleAction,
     StyleBarLayout, StyleItem, StylePopover, StyleWidget, ToolbarAction, ToolbarButton,
-    ToolbarLayout, ToolbarMenu, ToolbarMenuLayout,
+    ToolbarLayout, ToolbarMenu, ToolbarMenuItem, ToolbarMenuLayout,
 };
 
 /// 计算选区左上角「宽 × 高」胶囊在单块显示器局部坐标系下的精确位置，供渲染与点击命中检测共享。
@@ -50,6 +50,7 @@ impl CaptureSession {
                 | DragMode::MovingPolylineVertex { .. }
                 | DragMode::BendingPolylineSegment { .. }
                 | DragMode::MovingPolyline { .. }
+                | DragMode::MovingLabel { .. }
                 | DragMode::MovingWatermark { .. }
                 | DragMode::AdjustingCornerRadius
                 | DragMode::Sliding(_)
@@ -64,19 +65,23 @@ impl CaptureSession {
         let anchor = PhysicalPoint::new(sel.right() - 1, sel.bottom() - 1);
         let monitor = self.monitor_for(anchor)?;
         let mb = monitor.bounds;
-        let m = ToolbarTheme::for_scale(monitor.scale_factor());
-        let div_w = m.divider_w;
-        let chevron_w = (16.0 * m.scale).round() as i32;
         let editing_pin = self.pin_image_bounds.is_some();
         let has_qr = !self.qr_results.is_empty();
         let base_count = ToolbarAction::ALL.len() as i32 - if editing_pin { 2 } else { 0 };
         let count = base_count + i32::from(has_qr);
-        let bar_w = m.pad_x * 2
-            + m.grip_w
-            + m.btn_size * count
-            + chevron_w * 2
-            + m.gap * (count - 1)
-            + div_w * 2;
+        let chevron_count = 3;
+        // 窄屏/高 DPI 下按显示器可用宽度收缩主题缩放，保证整栏完整落在屏幕内；
+        // 空间足够时返回原始缩放，常规尺寸的布局与像素保持不变。
+        let scale = ToolbarTheme::fit_toolbar_scale(
+            monitor.scale_factor(),
+            (mb.width as i32 - 16).max(1),
+            count,
+            chevron_count,
+        );
+        let m = ToolbarTheme::for_scale(scale);
+        let div_w = m.divider_w;
+        let chevron_w = (16.0 * m.scale).round() as i32;
+        let bar_w = m.toolbar_bar_width(count, chevron_count);
         let bar_h = m.bar_h;
         let margin = m.margin;
 
@@ -93,19 +98,20 @@ impl CaptureSession {
         let mut buttons = [ToolbarButton {
             action: ToolbarAction::Pin,
             rect: PhysicalRect::default(),
-        }; 16];
+        }; 17];
         let mut qr_button = None;
         let mut dividers = [0i32; 2];
         let mut arrow_chevron_rect = PhysicalRect::default();
         let mut text_chevron_rect = PhysicalRect::default();
+        let mut translate_chevron_rect = PhysicalRect::default();
 
         let mut cx = bar_x + m.pad_x + m.grip_w;
         let by = bar_y + m.pad_y;
         for (i, &raw_action) in ToolbarAction::ALL.iter().enumerate() {
-            if i == 7 {
+            if i == 8 {
                 dividers[0] = cx + div_w / 2;
                 cx += div_w;
-            } else if i == 8 {
+            } else if i == 9 {
                 dividers[1] = cx + div_w / 2;
                 cx += div_w;
             }
@@ -135,6 +141,10 @@ impl CaptureSession {
             } else if i == 3 {
                 text_chevron_rect = PhysicalRect::new(cx, by, chevron_w as u32, m.btn_size as u32);
                 cx += chevron_w;
+            } else if raw_action == ToolbarAction::Translate {
+                translate_chevron_rect =
+                    PhysicalRect::new(cx, by, chevron_w as u32, m.btn_size as u32);
+                cx += chevron_w;
             }
             cx += m.gap;
             if raw_action == ToolbarAction::Translate && has_qr {
@@ -150,19 +160,21 @@ impl CaptureSession {
 
         Some(ToolbarLayout {
             bar_rect,
+            scale: m.scale,
             buttons,
             qr_button,
             arrow_chevron_rect,
             text_chevron_rect,
+            translate_chevron_rect,
             dividers,
         })
     }
 
-    /// 箭头/折线 或 文本/水印 组合按钮的 PixPin 风格悬浮下拉切换菜单（默认在工具栏上方弹出，空间不足时下翻）。
+    /// 箭头/直线/折线、文本/水印、翻译语言三组下拉菜单（默认在工具栏上方弹出，空间不足时下翻）。
     pub fn toolbar_menu_layout(&self) -> Option<ToolbarMenuLayout> {
         if !matches!(
             self.toolbar_menu,
-            ToolbarMenu::ArrowGroup | ToolbarMenu::TextGroup
+            ToolbarMenu::ArrowGroup | ToolbarMenu::TextGroup | ToolbarMenu::TranslateLang
         ) {
             return None;
         }
@@ -174,14 +186,58 @@ impl CaptureSession {
         let pad = (6.0 * scale).round() as i32;
         let row_h = (34.0 * scale).round() as i32;
         let row_gap = (2.0 * scale).round() as i32;
-        let item_w = (158.0 * scale).round() as i32;
-        let menu_w = item_w + pad * 2;
-        let menu_h = pad * 2 + row_h * 2 + row_gap;
+        let item_w = (176.0 * scale).round() as i32;
+        let col_gap = (8.0 * scale).round() as i32;
+        let title = match self.toolbar_menu {
+            ToolbarMenu::TranslateLang => Some("将内容翻译为"),
+            _ => None,
+        };
+        let title_h = if title.is_some() {
+            (28.0 * scale).round() as i32
+        } else {
+            0
+        };
+
+        let entries: Vec<(ToolbarMenuItem, &'static str, &'static str)> = match self.toolbar_menu {
+            ToolbarMenu::ArrowGroup => vec![
+                (ToolbarMenuItem::Tool(ToolKind::Arrow), "箭头", "Shift+3"),
+                (ToolbarMenuItem::Tool(ToolKind::Line), "直线", "Shift+2"),
+                (ToolbarMenuItem::Tool(ToolKind::Polyline), "折线", ""),
+            ],
+            ToolbarMenu::TextGroup => vec![
+                (ToolbarMenuItem::Tool(ToolKind::Text), "文本", "Shift+8"),
+                (
+                    ToolbarMenuItem::Tool(ToolKind::Watermark),
+                    "水印",
+                    "Shift+-",
+                ),
+            ],
+            ToolbarMenu::TranslateLang => pureshot_ocr::TARGET_LANGUAGES
+                .iter()
+                .map(|&(code, label)| (ToolbarMenuItem::Lang(code), label, ""))
+                .collect(),
+            ToolbarMenu::None | ToolbarMenu::Qr => return None,
+        };
+        // 语言列表较长，用两列避免菜单超出屏幕；工具组保持单列。
+        let cols = if self.toolbar_menu == ToolbarMenu::TranslateLang {
+            2
+        } else {
+            1
+        };
+        let rows = entries.len().div_ceil(cols);
+        let menu_w = item_w * cols as i32 + col_gap * (cols as i32 - 1) + pad * 2;
+        let menu_h = pad * 2 + title_h + row_h * rows as i32 + row_gap * (rows as i32 - 1);
         let gap_y = (8.0 * scale).round() as i32;
 
         let anchor_btn = match self.toolbar_menu {
             ToolbarMenu::ArrowGroup => bar.buttons[2].rect,
             ToolbarMenu::TextGroup => bar.buttons[3].rect,
+            ToolbarMenu::TranslateLang => bar
+                .buttons
+                .iter()
+                .find(|b| b.action == ToolbarAction::Translate)
+                .map(|b| b.rect)
+                .unwrap_or(bar.bar_rect),
             ToolbarMenu::None | ToolbarMenu::Qr => return None,
         };
         let anchor_x = anchor_btn.x - (6.0 * scale).round() as i32;
@@ -192,27 +248,23 @@ impl CaptureSession {
             (bar.bar_rect.bottom() + gap_y).min((mb.bottom() - menu_h - 8).max(mb.y + 8))
         };
 
-        let r0 = PhysicalRect::new(mx + pad, my + pad, item_w as u32, row_h as u32);
-        let r1 = PhysicalRect::new(
-            mx + pad,
-            my + pad + row_h + row_gap,
-            item_w as u32,
-            row_h as u32,
-        );
-        let items = match self.toolbar_menu {
-            ToolbarMenu::ArrowGroup => [
-                (ToolKind::Arrow, "箭头", "Shift+3", r0),
-                (ToolKind::Polyline, "折线", "Shift+2", r1),
-            ],
-            ToolbarMenu::TextGroup => [
-                (ToolKind::Text, "文本", "Shift+8", r0),
-                (ToolKind::Watermark, "水印", "Shift+-", r1),
-            ],
-            ToolbarMenu::None | ToolbarMenu::Qr => return None,
-        };
+        let mut items = Vec::with_capacity(entries.len());
+        for (i, &(item, label, shortcut)) in entries.iter().enumerate() {
+            let col = i % cols;
+            let row = i / cols;
+            let x = mx + pad + col as i32 * (item_w + col_gap);
+            let y = my + pad + title_h + row as i32 * (row_h + row_gap);
+            items.push((
+                item,
+                label,
+                shortcut,
+                PhysicalRect::new(x, y, item_w as u32, row_h as u32),
+            ));
+        }
         Some(ToolbarMenuLayout {
             kind: self.toolbar_menu,
             rect: PhysicalRect::new(mx, my, menu_w as u32, menu_h as u32),
+            title,
             items,
         })
     }
@@ -352,9 +404,9 @@ impl CaptureSession {
         true
     }
 
-    /// 切换箭头/折线工具组中的子工具并立即激活（供下拉菜单及 Shift+2 / Shift+3 快捷键调用）。
+    /// 切换箭头/直线/折线工具组中的子工具并立即激活（供下拉菜单及 Shift+2 / Shift+3 快捷键调用）。
     pub fn select_arrow_group_tool(&mut self, tool: ToolKind) {
-        if !matches!(tool, ToolKind::Arrow | ToolKind::Polyline) {
+        if !matches!(tool, ToolKind::Arrow | ToolKind::Line | ToolKind::Polyline) {
             return;
         }
         self.arrow_group_tool = tool;
@@ -426,7 +478,7 @@ impl CaptureSession {
                 specs.push(None);
                 push_colors(&mut specs);
             }
-            ToolKind::Pen | ToolKind::Polyline => {
+            ToolKind::Pen | ToolKind::Line | ToolKind::Polyline => {
                 specs.push(Some((
                     StyleWidget::LineStylePill,
                     (74.0 * scale).round() as i32,
@@ -435,6 +487,12 @@ impl CaptureSession {
                     StyleWidget::ThicknessBtn,
                     (64.0 * scale).round() as i32,
                 )));
+                if tool == ToolKind::Pen {
+                    specs.push(Some((
+                        StyleWidget::PenHighlight,
+                        (68.0 * scale).round() as i32,
+                    )));
+                }
                 specs.push(None);
                 push_colors(&mut specs);
             }
@@ -457,6 +515,14 @@ impl CaptureSession {
                 specs.push(None);
                 specs.push(Some((
                     StyleWidget::FontSizeBtn,
+                    (72.0 * scale).round() as i32,
+                )));
+                specs.push(None);
+                push_colors(&mut specs);
+            }
+            ToolKind::Label => {
+                specs.push(Some((
+                    StyleWidget::LabelSizeBtn,
                     (72.0 * scale).round() as i32,
                 )));
                 specs.push(None);
@@ -518,6 +584,14 @@ impl CaptureSession {
                     StyleWidget::InlineMosaicSlider,
                     (116.0 * scale).round() as i32,
                 )));
+                // 贴图窗口的截图帧已包含既有标注（会自污染），不提供一键打码入口。
+                if self.pin_image_bounds.is_none() {
+                    specs.push(None);
+                    specs.push(Some((
+                        StyleWidget::AutoMaskBtn,
+                        (88.0 * scale).round() as i32,
+                    )));
+                }
             }
             ToolKind::Eraser => {
                 specs.push(Some((StyleWidget::ModeRect, sq)));
@@ -734,6 +808,13 @@ impl CaptureSession {
                             self.canvas.text_size,
                             StyleWidget::FontSizeBtn,
                         ),
+                        Some(ToolKind::Label) => (
+                            "字号",
+                            8,
+                            48,
+                            self.canvas.label_font_pt,
+                            StyleWidget::LabelSizeBtn,
+                        ),
                         Some(ToolKind::Watermark) => (
                             "字号",
                             12,
@@ -776,6 +857,13 @@ impl CaptureSession {
                             self.canvas.thickness.round() as u32,
                             StyleWidget::ThicknessBtn,
                         ),
+                        Some(ToolKind::Line) => (
+                            "直线",
+                            1,
+                            100,
+                            self.canvas.thickness.round() as u32,
+                            StyleWidget::ThicknessBtn,
+                        ),
                         Some(ToolKind::Polyline) => (
                             "折线",
                             1,
@@ -787,7 +875,7 @@ impl CaptureSession {
                             "画笔",
                             1,
                             100,
-                            self.canvas.thickness.round() as u32,
+                            self.canvas.current_size_value(),
                             StyleWidget::ThicknessBtn,
                         ),
                     },
@@ -908,6 +996,9 @@ impl CaptureSession {
             let value = min as f32 + t * (max - min) as f32;
             match target {
                 SliderTarget::CornerRadius => self.canvas.set_corner_radius(value.round() as u32),
+                SliderTarget::MainSize if self.canvas.active_tool == Some(ToolKind::Label) => {
+                    self.canvas.set_label_font_pt(value.round() as u32);
+                }
                 SliderTarget::MainSize => self.canvas.set_thickness_value(value),
                 SliderTarget::MosaicStrength => {
                     self.canvas.set_mosaic_strength(value.round() as u32)
@@ -1035,11 +1126,16 @@ impl CaptureSession {
                 StyleWidget::ArrowStylePill => {
                     toggle_pop(&mut self.style_popover, StylePopover::ArrowStyle)
                 }
-                StyleWidget::ThicknessBtn | StyleWidget::FontSizeBtn | StyleWidget::StepSizeBtn => {
-                    toggle_pop(
-                        &mut self.style_popover,
-                        StylePopover::Slider(SliderTarget::MainSize),
-                    )
+                StyleWidget::ThicknessBtn
+                | StyleWidget::FontSizeBtn
+                | StyleWidget::StepSizeBtn
+                | StyleWidget::LabelSizeBtn => toggle_pop(
+                    &mut self.style_popover,
+                    StylePopover::Slider(SliderTarget::MainSize),
+                ),
+                StyleWidget::PenHighlight => {
+                    self.canvas.toggle_pen_highlight();
+                    self.style_popover = StylePopover::None;
                 }
                 StyleWidget::CornerRadiusBtn => toggle_pop(
                     &mut self.style_popover,
@@ -1089,6 +1185,10 @@ impl CaptureSession {
                 StyleWidget::MosaicEffectPill => {
                     toggle_pop(&mut self.style_popover, StylePopover::MosaicEffect)
                 }
+                StyleWidget::AutoMaskBtn => {
+                    self.request_auto_mask();
+                    self.style_popover = StylePopover::None;
+                }
                 StyleWidget::ClearAllBtn => {
                     self.canvas.clear_annotations();
                     self.style_popover = StylePopover::None;
@@ -1133,11 +1233,14 @@ impl CaptureSession {
 
     pub fn hit_toolbar(&self, pt: PhysicalPoint) -> Option<ToolbarAction> {
         if let Some(menu) = self.toolbar_menu_layout() {
-            if let Some(&(kind, _, _, _)) = menu.items.iter().find(|(_, _, _, r)| r.contains(pt)) {
-                return Some(match menu.kind {
-                    ToolbarMenu::ArrowGroup => ToolbarAction::SelectArrowGroupTool(kind),
-                    ToolbarMenu::TextGroup => ToolbarAction::SelectTextGroupTool(kind),
-                    ToolbarMenu::None | ToolbarMenu::Qr => return None,
+            if let Some(&(item, _, _, _)) = menu.items.iter().find(|(_, _, _, r)| r.contains(pt)) {
+                return Some(match item {
+                    ToolbarMenuItem::Tool(kind) => match menu.kind {
+                        ToolbarMenu::ArrowGroup => ToolbarAction::SelectArrowGroupTool(kind),
+                        ToolbarMenu::TextGroup => ToolbarAction::SelectTextGroupTool(kind),
+                        _ => return None,
+                    },
+                    ToolbarMenuItem::Lang(code) => ToolbarAction::SelectTranslateLang(code),
                 });
             }
         }
@@ -1161,6 +1264,9 @@ impl CaptureSession {
         }
         if layout.text_chevron_rect.contains(pt) {
             return Some(ToolbarAction::ToggleTextMenu);
+        }
+        if layout.translate_chevron_rect.contains(pt) {
+            return Some(ToolbarAction::ToggleTranslateMenu);
         }
         if layout.qr_button.is_some_and(|r| r.contains(pt)) {
             return Some(ToolbarAction::QrCode);
@@ -1189,6 +1295,21 @@ impl CaptureSession {
                 } else {
                     ToolbarMenu::TextGroup
                 };
+                self.style_popover = StylePopover::None;
+                None
+            }
+            ToolbarAction::ToggleTranslateMenu => {
+                self.toolbar_menu = if self.toolbar_menu == ToolbarMenu::TranslateLang {
+                    ToolbarMenu::None
+                } else {
+                    ToolbarMenu::TranslateLang
+                };
+                self.style_popover = StylePopover::None;
+                None
+            }
+            ToolbarAction::SelectTranslateLang(code) => {
+                self.translate_target_lang = code.to_string();
+                self.toolbar_menu = ToolbarMenu::None;
                 self.style_popover = StylePopover::None;
                 None
             }
@@ -1280,7 +1401,10 @@ impl CaptureSession {
 
         match hovered {
             Some(
-                StyleWidget::ThicknessBtn | StyleWidget::FontSizeBtn | StyleWidget::StepSizeBtn,
+                StyleWidget::ThicknessBtn
+                | StyleWidget::FontSizeBtn
+                | StyleWidget::StepSizeBtn
+                | StyleWidget::LabelSizeBtn,
             ) => {
                 self.style_popover = StylePopover::Slider(SliderTarget::MainSize);
                 return;
@@ -1309,6 +1433,7 @@ impl CaptureSession {
                         StyleWidget::ThicknessBtn
                             | StyleWidget::FontSizeBtn
                             | StyleWidget::StepSizeBtn
+                            | StyleWidget::LabelSizeBtn
                     ),
                     SliderTarget::MosaicStrength => it.widget == StyleWidget::InlineMosaicSlider,
                     SliderTarget::WatermarkOpacity => it.widget == StyleWidget::WatermarkOpacityBtn,

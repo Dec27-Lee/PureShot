@@ -15,7 +15,7 @@ use crate::icons::{
 };
 use crate::session::{
     ArrowHit, CaptureSession, DragMode, PolylineHit, PopupLayout, ResizeHandle, ShapeHit,
-    SliderTarget, StylePopover, StyleWidget, ToolbarAction, ToolbarMenu,
+    SliderTarget, StylePopover, StyleWidget, ToolbarAction, ToolbarMenu, ToolbarMenuItem,
 };
 use crate::text::{measure_text_width, TextAlign, TextRun, TextStyle};
 use crate::theme::{
@@ -275,7 +275,7 @@ pub(super) fn collect_toolbar_bounds(
     );
     push_clamped(
         out,
-        shadow_bounds(bar_local, (3.0 * scale).round() as i32),
+        shadow_bounds(bar_local, (3.0 * layout.scale).round() as i32),
         mon_local,
     );
 
@@ -323,6 +323,13 @@ pub(super) fn collect_toolbar_bounds(
                 layout.text_chevron_rect.y - mb.y,
                 layout.text_chevron_rect.width,
                 layout.text_chevron_rect.height,
+            ))
+        } else if hovered_action == ToolbarAction::ToggleTranslateMenu {
+            Some(PhysicalRect::new(
+                layout.translate_chevron_rect.x - mb.x,
+                layout.translate_chevron_rect.y - mb.y,
+                layout.translate_chevron_rect.width,
+                layout.translate_chevron_rect.height,
             ))
         } else if hovered_action == ToolbarAction::QrCode {
             layout
@@ -429,22 +436,25 @@ pub(super) fn draw_toolbar(
         bar_global.width,
         bar_global.height,
     );
-    let theme = ToolbarTheme::for_scale(scale);
+    // 布局可能因窄屏/高 DPI 收缩过缩放，渲染必须复用布局携带的有效缩放，
+    // 否则图标、圆角、分隔线与命中框会按显示器原始缩放绘制而错位。
+    let ui_scale = layout.scale;
+    let theme = ToolbarTheme::for_scale(ui_scale);
     let radius = theme.bar_radius;
     let btn_radius = theme.btn_radius;
 
-    surface.draw_soft_shadow(bar_local, radius, (3.0 * scale).round() as i32);
+    surface.draw_soft_shadow(bar_local, radius, (3.0 * ui_scale).round() as i32);
     surface.fill_rounded_rect(bar_local, radius, TOOLBAR_BG);
     surface.stroke_rounded_rect(bar_local, radius, theme.border_width, TOOLBAR_BORDER);
 
     // 左侧 6 点抓手装饰。
-    let grip_cx = bar_local.x as f32 + 12.0 * scale;
+    let grip_cx = bar_local.x as f32 + 12.0 * ui_scale;
     let grip_cy = bar_local.y as f32 + bar_local.height as f32 * 0.5;
-    draw_toolbar_grip(surface, grip_cx, grip_cy, scale);
+    draw_toolbar_grip(surface, grip_cx, grip_cy, ui_scale);
 
     // 工具分组竖向分隔线。
-    let div_y = bar_local.y + (9.0 * scale).round() as i32;
-    let div_h = (bar_local.height as i32 - (18.0 * scale).round() as i32).max(4);
+    let div_y = bar_local.y + (9.0 * ui_scale).round() as i32;
+    let div_h = (bar_local.height as i32 - (18.0 * ui_scale).round() as i32).max(4);
     for div_gx in layout.dividers {
         surface.fill_rect(div_gx - mb.x, div_y, 1, div_h, TOOLBAR_BORDER);
     }
@@ -554,7 +564,29 @@ pub(super) fn draw_toolbar(
             surface,
             chev_local.x as f32 + chev_local.width as f32 * 0.5,
             chev_local.y as f32 + chev_local.height as f32 * 0.5,
-            scale * 0.92,
+            ui_scale * 0.92,
+            is_open,
+            if is_open { ACCENT } else { TEXT_HINT },
+        );
+    }
+
+    // 翻译目标语言下拉箭头：与箭头/文本旁的下拉一致，只显示箭头，不展示当前语言。
+    {
+        let r = layout.translate_chevron_rect;
+        let local = PhysicalRect::new(r.x - mb.x, r.y - mb.y, r.width, r.height);
+        let is_open = session.toolbar_menu == ToolbarMenu::TranslateLang;
+        let chev_hovered = session.hovered_action == Some(ToolbarAction::ToggleTranslateMenu);
+        if is_open {
+            surface.fill_rounded_rect(local, btn_radius, TOOLBAR_ACTIVE);
+        } else if chev_hovered {
+            surface.fill_rounded_rect(local, btn_radius, TOOLBAR_HOVER);
+            hovered_btn = Some((ToolbarAction::ToggleTranslateMenu, local));
+        }
+        draw_chevron_icon(
+            surface,
+            local.x as f32 + local.width as f32 * 0.5,
+            local.y as f32 + local.height as f32 * 0.5,
+            ui_scale * 0.92,
             is_open,
             if is_open { ACCENT } else { TEXT_HINT },
         );
@@ -576,10 +608,63 @@ pub(super) fn draw_toolbar(
         let group_tool = match menu.kind {
             ToolbarMenu::ArrowGroup => session.arrow_group_tool,
             ToolbarMenu::TextGroup => session.text_group_tool,
-            ToolbarMenu::None | ToolbarMenu::Qr => session.arrow_group_tool,
+            ToolbarMenu::None | ToolbarMenu::TranslateLang | ToolbarMenu::Qr => {
+                session.arrow_group_tool
+            }
         };
-        for (kind, label, shortcut, gr) in menu.items {
+        if let Some(title) = menu.title {
+            texts.push(TextRun {
+                x: menu_local.x + (10.0 * scale).round() as i32,
+                y: menu_local.y + (4.0 * scale).round() as i32,
+                width: menu_local.width as i32 - (20.0 * scale).round() as i32,
+                height: (20.0 * scale).round() as i32,
+                text: title.into(),
+                style: TextStyle::UiCaption,
+                align: TextAlign::Left,
+                color: TEXT_HINT,
+            });
+        }
+        let selected_lang = if session.translate_target_lang.is_empty() {
+            "auto"
+        } else {
+            session.translate_target_lang.as_str()
+        };
+        for &(item, label, shortcut, gr) in &menu.items {
             let lr = PhysicalRect::new(gr.x - mb.x, gr.y - mb.y, gr.width, gr.height);
+            if let ToolbarMenuItem::Lang(code) = item {
+                let is_sel = code == selected_lang;
+                let is_hov =
+                    session.hovered_action == Some(ToolbarAction::SelectTranslateLang(code));
+                if is_sel {
+                    surface.fill_rounded_rect(lr, 8.0 * scale, TOOLBAR_ACTIVE);
+                } else if is_hov {
+                    surface.fill_rounded_rect(lr, 8.0 * scale, TOOLBAR_HOVER);
+                }
+                let color = if is_sel { ACCENT } else { TOOLBAR_ICON };
+                texts.push(TextRun {
+                    x: lr.x + (10.0 * scale).round() as i32,
+                    y: lr.y,
+                    width: (lr.width as i32 - (34.0 * scale).round() as i32).max(24),
+                    height: lr.height as i32,
+                    text: label.into(),
+                    style: TextStyle::UiRegular,
+                    align: TextAlign::Left,
+                    color,
+                });
+                if is_sel {
+                    draw_checkmark_icon(
+                        surface,
+                        lr.right() as f32 - (16.0 * scale),
+                        lr.y as f32 + lr.height as f32 * 0.5,
+                        12.0 * scale,
+                        ACCENT,
+                    );
+                }
+                continue;
+            }
+            let ToolbarMenuItem::Tool(kind) = item else {
+                continue;
+            };
             let is_active = session.canvas.active_tool == Some(kind)
                 || (session.canvas.active_tool.is_none() && group_tool == kind);
             let is_hov = matches!(
@@ -605,7 +690,11 @@ pub(super) fn draw_toolbar(
             );
 
             let label_x = lr.x + (36.0 * scale).round() as i32;
-            let shortcut_w = (54.0 * scale).round() as i32;
+            let shortcut_w = if shortcut.is_empty() {
+                0
+            } else {
+                (54.0 * scale).round() as i32
+            };
             let label_w = (lr.width as i32
                 - (36.0 * scale).round() as i32
                 - shortcut_w
@@ -621,16 +710,18 @@ pub(super) fn draw_toolbar(
                 align: TextAlign::Left,
                 color: icon_color,
             });
-            texts.push(TextRun {
-                x: lr.right() - shortcut_w - (8.0 * scale).round() as i32,
-                y: lr.y,
-                width: shortcut_w,
-                height: lr.height as i32,
-                text: shortcut.into(),
-                style: TextStyle::UiCaption,
-                align: TextAlign::Center,
-                color: TEXT_HINT,
-            });
+            if !shortcut.is_empty() {
+                texts.push(TextRun {
+                    x: lr.right() - shortcut_w - (8.0 * scale).round() as i32,
+                    y: lr.y,
+                    width: shortcut_w,
+                    height: lr.height as i32,
+                    text: shortcut.into(),
+                    style: TextStyle::UiCaption,
+                    align: TextAlign::Center,
+                    color: TEXT_HINT,
+                });
+            }
         }
         return;
     }
@@ -811,7 +902,9 @@ pub(super) fn draw_toolbar(
             let (tip_w, tip_h, _, _) = measure_tooltip(label, keys, scale);
             let tip_x = (btn_local.x + btn_local.width as i32 / 2 - tip_w / 2)
                 .clamp(8, (mb.width as i32 - tip_w - 8).max(8));
-            let tip_gap = theme.tooltip_gap;
+            // 悬浮提示卡不属于工具栏本体，仍按显示器原始缩放绘制，
+            // 与 collect_toolbar_bounds 的脏区测量保持一致。
+            let tip_gap = ToolbarTheme::for_scale(scale).tooltip_gap;
             let tip_y = if bar_local.y - tip_gap - tip_h >= 4 {
                 bar_local.y - tip_gap - tip_h
             } else {
@@ -1017,6 +1110,28 @@ pub(super) fn draw_style_bar(
                     color: if active { ACCENT } else { TOOLBAR_ICON },
                 });
             }
+            StyleWidget::PenHighlight => {
+                let active = session.canvas.pen_highlight;
+                if active {
+                    surface.fill_rounded_rect(local, 6.0 * scale, TOOLBAR_ACTIVE);
+                } else if is_hovered {
+                    surface.fill_rounded_rect(local, 6.0 * scale, TOOLBAR_HOVER);
+                }
+                texts.push(TextRun {
+                    x: local.x,
+                    y: local.y,
+                    width: local.width as i32,
+                    height: local.height as i32,
+                    text: "记号笔".into(),
+                    style: TextStyle::UiCaption,
+                    align: TextAlign::Center,
+                    color: if active || is_hovered {
+                        ACCENT
+                    } else {
+                        TOOLBAR_ICON
+                    },
+                });
+            }
             StyleWidget::CornerRadiusBtn => {
                 let active =
                     session.style_popover == StylePopover::Slider(SliderTarget::CornerRadius);
@@ -1118,6 +1233,35 @@ pub(super) fn draw_style_bar(
                 draw_chevron(
                     surface,
                     local.right() as f32 - 11.0 * scale,
+                    cy,
+                    scale,
+                    active,
+                );
+            }
+            StyleWidget::LabelSizeBtn => {
+                let active = session.style_popover == StylePopover::Slider(SliderTarget::MainSize);
+                surface.fill_rounded_rect(
+                    local,
+                    local.height as f32 * 0.5,
+                    if active || is_hovered {
+                        TOOLBAR_ACTIVE
+                    } else {
+                        TOOLBAR_HOVER
+                    },
+                );
+                texts.push(TextRun {
+                    x: local.x + (4.0 * scale).round() as i32,
+                    y: local.y,
+                    width: (local.width as i32 - (18.0 * scale).round() as i32).max(28),
+                    height: local.height as i32,
+                    text: format!("{}pt", session.canvas.label_font_pt),
+                    style: TextStyle::UiValue,
+                    align: TextAlign::Center,
+                    color: if active { ACCENT } else { TOOLBAR_ICON },
+                });
+                draw_chevron(
+                    surface,
+                    local.right() as f32 - 10.0 * scale,
                     cy,
                     scale,
                     active,
@@ -1411,6 +1555,22 @@ pub(super) fn draw_style_bar(
             }
             StyleWidget::InlineMosaicSlider => {
                 draw_slider_track(surface, local, scale, 4, 48, session.canvas.mosaic_strength);
+            }
+            StyleWidget::AutoMaskBtn => {
+                let busy = session.is_auto_mask_busy();
+                if is_hovered && !busy {
+                    surface.fill_rounded_rect(local, 6.0 * scale, TOOLBAR_HOVER);
+                }
+                texts.push(TextRun {
+                    x: local.x + (4.0 * scale).round() as i32,
+                    y: local.y,
+                    width: (local.width as i32 - (8.0 * scale).round() as i32).max(20),
+                    height: local.height as i32,
+                    text: if busy { "识别中…" } else { "一键打码" }.into(),
+                    style: TextStyle::UiCaption,
+                    align: TextAlign::Center,
+                    color: if busy { TEXT_HINT } else { TOOLBAR_ICON },
+                });
             }
             StyleWidget::ClearAllBtn => {
                 if is_hovered {
@@ -1892,6 +2052,31 @@ pub(super) fn draw_active_shape_handles(
     scale: f32,
     texts: &mut Vec<TextRun>,
 ) {
+    if let Some(geometry) = session.canvas.active_label_geometry() {
+        let local = PhysicalRect::new(
+            geometry.selection.x - mb.x,
+            geometry.selection.y - mb.y,
+            geometry.selection.width,
+            geometry.selection.height,
+        );
+        if local
+            .intersect(&PhysicalRect::new(
+                0,
+                0,
+                surface.width() as u32,
+                surface.height() as u32,
+            ))
+            .is_some()
+        {
+            surface.stroke_rounded_rect(
+                local,
+                crate::canvas::LABEL_SELECTION_RADIUS,
+                crate::canvas::LABEL_SELECTION_STROKE,
+                crate::canvas::LABEL_SELECTION_COLOR,
+            );
+        }
+        return;
+    }
     let Some((kind, rect, corner_radius)) = session.canvas.active_shape() else {
         if let Some(mrect) = session.canvas.active_mosaic_rect() {
             if mrect.intersect(&mb).is_some() {

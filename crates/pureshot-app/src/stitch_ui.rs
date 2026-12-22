@@ -68,6 +68,8 @@ const TIMER_ANIM: usize = 2;
 const HOTKEY_ESC_STITCH: i32 = 0x5101;
 const CAPTURE_TICK_MS: u32 = 80;
 const ANIM_TICK_MS: u32 = 50;
+/// 连续抓屏失败达到该次数后停止自动滚动，并把“重试中”提示升级为终止提示。
+const CAPTURE_FAILURE_LIMIT: u32 = 3;
 const AUTO_SCROLL_TICK_MS: u64 = 16;
 const AUTO_SCROLL_IDLE: Duration = Duration::from_millis(1400);
 const AUTO_SCROLL_INITIAL_IDLE: Duration = Duration::from_millis(2800);
@@ -344,6 +346,79 @@ impl Drop for AutoScrollController {
     }
 }
 
+/// 滚动截图工具栏上需要用户理解的失败提示；文案与“是否停止自动滚动”都由该纯枚举决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StitchNotice {
+    /// 自动滚动长时间没有新内容，已静默停止。
+    ScrollIdle,
+    /// 单帧抓屏失败但仍在继续尝试。
+    CaptureRetrying,
+    /// 连续抓屏失败达到阈值，需要用户检查后重试。
+    CaptureFailed,
+}
+
+impl StitchNotice {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::ScrollIdle => "未检测到页面滚动，已停止",
+            Self::CaptureRetrying => "画面抓取失败，正在重试",
+            Self::CaptureFailed => "画面抓取失败，请检查后重试",
+        }
+    }
+
+    /// 该提示出现时自动滚轮必须停止；`CaptureRetrying` 仍继续尝试，不停止。
+    const fn stops_auto_scroll(self) -> bool {
+        matches!(self, Self::ScrollIdle | Self::CaptureFailed)
+    }
+}
+
+/// 纯状态机：把抓屏成功/失败、自动滚动空闲超时与用户重新开始映射为提示状态。
+///
+/// 优先级：连续抓屏失败（终止）> 抓屏重试 > 空闲停止；抓屏成功只清除重试提示，
+/// 终止提示保留到用户重新开始自动滚动/切换方向或关闭会话。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct StitchNoticeState {
+    idle_stopped: bool,
+    consecutive_capture_failures: u32,
+    capture_failed: bool,
+}
+
+impl StitchNoticeState {
+    fn notice(&self) -> Option<StitchNotice> {
+        if self.capture_failed {
+            Some(StitchNotice::CaptureFailed)
+        } else if self.consecutive_capture_failures > 0 {
+            Some(StitchNotice::CaptureRetrying)
+        } else if self.idle_stopped {
+            Some(StitchNotice::ScrollIdle)
+        } else {
+            None
+        }
+    }
+
+    /// 任一帧抓屏成功：清除重试提示并清零连续失败计数；终止提示与空闲提示不受影响。
+    fn on_capture_success(&mut self) {
+        self.consecutive_capture_failures = 0;
+    }
+
+    /// 抓屏失败：累计连续失败次数，达到 `CAPTURE_FAILURE_LIMIT` 后锁定终止提示。
+    fn on_capture_failure(&mut self) {
+        self.consecutive_capture_failures = self.consecutive_capture_failures.saturating_add(1);
+        if self.consecutive_capture_failures >= CAPTURE_FAILURE_LIMIT {
+            self.capture_failed = true;
+        }
+    }
+
+    fn on_idle_timeout(&mut self) {
+        self.idle_stopped = true;
+    }
+
+    /// 用户主动重新开始自动滚动或切换拼接方向：清除所有提示与失败计数。
+    fn on_user_restart(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StitchBtn {
     Direction,
@@ -468,6 +543,13 @@ impl StitchBarLayout {
             });
         }
         self.buttons.iter().copied().find(|b| b.rect.contains(pt))
+    }
+
+    fn button_rect(&self, kind: StitchBtn) -> Option<PhysicalRect> {
+        if kind == StitchBtn::Direction {
+            return Some(self.dir_pill_rect);
+        }
+        self.buttons.iter().find(|b| b.kind == kind).map(|b| b.rect)
     }
 }
 
@@ -614,6 +696,9 @@ struct StitchSessionState {
     direction: StitchDirection,
     stitcher: ScrollStitcher,
     auto_scroll: AutoScrollController,
+    notice: StitchNoticeState,
+    /// 当前正由复用气泡展示的提示，避免抓屏定时器每帧重设气泡。
+    notice_shown: Option<StitchNotice>,
     capture_err_logged: bool,
     scroll_anim_phase: f32,
     hovered: Option<StitchBtn>,
@@ -624,6 +709,19 @@ struct StitchSessionState {
     popup_placement: Option<PopoverPlacement>,
     popup_hovered: Option<usize>,
     tracking_popup: bool,
+}
+
+impl StitchSessionState {
+    fn notice_active(&self) -> bool {
+        self.notice.notice().is_some()
+    }
+
+    /// 用户重新开始自动滚动或切换拼接方向：清除提示与失败计数，并隐藏状态气泡。
+    fn reset_notice(&mut self) {
+        self.notice.on_user_restart();
+        self.notice_shown = None;
+        self.tooltip.hide();
+    }
 }
 
 thread_local! {
@@ -772,6 +870,8 @@ pub fn spawn_stitch_session(rect: PhysicalRect) -> Result<(), PlatformError> {
             direction,
             stitcher,
             auto_scroll: AutoScrollController::new(Instant::now()),
+            notice: StitchNoticeState::default(),
+            notice_shown: None,
             capture_err_logged: false,
             scroll_anim_phase: 0.0,
             hovered: None,
@@ -812,6 +912,55 @@ fn close_active_stitch() {
         }
         crate::memory::reclaim_after_transient_close();
     }
+}
+
+fn notice_anchor_rect(state: &StitchSessionState) -> PhysicalRect {
+    state
+        .layout
+        .button_rect(StitchBtn::AutoScroll)
+        .unwrap_or(state.layout.dir_pill_rect)
+}
+
+fn show_notice_bubble(state: &mut StitchSessionState, notice: StitchNotice) {
+    let anchor = notice_anchor_rect(state);
+    state.tooltip.show_for_button_avoiding(
+        state.bar_hwnd,
+        anchor,
+        Some(state.rect),
+        notice.label(),
+        &[],
+    );
+}
+
+/// 提示类型变化时更新复用的工具栏气泡；无提示时隐藏并恢复当前悬停按钮的气泡。
+fn sync_notice_bubble(state: &mut StitchSessionState) {
+    let current = state.notice.notice();
+    if current == state.notice_shown {
+        return;
+    }
+    state.notice_shown = current;
+    if let Some(notice) = current {
+        show_notice_bubble(state, notice);
+    } else {
+        state.tooltip.hide();
+        restore_hover_tooltip(state);
+    }
+}
+
+fn restore_hover_tooltip(state: &mut StitchSessionState) {
+    let Some(kind) = state.hovered else {
+        return;
+    };
+    if state.popup_open && kind == StitchBtn::Direction {
+        return;
+    }
+    let Some(rect) = state.layout.button_rect(kind) else {
+        return;
+    };
+    let (label, keys) = kind.tooltip_parts(state.direction, state.auto_scroll.is_active());
+    state
+        .tooltip
+        .show_for_button_avoiding(state.bar_hwnd, rect, Some(state.rect), label, keys);
 }
 
 fn direction_index(direction: StitchDirection) -> usize {
@@ -876,6 +1025,9 @@ fn set_popup_open(state: &mut StitchSessionState, open: bool) {
         unsafe {
             let _ = ShowWindow(state.popup_hwnd, SW_HIDE);
         }
+        if let Some(notice) = state.notice_shown {
+            show_notice_bubble(state, notice);
+        }
     }
     unsafe {
         let _ = InvalidateRect(state.bar_hwnd, None, false);
@@ -896,6 +1048,7 @@ fn switch_stitch_direction(state: &mut StitchSessionState, new_dir: StitchDirect
     }
     state.scroll_anim_phase = 0.0;
     state.direction = new_dir;
+    state.reset_notice();
 
     if let Ok(fresh) = capture_gdi(state.rect) {
         state.stitcher = ScrollStitcher::with_direction(&fresh, new_dir);
@@ -1394,6 +1547,9 @@ unsafe extern "system" fn bar_wnd_proc(
             ACTIVE_STITCH.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
                     state.tooltip.hide();
+                    if let Some(notice) = state.notice_shown {
+                        show_notice_bubble(state, notice);
+                    }
                     if state.popup_open && update_direction_popup_placement(state) {
                         render_direction_popup(state);
                     }
@@ -1425,7 +1581,7 @@ unsafe extern "system" fn bar_wnd_proc(
                         if let Some(btn) = hit {
                             if state.popup_open && btn.kind == StitchBtn::Direction {
                                 state.tooltip.hide();
-                            } else {
+                            } else if !state.notice_active() {
                                 let (label, keys) = btn
                                     .kind
                                     .tooltip_parts(state.direction, state.auto_scroll.is_active());
@@ -1437,7 +1593,7 @@ unsafe extern "system" fn bar_wnd_proc(
                                     keys,
                                 );
                             }
-                        } else {
+                        } else if !state.notice_active() {
                             state.tooltip.hide();
                         }
                         let _ = InvalidateRect(hwnd, None, false);
@@ -1451,7 +1607,9 @@ unsafe extern "system" fn bar_wnd_proc(
                 if let Some(state) = slot.borrow_mut().as_mut() {
                     state.tracking_mouse = false;
                     state.hovering_grip = false;
-                    state.tooltip.hide();
+                    if !state.notice_active() {
+                        state.tooltip.hide();
+                    }
                     if state.hovered.take().is_some() {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
@@ -1519,6 +1677,7 @@ unsafe extern "system" fn bar_wnd_proc(
                             set_popup_open(state, false);
                             state.scroll_anim_phase = 0.0;
                             if !state.auto_scroll.is_active() {
+                                state.reset_notice();
                                 let target = AutoScrollTarget {
                                     rect: state.rect,
                                     direction: state.direction,
@@ -1537,16 +1696,19 @@ unsafe extern "system" fn bar_wnd_proc(
                             } else {
                                 state.auto_scroll.stop();
                                 let _ = KillTimer(state.bar_hwnd, TIMER_ANIM);
-                                let (label, keys) = btn
-                                    .kind
-                                    .tooltip_parts(state.direction, state.auto_scroll.is_active());
-                                state.tooltip.show_for_button_avoiding(
-                                    hwnd,
-                                    btn.rect,
-                                    Some(state.rect),
-                                    label,
-                                    keys,
-                                );
+                                if !state.notice_active() {
+                                    let (label, keys) = btn.kind.tooltip_parts(
+                                        state.direction,
+                                        state.auto_scroll.is_active(),
+                                    );
+                                    state.tooltip.show_for_button_avoiding(
+                                        hwnd,
+                                        btn.rect,
+                                        Some(state.rect),
+                                        label,
+                                        keys,
+                                    );
+                                }
                             }
                             let _ = InvalidateRect(state.bar_hwnd, None, false);
                         }
@@ -1622,6 +1784,7 @@ unsafe extern "system" fn bar_wnd_proc(
                         match capture_gdi(state.rect) {
                             Ok(frame) => {
                                 let now = Instant::now();
+                                state.notice.on_capture_success();
                                 match state.stitcher.add_frame(&frame) {
                                     StitchUpdate::Appended { .. } => {
                                         state.auto_scroll.note_appended(now);
@@ -1631,16 +1794,30 @@ unsafe extern "system" fn bar_wnd_proc(
                                     _ if state.auto_scroll.is_idle_timeout(now) => {
                                         state.auto_scroll.stop();
                                         let _ = KillTimer(state.bar_hwnd, TIMER_ANIM);
+                                        state.notice.on_idle_timeout();
                                         let _ = InvalidateRect(state.bar_hwnd, None, false);
                                     }
                                     _ => {}
                                 }
+                                sync_notice_bubble(state);
                             }
                             Err(err) => {
                                 if !state.capture_err_logged {
                                     state.capture_err_logged = true;
                                     warn!("long screenshot capture_gdi failed: {err}");
                                 }
+                                state.notice.on_capture_failure();
+                                if state.auto_scroll.is_active()
+                                    && state
+                                        .notice
+                                        .notice()
+                                        .is_some_and(StitchNotice::stops_auto_scroll)
+                                {
+                                    state.auto_scroll.stop();
+                                    let _ = KillTimer(state.bar_hwnd, TIMER_ANIM);
+                                    let _ = InvalidateRect(state.bar_hwnd, None, false);
+                                }
+                                sync_notice_bubble(state);
                             }
                         }
                     }
@@ -1691,6 +1868,98 @@ mod tests {
         assert_eq!(hh1, hh2);
         assert!(hw2 > hw1);
         assert!(hw2 <= h.max_width);
+    }
+
+    #[test]
+    fn stitch_notice_idle_timeout_shows_hint_and_marks_auto_scroll_stop() {
+        let mut notice = StitchNoticeState::default();
+        assert_eq!(notice.notice(), None);
+
+        notice.on_idle_timeout();
+        assert_eq!(notice.notice(), Some(StitchNotice::ScrollIdle));
+        assert!(StitchNotice::ScrollIdle.stops_auto_scroll());
+        assert_eq!(StitchNotice::ScrollIdle.label(), "未检测到页面滚动，已停止");
+    }
+
+    #[test]
+    fn stitch_notice_single_capture_failure_shows_retry_without_stopping() {
+        let mut notice = StitchNoticeState::default();
+        notice.on_capture_failure();
+        assert_eq!(notice.notice(), Some(StitchNotice::CaptureRetrying));
+        assert!(!StitchNotice::CaptureRetrying.stops_auto_scroll());
+        assert_eq!(
+            StitchNotice::CaptureRetrying.label(),
+            "画面抓取失败，正在重试"
+        );
+    }
+
+    #[test]
+    fn stitch_notice_three_consecutive_capture_failures_stop_and_show_terminal() {
+        let mut notice = StitchNoticeState::default();
+        notice.on_capture_failure();
+        notice.on_capture_failure();
+        assert_eq!(notice.notice(), Some(StitchNotice::CaptureRetrying));
+
+        notice.on_capture_failure();
+        assert_eq!(notice.notice(), Some(StitchNotice::CaptureFailed));
+        assert!(StitchNotice::CaptureFailed.stops_auto_scroll());
+        assert_eq!(
+            StitchNotice::CaptureFailed.label(),
+            "画面抓取失败，请检查后重试"
+        );
+    }
+
+    #[test]
+    fn stitch_notice_capture_success_clears_transient_hint_and_resets_streak() {
+        let mut notice = StitchNoticeState::default();
+        notice.on_capture_failure();
+        notice.on_capture_success();
+        assert_eq!(notice.notice(), None);
+
+        // 成功后连续失败计数清零：两次失败、一次成功、再两次失败仍未达到终止阈值。
+        notice.on_capture_failure();
+        notice.on_capture_failure();
+        notice.on_capture_success();
+        notice.on_capture_failure();
+        notice.on_capture_failure();
+        assert_eq!(notice.notice(), Some(StitchNotice::CaptureRetrying));
+        assert!(!StitchNotice::CaptureRetrying.stops_auto_scroll());
+    }
+
+    #[test]
+    fn stitch_notice_terminal_hint_survives_success_until_user_restart() {
+        let mut notice = StitchNoticeState::default();
+        notice.on_capture_failure();
+        notice.on_capture_failure();
+        notice.on_capture_failure();
+        assert_eq!(notice.notice(), Some(StitchNotice::CaptureFailed));
+
+        notice.on_capture_success();
+        assert_eq!(notice.notice(), Some(StitchNotice::CaptureFailed));
+
+        notice.on_user_restart();
+        assert_eq!(notice.notice(), None);
+    }
+
+    #[test]
+    fn stitch_notice_idle_hint_clears_on_user_restart() {
+        let mut notice = StitchNoticeState::default();
+        notice.on_idle_timeout();
+        assert_eq!(notice.notice(), Some(StitchNotice::ScrollIdle));
+
+        notice.on_user_restart();
+        assert_eq!(notice.notice(), None);
+    }
+
+    #[test]
+    fn stitch_notice_capture_failure_overrides_idle_then_idle_returns_after_success() {
+        let mut notice = StitchNoticeState::default();
+        notice.on_idle_timeout();
+        notice.on_capture_failure();
+        assert_eq!(notice.notice(), Some(StitchNotice::CaptureRetrying));
+
+        notice.on_capture_success();
+        assert_eq!(notice.notice(), Some(StitchNotice::ScrollIdle));
     }
 
     #[test]

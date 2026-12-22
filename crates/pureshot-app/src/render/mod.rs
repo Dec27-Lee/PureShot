@@ -34,8 +34,9 @@ use self::color_picker::{collect_color_picker_bounds, draw_color_picker};
 
 use self::overlays::{
     collect_region_frame_bounds, collect_ruler_bounds, collect_size_editor_bounds,
-    compute_shortcut_guide_layout, draw_magnifier, draw_pixel_ruler, draw_region_frame,
-    draw_shortcut_guide, draw_shortcut_guide_with_layout, draw_size_editor, magnifier_panel_rect,
+    compute_shortcut_guide_layout, draw_handle_hint, draw_magnifier, draw_pixel_ruler,
+    draw_region_frame, draw_shortcut_guide_with_layout, draw_size_editor, handle_hint_target,
+    magnifier_panel_rect,
 };
 use self::toolbar::{
     collect_active_shape_bounds, collect_arrow_handle_bounds, collect_mosaic_rect_bounds,
@@ -97,7 +98,7 @@ pub struct RenderOutput {
     pub full_redraw: bool,
 }
 
-const LAYER_COUNT: usize = 11;
+const LAYER_COUNT: usize = 12;
 const LAYER_CANVAS: usize = 0;
 const LAYER_REGION: usize = 1;
 const LAYER_SHAPE_HANDLES: usize = 2;
@@ -109,6 +110,7 @@ const LAYER_MAGNIFIER: usize = 7;
 const LAYER_COLOR_PICKER: usize = 8;
 const LAYER_SIZE_EDITOR: usize = 9;
 const LAYER_BRUSH_CURSOR: usize = 10;
+const LAYER_HANDLE_HINT: usize = 11;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LayerKey {
@@ -145,12 +147,16 @@ enum LayerKey {
         is_draft: bool,
         hovering_curve: Option<usize>,
     },
+    LabelSelection {
+        selection: PhysicalRect,
+    },
     Toolbar {
         bar_rect: PhysicalRect,
         active_tool: Option<ToolKind>,
         arrow_group_tool: ToolKind,
         text_group_tool: ToolKind,
         toolbar_menu: ToolbarMenu,
+        translate_lang: String,
         hovered_action: Option<ToolbarAction>,
         can_undo: bool,
         has_qr: bool,
@@ -168,6 +174,7 @@ enum LayerKey {
         palette: [Rgba; 6],
         color: Rgba,
         thickness_bits: u32,
+        pen_highlight: bool,
         shape_kind: ShapeKind,
         shape_filled: bool,
         shape_corner_radius: u32,
@@ -177,6 +184,7 @@ enum LayerKey {
         text_bold: bool,
         text_italic: bool,
         text_outline: bool,
+        label_font_pt: u32,
         watermark_text: String,
         watermark_size: u32,
         watermark_opacity: u8,
@@ -236,6 +244,9 @@ enum LayerKey {
     BrushCursor {
         cursor_local: PhysicalPoint,
         radius_bits: u32,
+    },
+    HandleHint {
+        rect: PhysicalRect,
     },
 }
 
@@ -310,8 +321,13 @@ pub fn render_monitor(
         None
     };
 
-    if session.show_shortcut_guide() && mb.contains(session.cursor) {
-        draw_shortcut_guide(&mut surface, session, mb, scale, magnifier_rect, &mut texts);
+    let guide_layout = if session.show_shortcut_guide() && mb.contains(session.cursor) {
+        compute_shortcut_guide_layout(session, mb, scale, magnifier_rect)
+    } else {
+        None
+    };
+    if let Some(gl) = &guide_layout {
+        draw_shortcut_guide_with_layout(&mut surface, gl, scale, &mut texts);
     }
 
     if let Some(panel_rect) = magnifier_rect {
@@ -328,6 +344,17 @@ pub fn render_monitor(
 
     if let Some((cursor_local, radius)) = brush_cursor_spec(session, mb) {
         draw_brush_cursor(&mut surface, cursor_local, radius, scale);
+    }
+
+    // 手柄悬浮提示绘制在所有既有浮层之后，且选位时已避开工具栏/提示卡/放大镜。
+    if let Some((rect, label)) = handle_hint_target(
+        session,
+        mb,
+        scale,
+        guide_layout.as_ref().map(|gl| gl.panel_rect),
+        magnifier_rect,
+    ) {
+        draw_handle_hint(&mut surface, rect, label, scale, &mut texts);
     }
 
     texts
@@ -364,6 +391,14 @@ pub fn render_monitor_incremental(
     } else {
         None
     };
+
+    let hint_target = handle_hint_target(
+        session,
+        mb,
+        scale,
+        guide_layout.as_ref().map(|gl| gl.panel_rect),
+        magnifier_rect,
+    );
 
     let mut curr_keys: [LayerKey; LAYER_COUNT] = std::array::from_fn(|_| LayerKey::None);
     let mut curr_rects: [Vec<PhysicalRect>; LAYER_COUNT] = std::array::from_fn(|_| Vec::new());
@@ -501,6 +536,21 @@ pub fn render_monitor_incremental(
                 mon_local,
                 &mut curr_rects[LAYER_SHAPE_HANDLES],
             );
+        } else if let Some(geometry) = session.canvas.active_label_geometry() {
+            curr_keys[LAYER_SHAPE_HANDLES] = LayerKey::LabelSelection {
+                selection: geometry.selection,
+            };
+            let pad = (2.0 * scale).ceil().max(2.0) as i32;
+            push_clamped(
+                &mut curr_rects[LAYER_SHAPE_HANDLES],
+                PhysicalRect::new(
+                    geometry.selection.x - mb.x - pad,
+                    geometry.selection.y - mb.y - pad,
+                    (geometry.selection.width as i32 + pad * 2).max(0) as u32,
+                    (geometry.selection.height as i32 + pad * 2).max(0) as u32,
+                ),
+                mon_local,
+            );
         }
     }
 
@@ -531,6 +581,7 @@ pub fn render_monitor_incremental(
                     arrow_group_tool: session.arrow_group_tool,
                     text_group_tool: session.text_group_tool,
                     toolbar_menu: session.toolbar_menu,
+                    translate_lang: session.translate_target_lang.clone(),
                     hovered_action: session.hovered_action,
                     can_undo: session.canvas.can_undo(),
                     has_qr: layout.qr_button.is_some(),
@@ -578,7 +629,12 @@ pub fn render_monitor_incremental(
                         popover: session.style_popover,
                         palette: c.palette,
                         color: c.active_display_color(),
-                        thickness_bits: c.thickness.to_bits(),
+                        thickness_bits: if tool == ToolKind::Pen && c.pen_highlight {
+                            c.pen_highlight_thickness.to_bits()
+                        } else {
+                            c.thickness.to_bits()
+                        },
+                        pen_highlight: c.pen_highlight,
                         shape_kind: c.shape_kind,
                         shape_filled: c.shape_filled,
                         shape_corner_radius: c.shape_corner_radius,
@@ -588,6 +644,7 @@ pub fn render_monitor_incremental(
                         text_bold: c.text_bold,
                         text_italic: c.text_italic,
                         text_outline: c.text_outline,
+                        label_font_pt: c.label_font_pt,
                         watermark_text: c.watermark_text.clone(),
                         watermark_size: c.watermark_size,
                         watermark_opacity: c.watermark_opacity,
@@ -736,6 +793,14 @@ pub fn render_monitor_incremental(
             ),
             mon_local,
         );
+    }
+
+    // 11: 选区手柄悬浮「拖动裁剪图像」提示层
+    if let Some((rect, _)) = hint_target {
+        curr_keys[LAYER_HANDLE_HINT] = LayerKey::HandleHint { rect };
+        if let Some(r) = shadow_bounds(rect, (2.0 * scale).round() as i32).intersect(&mon_local) {
+            curr_rects[LAYER_HANDLE_HINT].push(r);
+        }
     }
 
     // 首帧未初始化时执行一次全屏渲染并保存状态。
@@ -899,6 +964,11 @@ pub fn render_monitor_incremental(
     if redraw[LAYER_BRUSH_CURSOR] {
         if let Some((cursor_local, radius)) = brush_cursor_spec(session, mb) {
             draw_brush_cursor(&mut surface, cursor_local, radius, scale);
+        }
+    }
+    if redraw[LAYER_HANDLE_HINT] {
+        if let Some((rect, label)) = hint_target {
+            draw_handle_hint(&mut surface, rect, label, scale, &mut texts);
         }
     }
 
@@ -1173,6 +1243,7 @@ fn blit_cached_background(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::StyleAction;
 
     #[test]
     fn incremental_render_matches_full_render_pixel_for_pixel() {
@@ -1356,6 +1427,25 @@ mod tests {
             &mut state,
         );
 
+        // 4.5 悬停选区手柄：显示「拖动裁剪图像」提示，验证新增提示层的增量与全量一致
+        let sel = session.selection.expect("selection after move");
+        session.on_mouse_move(PhysicalPoint::new(sel.right(), sel.bottom()));
+        assert_step(
+            "handle-hint",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        session.on_mouse_move(PhysicalPoint::new(500, 350));
+        assert_step(
+            "handle-hint-leave",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+
         // 5. 激活形状工具（二级样式条 + 滑块弹层 + 活动图形控点 + 标注层）
         let _ = session.trigger_toolbar(ToolbarAction::Tool(ToolKind::Shape));
         assert_step(
@@ -1377,6 +1467,62 @@ mod tests {
         session.on_left_up(PhysicalPoint::new(620, 420));
         assert_step(
             "draw-shape-commit",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+
+        let _ = session.trigger_toolbar(ToolbarAction::Tool(ToolKind::Pen));
+        assert_step(
+            "activate-pen-for-highlight",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        let highlight_pt = {
+            let bar = session.style_bar_layout().expect("style bar for pen");
+            let item = bar
+                .items
+                .iter()
+                .find(|it| it.widget == StyleWidget::PenHighlight)
+                .expect("pen highlight button");
+            PhysicalPoint::new(
+                item.rect.x + item.rect.width as i32 / 2,
+                item.rect.y + item.rect.height as i32 / 2,
+            )
+        };
+        session.trigger_style_action(StyleAction::Widget(StyleWidget::PenHighlight), highlight_pt);
+        assert_step(
+            "pen-highlight-enabled",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        let ordinary_thickness = session.canvas.thickness;
+        session.canvas.set_thickness_value(32.0);
+        assert_eq!(session.canvas.thickness, ordinary_thickness);
+        assert_eq!(session.canvas.current_size_value(), 32);
+        assert_step(
+            "pen-highlight-thickness-changed",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        session.trigger_style_action(StyleAction::Widget(StyleWidget::PenHighlight), highlight_pt);
+        assert_step(
+            "pen-highlight-disabled",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        let _ = session.trigger_toolbar(ToolbarAction::Tool(ToolKind::Shape));
+        assert_step(
+            "restore-shape-after-highlight",
             &session,
             &mut inc_buf,
             &mut ref_buf,
@@ -1448,6 +1594,56 @@ mod tests {
             &mut ref_buf,
             &mut state,
         );
+        session.canvas.select_tool(ToolKind::Label);
+        assert_step(
+            "activate-label-tool",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        session.canvas.begin_draw(PhysicalPoint::new(450, 300));
+        for ch in "Tag".chars() {
+            let _ = session.canvas.push_text_char(ch);
+        }
+        assert_step(
+            "label-editing",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        session.canvas.commit_text();
+        assert_step(
+            "label-committed",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        let label_idx = session
+            .canvas
+            .label_hit_index_at(PhysicalPoint::new(450, 300))
+            .expect("committed label");
+        assert_eq!(
+            session
+                .canvas
+                .select_label_at(PhysicalPoint::new(450, 300), 1.0),
+            Some(label_idx)
+        );
+        session.canvas.move_label(
+            label_idx,
+            PhysicalPoint::new(470, 330),
+            session.selection.expect("selection"),
+        );
+        assert_step(
+            "label-selected-moved",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+
         let _ = session.trigger_toolbar(ToolbarAction::SelectTextGroupTool(ToolKind::Watermark));
         assert_step(
             "activate-watermark-tiled",

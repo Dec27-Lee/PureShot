@@ -460,6 +460,7 @@ impl AppController {
                 initial_selection: None,
                 annotation_prefs: self.config.annotation.clone(),
                 pin_viewport: None,
+                translate_target_lang: self.config.translate_target_lang.clone(),
                 auto_translate,
             },
         ) {
@@ -528,6 +529,7 @@ impl AppController {
                 initial_selection,
                 annotation_prefs: self.config.annotation.clone(),
                 pin_viewport,
+                translate_target_lang: self.config.translate_target_lang.clone(),
                 auto_translate: false,
             },
         ) {
@@ -627,6 +629,17 @@ impl AppController {
                     Err(err) => error!("failed to save PNG: {err}"),
                 }
             }
+            CaptureOutcome::EditImage(rect) => {
+                if editing_pin.is_none() {
+                    self.remember_selection(rect);
+                }
+                let Some(cropped) = capture_image(snapshot, rect) else {
+                    return;
+                };
+                if let Err(err) = image_editor::open_image_editor(cropped) {
+                    error!("failed to open image editor from screenshot: {err}");
+                }
+            }
             CaptureOutcome::PinImage(rect) => {
                 if editing_pin.is_none() {
                     self.remember_selection(rect);
@@ -665,15 +678,19 @@ impl AppController {
                     Err(err) => error!("failed to open text extraction window: {err}"),
                 }
             }
-            CaptureOutcome::TranslateImage(rect) => {
+            CaptureOutcome::TranslateImage(rect, lang) => {
                 if editing_pin.is_none() {
                     self.remember_selection(rect);
                 }
                 let Some(cropped) = capture_image(snapshot, rect) else {
                     return;
                 };
+                let mut translate_cfg = self.config.to_translate_config();
+                if !lang.is_empty() {
+                    // 仅本次截图生效；设置页仍是翻译偏好的唯一持久化入口。
+                    translate_cfg.target_lang = lang;
+                }
                 let ocr_cfg = self.config.to_ocr_config();
-                let translate_cfg = self.config.to_translate_config();
                 match translate_ui::spawn_translate_window(
                     cropped,
                     ocr_cfg,

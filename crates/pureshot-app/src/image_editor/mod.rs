@@ -1340,10 +1340,23 @@ unsafe extern "system" fn editor_wnd_proc(
         }
         WM_IME_STARTCOMPOSITION => {
             if let Ok(st) = cell.try_borrow() {
-                if let Some(edit) = &st.doc.canvas.editing_text {
+                let anchor = if let Some(edit) = &st.doc.canvas.editing_text {
+                    Some((
+                        edit.pos().x as f32,
+                        edit.pos().y as f32 + edit.font_size() as f32,
+                    ))
+                } else {
+                    st.doc.canvas.label_edit.as_ref().map(|edit| {
+                        (
+                            edit.dot().x as f32 + 18.0,
+                            edit.dot().y as f32 + edit.font_px() as f32 + 4.0,
+                        )
+                    })
+                };
+                if let Some((ax, ay)) = anchor {
                     let (cx, cy) = st.doc.viewport.image_to_client(
-                        edit.pos.x as f32,
-                        edit.pos.y as f32 + edit.font_size as f32,
+                        ax,
+                        ay,
                         st.layout.canvas_rect,
                         st.doc.width(),
                         st.doc.height(),

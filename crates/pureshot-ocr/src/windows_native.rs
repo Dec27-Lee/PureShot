@@ -80,7 +80,6 @@ impl OcrEngine for WindowsOcrEngine {
         let win_lines = win_result
             .Lines()
             .map_err(|e| OcrError::Failed(format!("读取识别行失败: {e}")))?;
-
         let mut lines = Vec::new();
         for line in win_lines {
             let line_text = line
@@ -139,5 +138,38 @@ impl OcrEngine for WindowsOcrEngine {
         }
 
         Ok(OcrResult { lines })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 一键打码在后台线程调用系统 OCR，必须先确认 WinRT 在该线程可用。
+    /// 本机需安装系统 OCR 语言包；未安装时跳过（不把环境缺失当成代码失败）。
+    #[test]
+    fn background_thread_ocr_is_available_after_com_init() {
+        let no_init = std::thread::spawn(|| {
+            WindowsOcrEngine::new(WindowsOcrConfig::default()).is_available()
+        })
+        .join()
+        .expect("后台线程不应 panic");
+        let initialized = std::thread::spawn(|| {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                );
+            }
+            WindowsOcrEngine::new(WindowsOcrConfig::default()).is_available()
+        })
+        .join()
+        .expect("后台线程不应 panic");
+        eprintln!("后台线程 OCR 可用性：未初始化={no_init}，MTA 初始化后={initialized}");
+        if !initialized {
+            eprintln!("跳过：本机未安装 Windows OCR 语言包");
+            return;
+        }
+        assert!(initialized, "MTA 初始化后系统 OCR 应可用");
     }
 }

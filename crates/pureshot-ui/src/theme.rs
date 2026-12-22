@@ -130,6 +130,57 @@ impl ToolbarTheme {
             popover_gap: (4.0 * s).round() as i32,
         }
     }
+
+    /// 主工具栏在给定按钮数（不含 chevron）与 chevron 数下的整栏宽度。
+    ///
+    /// 与 `pureshot-app` 中 `toolbar_layout()` 的排布公式保持一致：
+    /// `pad_x * 2 + grip_w + btn_size * button_count + chevron_w * chevron_count
+    /// + gap * (button_count - 1) + divider_w * 2`。
+    pub fn toolbar_bar_width(&self, button_count: i32, chevron_count: i32) -> i32 {
+        let chevron_w = (16.0 * self.scale).round() as i32;
+        self.pad_x * 2
+            + self.grip_w
+            + self.btn_size * button_count
+            + chevron_w * chevron_count
+            + self.gap * (button_count - 1)
+            + self.divider_w * 2
+    }
+
+    /// 在 `[1.0, scale]` 内寻找让主工具栏栏宽不超过 `available_width` 的最大缩放。
+    ///
+    /// 原始缩放下本来就能放下时原样返回（保证常规尺寸的像素布局不变）；
+    /// 放不下时二分查找最大可用缩放，最低回落到 1.0。
+    pub fn fit_toolbar_scale(
+        scale: f32,
+        available_width: i32,
+        button_count: i32,
+        chevron_count: i32,
+    ) -> f32 {
+        let fits = |s: f32| {
+            Self::for_scale(s).toolbar_bar_width(button_count, chevron_count) <= available_width
+        };
+        let max_scale = Self::for_scale(scale).scale;
+        if fits(max_scale) {
+            return max_scale;
+        }
+        let mut lo = 1.0f32;
+        if !fits(lo) {
+            return lo;
+        }
+        let mut hi = max_scale;
+        for _ in 0..32 {
+            let mid = (lo + hi) * 0.5;
+            if mid <= lo || mid >= hi {
+                break;
+            }
+            if fits(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
 }
 
 /// 设置中心、截图历史等独立面板窗口共享的布局与圆角规范（与主工具栏共享全局色板）。
@@ -178,5 +229,81 @@ impl PanelTheme {
             border: TOOLBAR_BORDER,
             control_border: CONTROL_BORDER,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ToolbarTheme;
+
+    #[test]
+    fn toolbar_bar_width_accounts_for_buttons_chevrons_and_dividers() {
+        let t = ToolbarTheme::for_scale(1.0);
+        // pad_x*2=20 + grip=18 + 17*btn=646 + 3*chevron=48 + 16*gap=64 + 2*divider=24。
+        assert_eq!(t.toolbar_bar_width(17, 3), 820);
+        assert_eq!(
+            t.toolbar_bar_width(18, 3) - t.toolbar_bar_width(17, 3),
+            t.btn_size + t.gap
+        );
+        assert_eq!(
+            t.toolbar_bar_width(17, 3) - t.toolbar_bar_width(15, 3),
+            2 * (t.btn_size + t.gap)
+        );
+
+        // 1.25 倍缩放下的常量回归（防止无意改变常规高 DPI 布局）。
+        assert_eq!(ToolbarTheme::for_scale(1.25).toolbar_bar_width(17, 3), 1035);
+    }
+
+    #[test]
+    fn fit_toolbar_scale_keeps_original_when_bar_fits() {
+        let t = ToolbarTheme::for_scale(1.25);
+        let width = t.toolbar_bar_width(17, 3);
+        assert_eq!(ToolbarTheme::fit_toolbar_scale(1.25, width, 17, 3), 1.25);
+        assert_eq!(
+            ToolbarTheme::fit_toolbar_scale(1.25, width + 1, 17, 3),
+            1.25
+        );
+        // 空间充裕时绝不放大原始缩放。
+        assert_eq!(ToolbarTheme::fit_toolbar_scale(2.0, 100_000, 18, 3), 2.0);
+    }
+
+    #[test]
+    fn fit_toolbar_scale_shrinks_just_enough_to_fit() {
+        let available = 1366 - 16;
+        for &(max_scale, buttons) in &[(2.0f32, 17i32), (2.0, 18), (2.5, 17), (2.5, 18), (1.5, 17)]
+        {
+            let fitted = ToolbarTheme::fit_toolbar_scale(max_scale, available, buttons, 3);
+            assert!(
+                (1.0..=max_scale).contains(&fitted),
+                "fitted {fitted} outside [1.0, {max_scale}]"
+            );
+            let width = ToolbarTheme::for_scale(fitted).toolbar_bar_width(buttons, 3);
+            assert!(
+                width <= available,
+                "fitted {fitted} still overflows: {width} > {available}"
+            );
+
+            // 再放大一点就应放不下，说明返回的是范围内可用的最大缩放。
+            let bigger = (fitted + 0.05).min(max_scale);
+            if bigger > fitted {
+                let bigger_w = ToolbarTheme::for_scale(bigger).toolbar_bar_width(buttons, 3);
+                assert!(
+                    bigger_w > available,
+                    "fitted {fitted} is not maximal: {bigger} gives {bigger_w} <= {available}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fit_toolbar_scale_is_monotonic_and_never_below_one() {
+        let available = 900;
+        let a = ToolbarTheme::fit_toolbar_scale(1.5, available, 17, 3);
+        let b = ToolbarTheme::fit_toolbar_scale(2.0, available, 17, 3);
+        let c = ToolbarTheme::fit_toolbar_scale(3.0, available, 17, 3);
+        assert!(a <= b && b <= c, "{a} {b} {c}");
+        assert!(a >= 1.0);
+        // 即便可用宽度极小也不低于 1.0。
+        assert_eq!(ToolbarTheme::fit_toolbar_scale(3.0, 100, 17, 3), 1.0);
     }
 }

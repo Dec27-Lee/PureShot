@@ -31,10 +31,16 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
 
-use crate::text::{create_canvas_text_layout, with_canvas_d2d};
+use crate::text::{
+    create_canvas_text_layout, measure_canvas_text_metrics_with_factory, with_canvas_d2d,
+};
 
-use super::draw::{draw_mosaic_annotation, draw_watermark_tile};
-use super::{Annotation, AnnotationCanvas, ArrowStyle, LineStyle, ShapeKind, StrokeMode, WHITE};
+use super::draw::{draw_annotation, draw_mosaic_annotation, draw_text_label, draw_watermark_tile};
+use super::{
+    canvas_text_is_clipped, label_geometry, text_edit_is_clipped, text_label_halo_color,
+    Annotation, AnnotationCanvas, ArrowStyle, LineStyle, ShapeKind, StrokeMode, LABEL_BOX_COLOR,
+    LABEL_BOX_RADIUS, LABEL_DOT_RADIUS, WHITE,
+};
 
 // 保留导入防止未来渐变扩展或编译校验告警
 #[allow(dead_code)]
@@ -207,8 +213,30 @@ unsafe fn make_stroke_style(
     }
 }
 
+fn annotation_needs_software(item: &Annotation) -> bool {
+    match item {
+        Annotation::Text {
+            text,
+            font_size,
+            bold,
+            italic,
+            ..
+        } => canvas_text_is_clipped(text, *font_size, *bold, *italic),
+        Annotation::Label { text, font_px, .. } => {
+            crate::text::measure_canvas_text_metrics_px(
+                text,
+                (*font_px).max(10) as i32,
+                false,
+                false,
+            )
+            .clipped
+        }
+        _ => false,
+    }
+}
+
 /// 尝试通过 Direct2D + DirectWrite 渲染画布上的全部标注（含马赛克/水印按精确 Z 序穿插合成）。
-/// 成功返回 `true`；仅在极端无 Direct2D 环境返回 `false` 以便回退软件渲染。
+/// 成功返回 `true`；无 Direct2D 时返回 `false`。超限 Text 只在自身图元使用软件绘制，不改变其他图元的渲染路径。
 pub(super) fn render_canvas_d2d(
     canvas: &AnnotationCanvas,
     bgra: &mut [u8],
@@ -221,7 +249,6 @@ pub(super) fn render_canvas_d2d(
     if width == 0 || height == 0 {
         return true;
     }
-
     let (rx0, ry0, rw, rh) = if let Some(cl) = clip {
         let x0 = (cl.x - origin.x).clamp(0, width as i32);
         let y0 = (cl.y - origin.y).clamp(0, height as i32);
@@ -276,9 +303,39 @@ pub(super) fn render_canvas_d2d(
 
         // 按精确 Z 序合并连续矢量批次送入 Direct2D，遇到像素特效（马赛克/水印）时先结束当前 D2D 批次
         // 并释放 `DWRITE_ENGINE` 借用，避免水印首次生成文字遮罩时触发线程级 RefCell 重入。
-        let all_items: Vec<&Annotation> = canvas.items.iter().chain(canvas.draft.iter()).collect();
+        let all_items: Vec<&Annotation> = {
+            let editing_label = canvas
+                .label_edit
+                .as_ref()
+                .and_then(|edit| edit.editing_index);
+            canvas
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| Some(*index) != editing_label)
+                .map(|(_, item)| item)
+                .chain(canvas.draft.iter())
+                .collect()
+        };
+        let software_items: Vec<bool> = all_items
+            .iter()
+            .map(|item| annotation_needs_software(item))
+            .collect();
         let mut cursor = 0usize;
         while cursor < all_items.len() {
+            if software_items[cursor] {
+                draw_annotation(
+                    all_items[cursor],
+                    dib.pixels_mut(),
+                    dib_stride,
+                    rh,
+                    sub_origin,
+                    sub_clip,
+                    watermark_origin,
+                );
+                cursor += 1;
+                continue;
+            }
             match all_items[cursor] {
                 Annotation::Mosaic {
                     mode,
@@ -334,6 +391,7 @@ pub(super) fn render_canvas_d2d(
                 _ => {
                     let batch_start = cursor;
                     while cursor < all_items.len()
+                        && !software_items[cursor]
                         && !matches!(
                             all_items[cursor],
                             Annotation::Mosaic { .. } | Annotation::Watermark { .. }
@@ -370,6 +428,10 @@ pub(super) fn render_canvas_d2d(
             }
         }
 
+        let software_editing = canvas
+            .editing_text
+            .as_ref()
+            .is_some_and(text_edit_is_clipped);
         let has_overlays = matches!(
             &canvas.draft,
             Some(Annotation::Mosaic {
@@ -379,6 +441,7 @@ pub(super) fn render_canvas_d2d(
             }) if rect.width >= 2 && rect.height >= 2
         ) || canvas.polyline_draft.is_some()
             || canvas.editing_text.is_some()
+            || canvas.label_edit.is_some()
             || canvas
                 .eraser_rect
                 .is_some_and(|a| a.width >= 2 && a.height >= 2);
@@ -444,35 +507,43 @@ pub(super) fn render_canvas_d2d(
                     }
                 }
 
-                if let Some(edit) = &canvas.editing_text {
-                    let display = format!("{}|", edit.text);
-                    draw_text_d2d(
-                        dwrite,
-                        dc_rt,
-                        brush,
-                        set_text_mode,
-                        edit.pos,
-                        &display,
-                        edit.color,
-                        edit.font_size,
-                        edit.bold,
-                        edit.italic,
-                        edit.outline,
-                        sub_origin,
-                    );
-                }
-
-                if let Some(area) = canvas.eraser_rect {
-                    if area.width >= 2 && area.height >= 2 {
-                        draw_dashed_guide_rect_d2d(
-                            d2d,
+                if !software_editing {
+                    if let Some(edit) = &canvas.editing_text {
+                        let display = format!("{}|", edit.text);
+                        draw_text_d2d(
+                            dwrite,
                             dc_rt,
                             brush,
-                            area,
-                            Rgba::new(0xFF, 0x3B, 0x30, 0xCC),
-                            1.5,
+                            set_text_mode,
+                            edit.pos,
+                            &display,
+                            edit.color,
+                            edit.font_size,
+                            edit.bold,
+                            edit.italic,
+                            edit.outline,
                             sub_origin,
                         );
+                    }
+
+                    if let Some(edit) = &canvas.label_edit {
+                        let display = format!("{}|", edit.text);
+                        draw_label_d2d(
+                            d2d,
+                            dwrite,
+                            dc_rt,
+                            brush,
+                            set_text_mode,
+                            edit.dot,
+                            &display,
+                            edit.color,
+                            edit.font_px,
+                            sub_origin,
+                        );
+                    }
+
+                    if let Some(area) = canvas.eraser_rect {
+                        draw_eraser_rect_d2d(d2d, dc_rt, brush, area, sub_origin);
                     }
                 }
 
@@ -485,9 +556,67 @@ pub(super) fn render_canvas_d2d(
             }
         }
 
+        if software_editing {
+            if let Some(edit) = &canvas.editing_text {
+                let display = format!("{}|", edit.text);
+                draw_text_label(
+                    edit.pos,
+                    &display,
+                    edit.color,
+                    edit.font_size,
+                    edit.bold,
+                    edit.italic,
+                    edit.outline,
+                    dib.pixels_mut(),
+                    dib_stride,
+                    rh,
+                    sub_origin,
+                    sub_clip,
+                );
+            }
+            if canvas.eraser_rect.is_some() {
+                let ok = with_canvas_d2d(|d2d, _, dc_rt, brush, _| unsafe {
+                    if dc_rt.BindDC(dib_dc, &bind_rect).is_err() {
+                        return false;
+                    }
+                    dc_rt.BeginDraw();
+                    dc_rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    if let Some(area) = canvas.eraser_rect {
+                        draw_eraser_rect_d2d(d2d, dc_rt, brush, area, sub_origin);
+                    }
+                    let _ = dc_rt.EndDraw(None, None);
+                    true
+                })
+                .unwrap_or(false);
+                if !ok {
+                    return false;
+                }
+            }
+        }
+
         dib.copy_out(bgra, width, rx0, ry0, rw, rh);
         true
     })
+}
+
+unsafe fn draw_eraser_rect_d2d(
+    d2d: &ID2D1Factory,
+    dc_rt: &ID2D1DCRenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    area: PhysicalRect,
+    origin: PhysicalPoint,
+) {
+    if area.width >= 2 && area.height >= 2 {
+        draw_dashed_guide_rect_d2d(
+            d2d,
+            dc_rt,
+            brush,
+            area,
+            Rgba::new(0xFF, 0x3B, 0x30, 0xCC),
+            1.5,
+            origin,
+        );
+    }
 }
 
 unsafe fn draw_dashed_guide_rect_d2d(
@@ -680,6 +809,25 @@ unsafe fn draw_vector_item_d2d(
                 *bold,
                 *italic,
                 *outline,
+                origin,
+            );
+        }
+        Annotation::Label {
+            dot,
+            text,
+            color,
+            font_px,
+        } => {
+            draw_label_d2d(
+                d2d,
+                dwrite,
+                dc_rt,
+                brush,
+                set_text_mode,
+                *dot,
+                text,
+                *color,
+                *font_px,
                 origin,
             );
         }
@@ -1152,6 +1300,8 @@ unsafe fn draw_text_d2d(
     if text.is_empty() {
         return;
     }
+    let text_color = color;
+
     let font_px = font_size.max(10) as f32;
     let Some((layout, left, top, _, _)) =
         create_canvas_text_layout(dwrite, text, font_px, bold, italic)
@@ -1167,11 +1317,7 @@ unsafe fn draw_text_d2d(
     set_text_mode(font_px);
 
     if outline {
-        let halo_rgb = if color == WHITE {
-            Rgba::new(0x18, 0x1A, 0x20, 0xFF)
-        } else {
-            Rgba::new(0xFF, 0xFF, 0xFF, 0xFF)
-        };
+        let halo_rgb = text_label_halo_color(text_color, 0xFF, 0xFF);
         let r = (font_px * 0.055).clamp(1.2, 3.0);
         let layer_params = D2D1_LAYER_PARAMETERS {
             contentBounds: D2D_RECT_F {
@@ -1183,7 +1329,7 @@ unsafe fn draw_text_d2d(
             geometricMask: std::mem::ManuallyDrop::new(None),
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             maskTransform: Matrix3x2::identity(),
-            opacity: 0.92 * (color.a as f32 / 255.0),
+            opacity: 0.92 * (text_color.a as f32 / 255.0),
             opacityBrush: std::mem::ManuallyDrop::new(None),
             layerOptions: D2D1_LAYER_OPTIONS_NONE,
         };
@@ -1205,11 +1351,95 @@ unsafe fn draw_text_d2d(
         dc_rt.PopLayer();
     }
 
-    brush.SetColor(&rgba_to_d2d(color));
+    brush.SetColor(&rgba_to_d2d(text_color));
     dc_rt.DrawTextLayout(
         D2D_POINT_2F {
             x: draw_x,
             y: draw_y,
+        },
+        &layout,
+        brush,
+        D2D1_DRAW_TEXT_OPTIONS_NONE,
+    );
+}
+
+/// Direct2D 标签：深色圆角框＋三角尾巴＋彩色圆点＋居中正文，几何与软件路径完全共享。
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_label_d2d(
+    d2d: &ID2D1Factory,
+    dwrite: &IDWriteFactory,
+    dc_rt: &ID2D1DCRenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    set_text_mode: &dyn Fn(f32),
+    dot: PhysicalPoint,
+    text: &str,
+    color: Rgba,
+    font_px: u32,
+    origin: PhysicalPoint,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let measure = |text: &str, px: i32, bold: bool, italic: bool| {
+        measure_canvas_text_metrics_with_factory(dwrite, text, px as f32, bold, italic)
+    };
+    let geometry = label_geometry(dot, text, font_px, &measure);
+
+    let box_rect = D2D_RECT_F {
+        left: (geometry.box_rect.x - origin.x) as f32,
+        top: (geometry.box_rect.y - origin.y) as f32,
+        right: (geometry.box_rect.right() - origin.x) as f32,
+        bottom: (geometry.box_rect.bottom() - origin.y) as f32,
+    };
+    brush.SetColor(&rgba_to_d2d(LABEL_BOX_COLOR));
+    dc_rt.FillRoundedRectangle(
+        &D2D1_ROUNDED_RECT {
+            rect: box_rect,
+            radiusX: LABEL_BOX_RADIUS,
+            radiusY: LABEL_BOX_RADIUS,
+        },
+        brush,
+    );
+
+    if let Ok(path) = d2d.CreatePathGeometry() {
+        if let Ok(sink) = path.Open() {
+            let p0 = geometry.tail[0];
+            sink.BeginFigure(pt_f(p0, origin), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(pt_f(geometry.tail[1], origin));
+            sink.AddLine(pt_f(geometry.tail[2], origin));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            dc_rt.FillGeometry(&path, brush, None);
+        }
+    }
+
+    brush.SetColor(&rgba_to_d2d(color));
+    dc_rt.FillEllipse(
+        &D2D1_ELLIPSE {
+            point: D2D_POINT_2F {
+                x: (dot.x - origin.x) as f32,
+                y: (dot.y - origin.y) as f32,
+            },
+            radiusX: LABEL_DOT_RADIUS as f32,
+            radiusY: LABEL_DOT_RADIUS as f32,
+        },
+        brush,
+    );
+
+    let font = font_px.max(10) as f32;
+    let Some((layout, left, top, tw, th)) =
+        create_canvas_text_layout(dwrite, text, font, false, false)
+    else {
+        return;
+    };
+    let cx = (geometry.text.x - origin.x) as f32 + geometry.text.width as f32 * 0.5;
+    let cy = (geometry.text.y - origin.y) as f32 + geometry.text.height as f32 * 0.5;
+    set_text_mode(font);
+    brush.SetColor(&rgba_to_d2d(color));
+    dc_rt.DrawTextLayout(
+        D2D_POINT_2F {
+            x: cx - tw * 0.5 - left,
+            y: cy - th * 0.5 - top,
         },
         &layout,
         brush,

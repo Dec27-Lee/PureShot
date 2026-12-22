@@ -168,6 +168,11 @@ pub enum DragMode {
     MovingPolyline {
         grab: PhysicalPoint,
     },
+    MovingLabel {
+        index: usize,
+        origin_dot: PhysicalPoint,
+        grab: PhysicalPoint,
+    },
     MovingWatermark {
         origin_offset: (i32, i32),
         grab: PhysicalPoint,
@@ -188,7 +193,15 @@ pub enum ToolbarMenu {
     None,
     ArrowGroup,
     TextGroup,
+    TranslateLang,
     Qr,
+}
+
+/// 工具栏下拉菜单项的语义：工具组选工具，翻译语言组选目标语言。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarMenuItem {
+    Tool(ToolKind),
+    Lang(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,8 +209,10 @@ pub enum ToolbarAction {
     Tool(ToolKind),
     ToggleArrowMenu,
     ToggleTextMenu,
+    ToggleTranslateMenu,
     SelectArrowGroupTool(ToolKind),
     SelectTextGroupTool(ToolKind),
+    SelectTranslateLang(&'static str),
     Undo,
     LongScreenshot,
     RecordScreen,
@@ -215,11 +230,12 @@ pub enum ToolbarAction {
 }
 
 impl ToolbarAction {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Tool(ToolKind::Shape),
         Self::Tool(ToolKind::Pen),
         Self::Tool(ToolKind::Arrow),
         Self::Tool(ToolKind::Text),
+        Self::Tool(ToolKind::Label),
         Self::Tool(ToolKind::Step),
         Self::Tool(ToolKind::Mosaic),
         Self::Tool(ToolKind::Eraser),
@@ -239,15 +255,19 @@ impl ToolbarAction {
             Self::Tool(ToolKind::Shape) => ("形状", &[]),
             Self::Tool(ToolKind::Pen) => ("画笔", &[]),
             Self::Tool(ToolKind::Arrow) => ("箭头", &["Shift", "3"]),
-            Self::Tool(ToolKind::Polyline) => ("折线", &["Shift", "2"]),
+            Self::Tool(ToolKind::Line) => ("直线", &["Shift", "2"]),
+            Self::Tool(ToolKind::Polyline) => ("折线", &[]),
             Self::Tool(ToolKind::Text) => ("文本", &["Shift", "8"]),
+            Self::Tool(ToolKind::Label) => ("标签", &[]),
             Self::Tool(ToolKind::Watermark) => ("水印", &["Shift", "-"]),
             Self::Tool(ToolKind::Step) => ("序列号", &[]),
             Self::Tool(ToolKind::Mosaic) => ("马赛克", &[]),
             Self::Tool(ToolKind::Eraser) => ("橡皮擦", &[]),
-            Self::ToggleArrowMenu => ("切换箭头 / 折线", &[]),
+            Self::ToggleArrowMenu => ("切换箭头 / 直线 / 折线", &[]),
             Self::ToggleTextMenu => ("切换文本 / 水印", &[]),
+            Self::ToggleTranslateMenu => ("选择翻译目标语言", &[]),
             Self::SelectArrowGroupTool(_) | Self::SelectTextGroupTool(_) => ("", &[]),
+            Self::SelectTranslateLang(_) => ("", &[]),
             Self::Undo => ("撤销", &["Ctrl", "Z"]),
             Self::LongScreenshot => ("长截图", &["L"]),
             Self::RecordScreen => ("录屏", &["G"]),
@@ -271,17 +291,21 @@ pub struct ToolbarButton {
 
 pub struct ToolbarLayout {
     pub bar_rect: PhysicalRect,
-    pub buttons: [ToolbarButton; 16],
+    /// 适配显示器可用宽度后的有效主题缩放；渲染必须使用它而不是显示器原始缩放。
+    pub scale: f32,
+    pub buttons: [ToolbarButton; 17],
     pub qr_button: Option<PhysicalRect>,
     pub arrow_chevron_rect: PhysicalRect,
     pub text_chevron_rect: PhysicalRect,
+    pub translate_chevron_rect: PhysicalRect,
     pub dividers: [i32; 2],
 }
 
 pub struct ToolbarMenuLayout {
     pub kind: ToolbarMenu,
     pub rect: PhysicalRect,
-    pub items: [(ToolKind, &'static str, &'static str, PhysicalRect); 2],
+    pub title: Option<&'static str>,
+    pub items: Vec<(ToolbarMenuItem, &'static str, &'static str, PhysicalRect)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,10 +326,12 @@ pub enum StyleWidget {
     LineStylePill,
     ArrowStylePill,
     ThicknessBtn,
+    PenHighlight,
     CornerRadiusBtn,
     TextBold,
     TextItalic,
     TextOutline,
+    LabelSizeBtn,
     FontSizeBtn,
     WatermarkTextPill,
     WatermarkOpacityBtn,
@@ -320,6 +346,7 @@ pub enum StyleWidget {
     ModeBrush,
     MosaicEffectPill,
     InlineMosaicSlider,
+    AutoMaskBtn,
     ClearAllBtn,
     ActiveSwatch,
     ColorSwatch(usize),
@@ -401,9 +428,10 @@ pub struct QrMenuLayout {
 pub enum CaptureOutcome {
     CopyImage(PhysicalRect),
     SaveImage(PhysicalRect),
+    EditImage(PhysicalRect),
     PinImage(PhysicalRect),
     ExtractTextImage(PhysicalRect),
-    TranslateImage(PhysicalRect),
+    TranslateImage(PhysicalRect, String),
     LongScreenshot(PhysicalRect),
     RecordScreen(PhysicalRect),
     CopyColor(String),
@@ -416,9 +444,10 @@ impl CaptureOutcome {
         match self {
             Self::CopyImage(rect)
             | Self::SaveImage(rect)
+            | Self::EditImage(rect)
             | Self::PinImage(rect)
             | Self::ExtractTextImage(rect)
-            | Self::TranslateImage(rect)
+            | Self::TranslateImage(rect, _)
             | Self::LongScreenshot(rect)
             | Self::RecordScreen(rect) => Some(*rect),
             Self::CopyColor(_) | Self::OpenHistory | Self::Cancelled => None,
@@ -429,9 +458,10 @@ impl CaptureOutcome {
         match self {
             Self::CopyImage(rect)
             | Self::SaveImage(rect)
+            | Self::EditImage(rect)
             | Self::PinImage(rect)
             | Self::ExtractTextImage(rect)
-            | Self::TranslateImage(rect)
+            | Self::TranslateImage(rect, _)
             | Self::LongScreenshot(rect)
             | Self::RecordScreen(rect) => *rect = bounds,
             Self::CopyColor(_) | Self::OpenHistory | Self::Cancelled => {}
@@ -462,6 +492,38 @@ pub(crate) fn composite_outcome_frame(
     snapshot
 }
 
+/// 一键打码：把识别结果的图像局部矩形映射到全局物理坐标、裁剪到选区，并合并重叠或包含的区域。
+///
+/// 合并使用外接矩形并迭代到稳定，因此同一身份证被身份证与银行卡规则同时命中、
+/// 或二维码与文本区域互相重叠时只保留一个打码区，顶部提示的 `N` 也不会重复计数。
+pub(crate) fn merge_auto_mask_rects(
+    local_rects: &[PhysicalRect],
+    selection: PhysicalRect,
+) -> Vec<PhysicalRect> {
+    let mut merged: Vec<PhysicalRect> = Vec::new();
+    for local in local_rects {
+        let global = PhysicalRect::new(
+            selection.x.saturating_add(local.x),
+            selection.y.saturating_add(local.y),
+            local.width,
+            local.height,
+        );
+        let Some(mut candidate) = global.intersect(&selection) else {
+            continue;
+        };
+        let mut index = 0;
+        while index < merged.len() {
+            if merged[index].intersect(&candidate).is_some() {
+                candidate = candidate.union(&merged.swap_remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        merged.push(candidate);
+    }
+    merged
+}
+
 /// 截图交互纯状态机（与 Win32 窗口解耦），统一在全局物理像素坐标系下处理框选、吸附与矢量标注。
 pub struct CaptureSession {
     pub snapshot: CapturedFrame,
@@ -482,6 +544,8 @@ pub struct CaptureSession {
     pub color_format: ColorFormat,
     pub arrow_group_tool: ToolKind,
     pub text_group_tool: ToolKind,
+    /// 本次截图「翻译」的目标语言（默认取设置；工具栏语言下拉可改）。
+    pub translate_target_lang: String,
     pub toolbar_menu: ToolbarMenu,
     pub hovered_action: Option<ToolbarAction>,
     pub hovered_style: Option<StyleWidget>,
@@ -492,6 +556,10 @@ pub struct CaptureSession {
     pub qr_results: Vec<QrDetection>,
     pub qr_index: usize,
     pub qr_copied: bool,
+    /// 一键打码后台识别进行中：样式条按钮显示忙碌态并阻止重复触发。
+    auto_mask_busy: bool,
+    /// 等待 overlay 消费的一键打码请求，记录发起时的选区。
+    auto_mask_request: Option<PhysicalRect>,
     pub shift_down: bool,
     polyline_drag_origin: Vec<PhysicalPoint>,
     polyline_drag_controls: Vec<Option<PhysicalPoint>>,
@@ -534,6 +602,7 @@ impl CaptureSession {
             color_format: ColorFormat::Hex,
             arrow_group_tool: ToolKind::Arrow,
             text_group_tool: ToolKind::Text,
+            translate_target_lang: "auto".into(),
             toolbar_menu: ToolbarMenu::None,
             hovered_action: None,
             hovered_style: None,
@@ -544,6 +613,8 @@ impl CaptureSession {
             qr_results: Vec::new(),
             qr_index: 0,
             qr_copied: false,
+            auto_mask_busy: false,
+            auto_mask_request: None,
             shift_down: false,
             polyline_drag_origin: Vec::new(),
             polyline_drag_controls: Vec::new(),
@@ -696,6 +767,7 @@ impl CaptureSession {
 
     /// 恢复持久化的标注样式偏好（粗细、颜色、调色板、线型、字号、圆角、水印与工具组上次子项）。
     pub fn apply_annotation_prefs(&mut self, prefs: &AnnotationPrefs) {
+        let label_scale = self.scale_at(self.cursor);
         let c = &mut self.canvas;
         c.palette = prefs.palette;
         c.color = prefs.color;
@@ -709,6 +781,8 @@ impl CaptureSession {
         c.text_bold = prefs.text_bold;
         c.text_italic = prefs.text_italic;
         c.text_outline = prefs.text_outline;
+        c.label_font_pt = prefs.label_font_pt.clamp(8, 48);
+        c.label_scale = label_scale;
         c.step_format = prefs.step_format;
         c.step_size = prefs.step_size.clamp(18, 90);
         c.mosaic_mode = prefs.mosaic_mode;
@@ -725,10 +799,10 @@ impl CaptureSession {
         c.watermark_opacity = prefs.watermark_opacity.clamp(5, 100);
         c.watermark_angle = prefs.watermark_angle;
         c.watermark_spacing = prefs.watermark_spacing.clamp(36, 240);
-        self.arrow_group_tool = if prefs.arrow_group_polyline {
-            ToolKind::Polyline
-        } else {
-            ToolKind::Arrow
+        self.arrow_group_tool = match prefs.arrow_group_tool.as_str() {
+            "line" => ToolKind::Line,
+            "polyline" => ToolKind::Polyline,
+            _ => ToolKind::Arrow,
         };
         self.text_group_tool = if prefs.text_group_watermark {
             ToolKind::Watermark
@@ -753,6 +827,7 @@ impl CaptureSession {
             text_bold: c.text_bold,
             text_italic: c.text_italic,
             text_outline: c.text_outline,
+            label_font_pt: c.label_font_pt,
             step_format: c.step_format,
             step_size: c.step_size,
             mosaic_mode: c.mosaic_mode,
@@ -767,7 +842,12 @@ impl CaptureSession {
             watermark_opacity: c.watermark_opacity,
             watermark_angle: c.watermark_angle,
             watermark_spacing: c.watermark_spacing,
-            arrow_group_polyline: self.arrow_group_tool == ToolKind::Polyline,
+            arrow_group_tool: match self.arrow_group_tool {
+                ToolKind::Line => "line",
+                ToolKind::Polyline => "polyline",
+                _ => "arrow",
+            }
+            .into(),
             text_group_watermark: self.text_group_tool == ToolKind::Watermark,
         }
     }
@@ -839,6 +919,44 @@ impl CaptureSession {
         let next = (self.qr_index as isize + delta).rem_euclid(len as isize) as usize;
         self.qr_index = next;
         self.qr_copied = false;
+    }
+
+    /// 一键打码入口：仅马赛克工具、有有效选区且没有进行中的识别时接受请求。
+    ///
+    /// 接受后立即进入忙碌态并记录发起时的选区，由 overlay 消费请求并启动后台本地识别。
+    pub fn request_auto_mask(&mut self) -> bool {
+        if self.auto_mask_busy || self.canvas.active_tool != Some(ToolKind::Mosaic) {
+            return false;
+        }
+        let Some(selection) = self.selection.filter(|sel| !sel.is_empty()) else {
+            return false;
+        };
+        self.auto_mask_busy = true;
+        self.auto_mask_request = Some(selection);
+        true
+    }
+
+    /// overlay 取走待处理的一键打码请求（返回发起时的选区），只消费一次。
+    pub fn take_auto_mask_request(&mut self) -> Option<PhysicalRect> {
+        self.auto_mask_request.take()
+    }
+
+    /// 一键打码后台识别是否进行中，供样式条绘制忙碌态。
+    pub fn is_auto_mask_busy(&self) -> bool {
+        self.auto_mask_busy
+    }
+
+    /// 识别完成：清除忙碌态并把合并后的全局矩形批量写入画布，返回新增打码区数量。
+    pub fn finish_auto_mask(&mut self, rects: &[PhysicalRect]) -> usize {
+        self.auto_mask_busy = false;
+        self.auto_mask_request = None;
+        self.canvas.add_mosaic_rects(rects)
+    }
+
+    /// 识别失败或结果已失效：仅清除忙碌态与待处理请求，不产生图元。
+    pub fn fail_auto_mask(&mut self) {
+        self.auto_mask_busy = false;
+        self.auto_mask_request = None;
     }
 
     /// 一键框选直拷模式下，一旦选区确定立即产出复制结果（不展示工具栏与样式条）。
@@ -1192,6 +1310,7 @@ impl CaptureSession {
                 | DragMode::MovingPolylineVertex { .. }
                 | DragMode::BendingPolylineSegment { .. }
                 | DragMode::MovingPolyline { .. }
+                | DragMode::MovingLabel { .. }
                 | DragMode::MovingWatermark { .. }
                 | DragMode::AdjustingCornerRadius
                 | DragMode::Sliding(_)
@@ -1201,6 +1320,7 @@ impl CaptureSession {
                 | DragMode::ColorPickerAlpha
         ) && self.hovered_action.is_none()
             && !self.hovered_size_badge
+            && self.hovered_resize_handle().is_none()
             && self.toolbar_menu == ToolbarMenu::None
             && self.canvas.active_tool.is_none()
     }
@@ -1210,6 +1330,13 @@ impl CaptureSession {
             .iter()
             .find(|m| m.bounds.contains(pt))
             .or_else(|| self.monitors.first())
+    }
+
+    /// 目标点所在显示器的缩放系数；pt 与物理像素的标签字号换算依赖它。
+    pub(crate) fn scale_at(&self, pt: PhysicalPoint) -> f32 {
+        self.monitor_for(pt)
+            .map(|m| m.scale_factor().clamp(1.0, 3.0))
+            .unwrap_or(1.0)
     }
 
     pub fn current_color(&self) -> Option<Rgba> {
@@ -1251,6 +1378,25 @@ impl CaptureSession {
             HitTarget::Inside
         } else {
             HitTarget::Outside
+        }
+    }
+
+    /// 光标悬停在选区缩放手柄上时返回该手柄，供「拖动裁剪图像」提示与放大镜互斥使用。
+    /// 菜单、弹层、标注工具或拖拽过程中不提示，避免与既有 UI 抢占。
+    pub(crate) fn hovered_resize_handle(&self) -> Option<ResizeHandle> {
+        if self.pin_image_bounds.is_some()
+            || self.quick_copy_mode
+            || self.drag != DragMode::Idle
+            || self.canvas.active_tool.is_some()
+            || self.color_picker.is_some()
+            || self.size_editor.is_some()
+            || self.toolbar_menu != ToolbarMenu::None
+        {
+            return None;
+        }
+        match self.hit_test(self.cursor) {
+            HitTarget::Handle(handle) => Some(handle),
+            _ => None,
         }
     }
 
@@ -1322,6 +1468,13 @@ impl CaptureSession {
             .round() as i32;
         let hy = (rect.y as f32 + (13.0 * scale).min(rect.height as f32 * 0.35)).round() as i32;
         Some(PhysicalPoint::new(hx, hy))
+    }
+
+    /// 标签工具下悬停在可拖拽的已有标签上：壳层据此显示移动光标。
+    pub fn label_drag_hover_at(&self, pt: PhysicalPoint) -> bool {
+        self.canvas.active_tool == Some(ToolKind::Label)
+            && self.canvas.label_edit.is_none()
+            && self.canvas.label_hit_index_at(pt).is_some()
     }
 
     /// 命中检测当前活动图形的圆角控点、8 方向缩放控点或图形内部移动区域。
@@ -1532,7 +1685,10 @@ impl CaptureSession {
                 return;
             }
         }
-        if self.canvas.active_tool == Some(ToolKind::Polyline) && !self.canvas.is_drawing_polyline()
+        if matches!(
+            self.canvas.active_tool,
+            Some(ToolKind::Line | ToolKind::Polyline)
+        ) && !self.canvas.is_drawing_polyline()
         {
             if let Some(hit) = self.hit_active_polyline(pt) {
                 match hit {
@@ -1562,6 +1718,22 @@ impl CaptureSession {
             }
         }
 
+        if self.canvas.active_tool == Some(ToolKind::Label) {
+            self.canvas.commit_text();
+            let scale = self.scale_at(pt);
+            self.canvas.label_scale = scale;
+            if let Some(idx) = self.canvas.select_label_at(pt, scale) {
+                if let Some(origin_dot) = self.canvas.label_dot(idx) {
+                    self.drag = DragMode::MovingLabel {
+                        index: idx,
+                        origin_dot,
+                        grab: pt,
+                    };
+                }
+                return;
+            }
+        }
+
         match self.hit_test(pt) {
             HitTarget::Handle(handle) => {
                 if let Some(origin) = self.selection {
@@ -1577,7 +1749,10 @@ impl CaptureSession {
                         origin_offset: self.canvas.current_watermark_offset(),
                         grab: pt,
                     };
-                } else if self.canvas.active_tool == Some(ToolKind::Polyline) {
+                } else if matches!(
+                    self.canvas.active_tool,
+                    Some(ToolKind::Line | ToolKind::Polyline)
+                ) {
                     self.canvas.click_polyline_point(pt, self.shift_down);
                     self.drag = DragMode::Drawing { anchor: pt };
                 } else if self.canvas.active_tool.is_some() {
@@ -1669,7 +1844,10 @@ impl CaptureSession {
                 self.selection = resized.intersect(&bounds);
             }
             DragMode::Drawing { anchor } => {
-                if self.canvas.active_tool == Some(ToolKind::Polyline) {
+                if matches!(
+                    self.canvas.active_tool,
+                    Some(ToolKind::Line | ToolKind::Polyline)
+                ) {
                     let clamp = self.selection.unwrap_or(bounds);
                     let clamped = PhysicalPoint::new(
                         pt.x.clamp(clamp.x, clamp.right() - 1),
@@ -1841,6 +2019,18 @@ impl CaptureSession {
                     clamp_bounds,
                 );
             }
+            DragMode::MovingLabel {
+                index,
+                origin_dot,
+                grab,
+            } => {
+                let clamp_bounds = self.pin_image_bounds.or(self.selection).unwrap_or(bounds);
+                self.canvas.move_label(
+                    index,
+                    PhysicalPoint::new(origin_dot.x + pt.x - grab.x, origin_dot.y + pt.y - grab.y),
+                    clamp_bounds,
+                );
+            }
             DragMode::MovingWatermark {
                 origin_offset,
                 grab,
@@ -1905,6 +2095,7 @@ impl CaptureSession {
                 | DragMode::MovingPolylineVertex { .. }
                 | DragMode::BendingPolylineSegment { .. }
                 | DragMode::MovingPolyline { .. }
+                | DragMode::MovingLabel { .. }
                 | DragMode::MovingWatermark { .. }
                 | DragMode::AdjustingCornerRadius
                 | DragMode::MovingColorPicker { .. }
@@ -1915,7 +2106,10 @@ impl CaptureSession {
             return;
         }
         if matches!(drag, DragMode::Drawing { .. }) {
-            if self.canvas.active_tool == Some(ToolKind::Polyline) {
+            if matches!(
+                self.canvas.active_tool,
+                Some(ToolKind::Line | ToolKind::Polyline)
+            ) {
                 let clamp = self.selection.unwrap_or_else(|| self.desktop_bounds());
                 let clamped = PhysicalPoint::new(
                     pt.x.clamp(clamp.x, clamp.right() - 1),
@@ -2064,6 +2258,14 @@ impl CaptureSession {
             self.drag = DragMode::Idle;
             return None;
         }
+        if self.canvas.active_tool == Some(ToolKind::Label) {
+            let scale = self.scale_at(pt);
+            self.canvas.label_scale = scale;
+            if self.canvas.begin_label_edit_at(pt, scale) {
+                self.drag = DragMode::Idle;
+                return None;
+            }
+        }
         if self.canvas.active_tool.is_some() {
             return None;
         }
@@ -2125,6 +2327,12 @@ impl CaptureSession {
         (!rect.is_empty()).then_some(CaptureOutcome::SaveImage(rect))
     }
 
+    /// 把当前选区（含标注、按选区裁剪）交给图片编辑器继续处理，复用保存/复制的合成与收尾路径。
+    pub fn confirm_edit_image(&self) -> Option<CaptureOutcome> {
+        let rect = self.target_rect_or_desktop();
+        (!rect.is_empty()).then_some(CaptureOutcome::EditImage(rect))
+    }
+
     pub fn confirm_pin(&self) -> Option<CaptureOutcome> {
         let rect = self.target_rect_or_desktop();
         (!rect.is_empty()).then_some(CaptureOutcome::PinImage(rect))
@@ -2137,7 +2345,8 @@ impl CaptureSession {
 
     pub fn confirm_translate(&self) -> Option<CaptureOutcome> {
         let rect = self.target_rect_or_desktop();
-        (!rect.is_empty()).then_some(CaptureOutcome::TranslateImage(rect))
+        (!rect.is_empty())
+            .then(|| CaptureOutcome::TranslateImage(rect, self.translate_target_lang.clone()))
     }
 
     pub fn confirm_long_screenshot(&self) -> Option<CaptureOutcome> {
@@ -2222,6 +2431,27 @@ mod tests {
                 ],
             }],
             PhysicalPoint::new(100, 100),
+        )
+    }
+
+    fn test_session_on(bounds: PhysicalRect, dpi: u32) -> CaptureSession {
+        let frame = CapturedFrame::new(
+            bounds,
+            vec![0x80; bounds.width as usize * bounds.height as usize * 4],
+        )
+        .unwrap();
+        let monitor = MonitorInfo {
+            id: 0,
+            name: "DISPLAY1".into(),
+            bounds,
+            dpi,
+            is_primary: true,
+        };
+        CaptureSession::new(
+            frame,
+            vec![monitor],
+            Vec::new(),
+            PhysicalPoint::new(bounds.x + 1, bounds.y + 1),
         )
     }
 
@@ -2368,7 +2598,9 @@ mod tests {
         assert_eq!(s.toolbar_menu, ToolbarMenu::ArrowGroup);
 
         let menu = s.toolbar_menu_layout().expect("dropdown menu");
-        let poly_rect = menu.items[1].3;
+        assert_eq!(menu.items.len(), 3);
+        assert_eq!(menu.items[1].0, ToolbarMenuItem::Tool(ToolKind::Line));
+        let poly_rect = menu.items[2].3;
         let poly_pt = PhysicalPoint::new(
             poly_rect.x + poly_rect.width as i32 / 2,
             poly_rect.y + poly_rect.height as i32 / 2,
@@ -2521,6 +2753,65 @@ mod tests {
             darkened > 200,
             "watermark should render visible tiled pixels"
         );
+    }
+
+    #[test]
+    fn pen_highlight_style_is_pen_only_and_preserves_exported_prefs() {
+        let mut s = test_session();
+        s.selection = Some(PhysicalRect::new(100, 100, 500, 350));
+        s.canvas.toggle_tool(ToolKind::Pen);
+        let base_color = s.canvas.color;
+        let base_thickness = s.canvas.thickness;
+        let prefs_before = s.export_annotation_prefs();
+
+        let highlight_pt = {
+            let bar = s.style_bar_layout().expect("style bar for pen");
+            let item = bar
+                .items
+                .iter()
+                .find(|it| it.widget == StyleWidget::PenHighlight)
+                .expect("pen highlight button");
+            PhysicalPoint::new(
+                item.rect.x + item.rect.width as i32 / 2,
+                item.rect.y + item.rect.height as i32 / 2,
+            )
+        };
+        s.trigger_style_action(StyleAction::Widget(StyleWidget::PenHighlight), highlight_pt);
+        assert!(s.canvas.pen_highlight);
+        assert_eq!(s.canvas.color, base_color);
+        assert_eq!(s.canvas.thickness, base_thickness);
+        assert_eq!(s.canvas.current_size_value(), 20);
+        assert_eq!(s.export_annotation_prefs(), prefs_before);
+
+        s.canvas.set_thickness_value(32.0);
+        assert_eq!(s.canvas.current_size_value(), 32);
+        assert_eq!(s.canvas.thickness, base_thickness);
+        assert_eq!(s.export_annotation_prefs(), prefs_before);
+        let thickness_pt = {
+            let bar = s.style_bar_layout().expect("style bar for pen");
+            let item = bar
+                .items
+                .iter()
+                .find(|it| it.widget == StyleWidget::ThicknessBtn)
+                .expect("thickness button");
+            PhysicalPoint::new(
+                item.rect.x + item.rect.width as i32 / 2,
+                item.rect.y + item.rect.height as i32 / 2,
+            )
+        };
+        s.trigger_style_action(StyleAction::Widget(StyleWidget::ThicknessBtn), thickness_pt);
+        match s.popup_layout() {
+            Some(PopupLayout::Slider { value, .. }) => assert_eq!(value, 32),
+            _ => panic!("expected the main size slider"),
+        }
+        assert_eq!(s.export_annotation_prefs(), prefs_before);
+
+        s.canvas.toggle_tool(ToolKind::Polyline);
+        let bar = s.style_bar_layout().expect("style bar for polyline");
+        assert!(!bar
+            .items
+            .iter()
+            .any(|it| it.widget == StyleWidget::PenHighlight));
     }
 
     #[test]
@@ -3022,15 +3313,151 @@ mod tests {
     }
 
     #[test]
+    fn edit_image_outcome_targets_selection_and_composites_like_copy() {
+        let mut s = test_session();
+        let selection = PhysicalRect::new(120, 90, 480, 360);
+        s.selection = Some(selection);
+
+        let mut outcome = s.confirm_edit_image();
+        assert_eq!(outcome, Some(CaptureOutcome::EditImage(selection)));
+
+        let mut canvas = AnnotationCanvas::default();
+        let composed = composite_outcome_frame(s.snapshot.clone(), &mut canvas, &mut outcome);
+        assert_eq!(composed.bounds, selection);
+        assert_eq!(outcome, Some(CaptureOutcome::EditImage(selection)));
+
+        // 与保存/复制一致：送入编辑器的帧已按选区裁剪，下游不再二次裁剪。
+        let downstream = crate::capture_image(composed.clone(), selection).expect("editor frame");
+        assert_eq!(downstream.bounds, selection);
+        assert_eq!(downstream.bgra, composed.bgra);
+    }
+
+    #[test]
+    fn hovering_selection_handle_exposes_crop_hint_state() {
+        let mut s = test_session();
+        let selection = PhysicalRect::new(100, 100, 400, 300);
+        s.selection = Some(selection);
+        s.cursor = PhysicalPoint::new(500, 400);
+
+        assert_eq!(s.hovered_resize_handle(), Some(ResizeHandle::BottomRight));
+        // 手柄提示与像素放大镜互斥，避免两个浮层同时遮挡选区边缘。
+        assert!(!s.show_magnifier());
+
+        // 工具栏菜单或标注工具激活时不显示裁剪提示，避免抢占既有 UI。
+        s.toolbar_menu = ToolbarMenu::ArrowGroup;
+        assert_eq!(s.hovered_resize_handle(), None);
+        s.toolbar_menu = ToolbarMenu::None;
+        s.canvas.select_tool(ToolKind::Shape);
+        assert_eq!(s.hovered_resize_handle(), None);
+    }
+
+    #[test]
+    fn arrow_menu_splits_into_three_tools() {
+        let (line_label, line_keys) = ToolbarAction::Tool(ToolKind::Line).tooltip_parts();
+        assert_eq!(line_label, "直线");
+        assert_eq!(line_keys, &["Shift", "2"][..]);
+        let (poly_label, poly_keys) = ToolbarAction::Tool(ToolKind::Polyline).tooltip_parts();
+        assert_eq!(poly_label, "折线");
+        assert!(poly_keys.is_empty());
+
+        let mut s = test_session();
+        s.selection = Some(PhysicalRect::new(100, 100, 400, 300));
+        s.toolbar_menu = ToolbarMenu::ArrowGroup;
+        let menu = s.toolbar_menu_layout().expect("arrow menu");
+        assert_eq!(menu.items.len(), 3);
+        assert_eq!(menu.items[0].0, ToolbarMenuItem::Tool(ToolKind::Arrow));
+        assert_eq!(menu.items[1].0, ToolbarMenuItem::Tool(ToolKind::Line));
+        assert_eq!(menu.items[1].1, "直线");
+        assert_eq!(menu.items[2].0, ToolbarMenuItem::Tool(ToolKind::Polyline));
+        assert_eq!(menu.items[2].1, "折线");
+        assert!(menu.rect.height > 34 * 2);
+    }
+
+    #[test]
+    fn line_tool_drag_commits_and_click_does_not_enter_polyline_mode() {
+        let mut s = test_session();
+        s.selection = Some(PhysicalRect::new(100, 100, 400, 300));
+        let _ = s.trigger_toolbar(ToolbarAction::SelectArrowGroupTool(ToolKind::Line));
+        assert_eq!(s.canvas.active_tool, Some(ToolKind::Line));
+
+        // 原地单击：不应留下连续折线草稿或图元。
+        s.on_left_down(PhysicalPoint::new(220, 200));
+        s.on_left_up(PhysicalPoint::new(220, 200));
+        assert!(!s.canvas.is_drawing_polyline());
+        assert!(s.canvas.items.is_empty());
+
+        // 拖拽两个端点：直接提交一条两顶点折线（渲染为直线）。
+        s.on_left_down(PhysicalPoint::new(200, 180));
+        s.on_mouse_move(PhysicalPoint::new(420, 300));
+        s.on_left_up(PhysicalPoint::new(420, 300));
+        assert!(!s.canvas.is_drawing_polyline());
+        assert_eq!(s.canvas.items.len(), 1);
+        match &s.canvas.items[0] {
+            Annotation::Polyline { points, .. } => assert_eq!(points.len(), 2),
+            other => panic!("expected polyline line, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn translate_language_menu_lists_all_languages_and_updates_selection() {
+        let mut s = test_session();
+        let selection = PhysicalRect::new(100, 100, 400, 300);
+        s.selection = Some(selection);
+        s.translate_target_lang = "zh-CN".into();
+
+        let bar = s.toolbar_layout().expect("toolbar");
+        assert!(bar.translate_chevron_rect.width > 0);
+        let chev = PhysicalPoint::new(
+            bar.translate_chevron_rect.x + bar.translate_chevron_rect.width as i32 / 2,
+            bar.translate_chevron_rect.y + bar.translate_chevron_rect.height as i32 / 2,
+        );
+        assert_eq!(
+            s.hit_toolbar(chev),
+            Some(ToolbarAction::ToggleTranslateMenu)
+        );
+        let _ = s.trigger_toolbar(ToolbarAction::ToggleTranslateMenu);
+        assert_eq!(s.toolbar_menu, ToolbarMenu::TranslateLang);
+
+        let menu = s.toolbar_menu_layout().expect("translate menu");
+        assert_eq!(menu.title, Some("将内容翻译为"));
+        assert_eq!(menu.items.len(), 17);
+        assert!(
+            menu.rect.width > (176 * 2),
+            "17 项应排成两列，避免超出屏幕高度"
+        );
+        let fr = menu
+            .items
+            .iter()
+            .find(|(item, _, _, _)| *item == ToolbarMenuItem::Lang("fr"))
+            .expect("french option");
+        let fr_pt = PhysicalPoint::new(
+            fr.3.x + fr.3.width as i32 / 2,
+            fr.3.y + fr.3.height as i32 / 2,
+        );
+        assert_eq!(
+            s.hit_toolbar(fr_pt),
+            Some(ToolbarAction::SelectTranslateLang("fr"))
+        );
+        let _ = s.trigger_toolbar(ToolbarAction::SelectTranslateLang("fr"));
+        assert_eq!(s.translate_target_lang, "fr");
+        assert_eq!(s.toolbar_menu, ToolbarMenu::None);
+        assert_eq!(
+            s.confirm_translate(),
+            Some(CaptureOutcome::TranslateImage(selection, "fr".into()))
+        );
+    }
+
+    #[test]
     fn capture_outcome_rect_mapping_covers_every_image_variant() {
         let rect = PhysicalRect::new(1, 2, 30, 40);
         let next = PhysicalRect::new(5, 6, 20, 10);
         let mut outcomes = vec![
             CaptureOutcome::CopyImage(rect),
             CaptureOutcome::SaveImage(rect),
+            CaptureOutcome::EditImage(rect),
             CaptureOutcome::PinImage(rect),
             CaptureOutcome::ExtractTextImage(rect),
-            CaptureOutcome::TranslateImage(rect),
+            CaptureOutcome::TranslateImage(rect, "auto".into()),
             CaptureOutcome::LongScreenshot(rect),
             CaptureOutcome::RecordScreen(rect),
         ];
@@ -3046,5 +3473,383 @@ mod tests {
         ] {
             assert_eq!(outcome.image_rect(), None);
         }
+    }
+
+    #[test]
+    fn label_style_bar_sizes_pt_and_roundtrips_prefs() {
+        let mut s = test_session();
+        s.selection = Some(PhysicalRect::new(100, 100, 500, 350));
+        s.canvas.select_tool(ToolKind::Label);
+        let size_pt = {
+            let bar = s.style_bar_layout().expect("style bar for label");
+            let item = bar
+                .items
+                .iter()
+                .find(|it| it.widget == StyleWidget::LabelSizeBtn)
+                .expect("label size button");
+            PhysicalPoint::new(
+                item.rect.x + item.rect.width as i32 / 2,
+                item.rect.y + item.rect.height as i32 / 2,
+            )
+        };
+        assert_eq!(s.canvas.label_font_pt, 12);
+        assert_eq!(s.export_annotation_prefs().label_font_pt, 12);
+        s.trigger_style_action(StyleAction::Widget(StyleWidget::LabelSizeBtn), size_pt);
+        assert_eq!(
+            s.style_popover,
+            StylePopover::Slider(SliderTarget::MainSize)
+        );
+        // 滑到最右端 → 48pt；画布保留 pt，渲染时按所在显示器缩放换算像素。
+        let track = match s.popup_layout().expect("label size popup") {
+            PopupLayout::Slider { track_rect, .. } => track_rect,
+            _ => panic!("expected slider popup"),
+        };
+        s.update_slider_from_x(SliderTarget::MainSize, track.right());
+        assert_eq!(s.canvas.label_font_pt, 48);
+        assert_eq!(s.export_annotation_prefs().label_font_pt, 48);
+
+        let prefs = s.export_annotation_prefs();
+        s.canvas.label_font_pt = 12;
+        s.apply_annotation_prefs(&prefs);
+        assert_eq!(s.canvas.label_font_pt, 48);
+
+        s.canvas.select_tool(ToolKind::Pen);
+        let bar = s.style_bar_layout().expect("style bar for pen");
+        assert!(!bar
+            .items
+            .iter()
+            .any(|it| it.widget == StyleWidget::LabelSizeBtn));
+    }
+
+    #[test]
+    fn label_size_popover_stays_open_after_mouse_up_on_button() {
+        let mut s = test_session();
+        s.selection = Some(PhysicalRect::new(100, 100, 500, 350));
+        s.canvas.select_tool(ToolKind::Label);
+        let (size_pt, pop_rect) = {
+            let bar = s.style_bar_layout().expect("style bar for label");
+            let item = bar
+                .items
+                .iter()
+                .find(|it| it.widget == StyleWidget::LabelSizeBtn)
+                .expect("label size button");
+            let center = PhysicalPoint::new(
+                item.rect.x + item.rect.width as i32 / 2,
+                item.rect.y + item.rect.height as i32 / 2,
+            );
+            s.trigger_style_action(StyleAction::Widget(StyleWidget::LabelSizeBtn), center);
+            let pop = match s.popup_layout().expect("label size popup") {
+                PopupLayout::Slider { rect, .. } => rect,
+                _ => panic!("expected slider popup"),
+            };
+            (center, pop)
+        };
+        // 松开鼠标（UP 后仍走 on_mouse_move）不得把弹层关掉。
+        s.on_mouse_move(size_pt);
+        assert_eq!(
+            s.style_popover,
+            StylePopover::Slider(SliderTarget::MainSize)
+        );
+        // 穿过按钮与弹层之间的间隙也不能关闭。
+        let gap = PhysicalPoint::new(size_pt.x, size_pt.y.max(pop_rect.y - 2));
+        s.on_mouse_move(gap);
+        assert_eq!(
+            s.style_popover,
+            StylePopover::Slider(SliderTarget::MainSize)
+        );
+        // 移到弹层内部保持打开；移到远离区域才关闭。
+        s.on_mouse_move(PhysicalPoint::new(pop_rect.x + 10, pop_rect.y + 10));
+        assert_eq!(
+            s.style_popover,
+            StylePopover::Slider(SliderTarget::MainSize)
+        );
+        s.on_mouse_move(PhysicalPoint::new(
+            pop_rect.right() + 300,
+            pop_rect.bottom() + 300,
+        ));
+        assert_eq!(s.style_popover, StylePopover::None);
+        // 悬停按钮本身也应自动展开字号弹层（与粗细/字体字号按钮一致）。
+        s.on_mouse_move(size_pt);
+        assert_eq!(
+            s.style_popover,
+            StylePopover::Slider(SliderTarget::MainSize)
+        );
+    }
+
+    #[test]
+    fn label_drag_hover_only_reports_existing_label_under_label_tool() {
+        let mut s = test_session();
+        s.selection = Some(PhysicalRect::new(100, 100, 500, 350));
+        let dot = PhysicalPoint::new(200, 200);
+        s.canvas.items.push(crate::canvas::Annotation::Label {
+            dot,
+            text: "A".into(),
+            color: pureshot_core::Rgba::new(0xFF, 0, 0, 0xFF),
+            font_px: 20,
+        });
+        // 圆点本身始终在可点击/可拖拽范围内；远离标签的位置不提示。
+        let hover = dot;
+        s.canvas.select_tool(ToolKind::Pen);
+        assert!(!s.label_drag_hover_at(hover));
+        s.canvas.select_tool(ToolKind::Label);
+        assert!(s.label_drag_hover_at(hover));
+        assert!(!s.label_drag_hover_at(PhysicalPoint::new(480, 440)));
+
+        // 正在输入时不提示拖拽。
+        s.canvas.begin_label(PhysicalPoint::new(300, 300));
+        assert!(!s.label_drag_hover_at(hover));
+    }
+
+    #[test]
+    fn toolbar_stays_visible_while_dragging_label() {
+        let mut s = test_session();
+        s.selection = Some(PhysicalRect::new(100, 100, 500, 350));
+        s.canvas.select_tool(ToolKind::Label);
+        s.drag = DragMode::MovingLabel {
+            index: 0,
+            origin_dot: PhysicalPoint::new(200, 200),
+            grab: PhysicalPoint::new(200, 200),
+        };
+        assert!(s.toolbar_layout().is_some());
+        assert!(s.style_bar_layout().is_some());
+    }
+
+    #[test]
+    fn auto_mask_button_only_appears_for_mosaic_tool() {
+        let mut s = test_session();
+        s.selection = Some(PhysicalRect::new(100, 100, 500, 350));
+
+        s.canvas.select_tool(ToolKind::Pen);
+        assert!(!s
+            .style_bar_layout()
+            .expect("style bar for pen")
+            .items
+            .iter()
+            .any(|it| it.widget == StyleWidget::AutoMaskBtn));
+
+        s.canvas.select_tool(ToolKind::Mosaic);
+        let bar = s.style_bar_layout().expect("style bar for mosaic");
+        let item = bar
+            .items
+            .iter()
+            .find(|it| it.widget == StyleWidget::AutoMaskBtn)
+            .expect("auto mask button");
+        let center = PhysicalPoint::new(
+            item.rect.x + item.rect.width as i32 / 2,
+            item.rect.y + item.rect.height as i32 / 2,
+        );
+        assert_eq!(
+            s.hit_style_bar(center),
+            Some(StyleAction::Widget(StyleWidget::AutoMaskBtn))
+        );
+
+        // 贴图窗口的截图帧已包含既有标注，避免自污染不提供一键打码入口。
+        s.pin_image_bounds = Some(s.snapshot.bounds);
+        assert!(!s
+            .style_bar_layout()
+            .expect("style bar for pin mosaic")
+            .items
+            .iter()
+            .any(|it| it.widget == StyleWidget::AutoMaskBtn));
+    }
+
+    #[test]
+    fn clicking_auto_mask_button_starts_request() {
+        let mut s = test_session();
+        let selection = PhysicalRect::new(100, 100, 500, 350);
+        s.selection = Some(selection);
+        s.canvas.select_tool(ToolKind::Mosaic);
+        let bar = s.style_bar_layout().expect("style bar for mosaic");
+        let item = bar
+            .items
+            .iter()
+            .find(|it| it.widget == StyleWidget::AutoMaskBtn)
+            .expect("auto mask button");
+        let center = PhysicalPoint::new(
+            item.rect.x + item.rect.width as i32 / 2,
+            item.rect.y + item.rect.height as i32 / 2,
+        );
+        let action = s.hit_style_bar(center).expect("auto mask hit");
+        s.trigger_style_action(action, center);
+        assert!(s.is_auto_mask_busy(), "点击后应立即进入识别忙碌态");
+        assert_eq!(s.take_auto_mask_request(), Some(selection));
+    }
+
+    #[test]
+    fn auto_mask_request_is_busy_until_results_are_applied() {
+        let mut s = test_session();
+        s.selection = Some(PhysicalRect::new(100, 100, 500, 350));
+
+        // 非马赛克工具不接受请求。
+        s.canvas.select_tool(ToolKind::Pen);
+        assert!(!s.request_auto_mask());
+        assert!(!s.is_auto_mask_busy());
+
+        s.canvas.select_tool(ToolKind::Mosaic);
+        assert!(s.request_auto_mask());
+        assert!(s.is_auto_mask_busy());
+        // 识别期间重复点击被忽略，直到完成或失败。
+        assert!(!s.request_auto_mask());
+
+        // overlay 消费请求后拿到发起时的选区，且只消费一次。
+        assert_eq!(
+            s.take_auto_mask_request(),
+            Some(PhysicalRect::new(100, 100, 500, 350))
+        );
+        assert_eq!(s.take_auto_mask_request(), None);
+        assert!(s.is_auto_mask_busy());
+
+        // 完成回填：忙碌态清除，矩形以 Pixelate 框选马赛克入栈，redo 被清空。
+        s.canvas.items.push(Annotation::Step {
+            center: PhysicalPoint::new(200, 200),
+            number: 1,
+            format: StepFormat::Arabic,
+            color: pureshot_core::Rgba::new(0xFF, 0, 0, 0xFF),
+            size: 36,
+        });
+        assert!(s.canvas.undo());
+        assert!(!s.canvas.redo_stack.is_empty());
+        let added = s.finish_auto_mask(&[
+            PhysicalRect::new(120, 120, 80, 30),
+            PhysicalRect::new(300, 200, 60, 40),
+        ]);
+        assert_eq!(added, 2);
+        assert!(!s.is_auto_mask_busy());
+        assert!(s.canvas.redo_stack.is_empty());
+        assert!(s.canvas.items.iter().any(|item| matches!(
+            item,
+            Annotation::Mosaic {
+                mode: StrokeMode::Rect,
+                rect,
+                points,
+                effect: MosaicEffect::Pixelate,
+                ..
+            } if *rect == PhysicalRect::new(120, 120, 80, 30) && points.is_empty()
+        )));
+
+        // 失败路径只清除忙碌态，不产生图元。
+        assert!(s.request_auto_mask());
+        let _ = s.take_auto_mask_request();
+        let before = s.canvas.items.len();
+        s.fail_auto_mask();
+        assert!(!s.is_auto_mask_busy());
+        assert_eq!(s.canvas.items.len(), before);
+    }
+
+    #[test]
+    fn merge_auto_mask_rects_maps_clips_and_merges_overlaps() {
+        let selection = PhysicalRect::new(100, 200, 300, 200);
+        let merged = merge_auto_mask_rects(
+            &[
+                PhysicalRect::new(10, 10, 50, 20),
+                PhysicalRect::new(40, 20, 40, 20),
+                PhysicalRect::new(290, 190, 40, 40),
+                PhysicalRect::new(-80, -80, 30, 30),
+                PhysicalRect::new(120, 120, 10, 10),
+                PhysicalRect::new(121, 121, 10, 10),
+            ],
+            selection,
+        );
+        assert_eq!(
+            merged,
+            vec![
+                PhysicalRect::new(110, 210, 70, 30),
+                PhysicalRect::new(390, 390, 10, 10),
+                PhysicalRect::new(220, 320, 11, 11),
+            ]
+        );
+
+        // 同一身份证被身份证与银行卡规则同时命中时坐标相同，只保留一个外接矩形。
+        let duplicate = [
+            PhysicalRect::new(5, 5, 120, 22),
+            PhysicalRect::new(5, 5, 120, 22),
+        ];
+        assert_eq!(
+            merge_auto_mask_rects(&duplicate, selection),
+            vec![PhysicalRect::new(105, 205, 120, 22)]
+        );
+    }
+
+    fn assert_toolbar_inside(layout: &ToolbarLayout, mb: PhysicalRect) {
+        let bar = layout.bar_rect;
+        assert!(bar.x >= mb.x + 8, "toolbar left {} < {}", bar.x, mb.x + 8);
+        assert!(
+            bar.right() <= mb.right() - 8,
+            "toolbar right {} > {}",
+            bar.right(),
+            mb.right() - 8
+        );
+        let parts = layout
+            .buttons
+            .iter()
+            .map(|b| b.rect)
+            .chain([
+                layout.arrow_chevron_rect,
+                layout.text_chevron_rect,
+                layout.translate_chevron_rect,
+            ])
+            .chain(layout.qr_button);
+        for r in parts.filter(|r| !r.is_empty()) {
+            assert!(
+                r.x >= bar.x
+                    && r.right() <= bar.right()
+                    && r.y >= bar.y
+                    && r.bottom() <= bar.bottom(),
+                "part {r:?} outside toolbar {bar:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn toolbar_fits_narrow_high_dpi_monitor() {
+        let mb = PhysicalRect::new(0, 0, 1366, 768);
+        let mut s = test_session_on(mb, 192);
+        s.selection = Some(PhysicalRect::new(120, 120, 1000, 500));
+
+        let layout = s.toolbar_layout().expect("toolbar at 200%");
+        assert!(
+            layout.scale < 2.0,
+            "toolbar should shrink below monitor scale, got {}",
+            layout.scale
+        );
+        assert_toolbar_inside(&layout, mb);
+        assert_eq!(
+            layout.buttons.iter().filter(|b| !b.rect.is_empty()).count(),
+            17
+        );
+
+        // 识别到二维码多出一个按钮（18 个）时仍完整落在显示器内。
+        s.set_qr_results(vec![QrDetection {
+            text: "https://example.com/qr".into(),
+            is_url: true,
+        }]);
+        let layout = s.toolbar_layout().expect("toolbar with qr at 200%");
+        assert!(layout.qr_button.is_some());
+        assert_toolbar_inside(&layout, mb);
+    }
+
+    #[test]
+    fn toolbar_keeps_original_scale_and_width_on_common_monitor() {
+        let mb = PhysicalRect::new(0, 0, 1920, 1080);
+        let mut s = test_session_on(mb, 96);
+        s.selection = Some(PhysicalRect::new(100, 100, 800, 600));
+
+        let layout = s.toolbar_layout().expect("toolbar at 100%");
+        assert_eq!(layout.scale, 1.0);
+        // 旧公式：pad_x*2 + grip + 17*btn + 3*chevron + 16*gap + 2*divider = 820。
+        assert_eq!(layout.bar_rect.width, 820);
+        assert_eq!(layout.bar_rect.height, 50);
+        assert_eq!(layout.buttons[0].rect.width, 38);
+    }
+
+    #[test]
+    fn toolbar_keeps_original_scale_on_125_percent_monitor() {
+        let mb = PhysicalRect::new(0, 0, 1920, 1080);
+        let mut s = test_session_on(mb, 120);
+        s.selection = Some(PhysicalRect::new(100, 100, 800, 600));
+
+        let layout = s.toolbar_layout().expect("toolbar at 125%");
+        assert_eq!(layout.scale, 1.25);
+        assert_eq!(layout.bar_rect.width, 1035);
     }
 }
