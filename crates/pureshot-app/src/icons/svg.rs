@@ -124,7 +124,7 @@ mod tests {
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .any(|p| p[3] > 200 && p[0] > p[2].saturating_add(30)));
+                .any(|p| p[3] > 200 && p[2] > p[0].saturating_add(30)));
             assert_eq!(pixels[3], 0);
         }
     }
