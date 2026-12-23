@@ -19,5 +19,6 @@
 
 | 任务 ID | 任务 | 涉及模块 | 当前状态 | 相关文档 | 任务概述 |
 | --- | --- | --- | --- | --- | --- |
-| 20261218-dec27lee-PFAVLFPM | 飞书对齐与架构优化方案 | `docs/`<br>`crates/`<br>`CLAUDE.md` | 飞书 P0/P1 与第 37 轮工程遗留均完成并通过用户验收 | [文档](202612/20261218-dec27lee-PFAVLFPM-飞书对齐与架构优化方案.md) | 第 37 轮：截图态草稿导出改为先完成草稿再合成（含橡皮擦），修复无图元丢草稿与虚线烘入；主工具栏按显示器宽度拟合有效缩放，窄屏高 DPI 不再裁切且常规尺寸不变；`settings_ui` 5524 行拆为 pages/ 与 state/render/hit/input/dialogs/update，纯移动；依赖感知缓存经核实非缺陷、仍待冻结设计。293 个测试定义、release 2,055,168 字节；用户实机验证通过。剩余：P2 三项、macOS 路线、发版流程未开始。 |
+| 20261221-dec27lee-CZ9MSLXF | 应用图标重设计文案 | `assets/`<br>`crates/pureshot-app/src/`<br>`.temp/logo-design/`<br>`docs/tasks/` | 当前 exe 内嵌新图已验证；大预览缓存与 GUI／托盘待验收 | [文档](202612/20261221-dec27lee-CZ9MSLXF-应用图标重设计文案.md) | 已换用户指定蓝图 PNG/SVG/ICO，更新两处旧橙色测试。当前交付 exe 内嵌图直读为新图；列表小图已更新，但右侧大预览仍旧，暂排查大图标／缩略图及预览缓存。源文件无 alpha，透明边缘为重建蒙版；GUI／托盘待验收。 |
+| 20261218-dec27lee-PFAVLFPM | 飞书对齐与架构优化方案 | `docs/`<br>`crates/`<br>`CLAUDE.md` | 第 50 轮导出卡顿修复已验收 | [文档](202612/20261218-dec27lee-PFAVLFPM-飞书对齐与架构优化方案.md) | 第 50 轮：定位「越往后导出越慢」为音频时间戳落后视频约 2 秒导致 MP4 sink 交错阻塞（非电脑性能）；解码循环改为音频连续读到追上视频时钟，用户复测「这次好了，没问题了」。第 49 轮 NV12 直通 + 双线程流水保留。354 个测试定义，release 2,970,112 字节。其余：60fps 目标需异步回读（暂缓）、P2 三项、macOS 路线、发版流程未开始。 |
 | 20261218-dec27lee-D7MSAHQ7 | 品牌独立迁移 | `Cargo.toml`<br>`crates/`<br>`docs/`<br>`CLAUDE.md` | 已完成 | [文档](202612/20261218-dec27lee-D7MSAHQ7-品牌独立迁移.md) | 脱离 RustPin 上游：更名 PureShot、仓库独立、历史清零、crate 改名 pureshot-*、移除 CNB 更新源、按 lingcub 方案搭建 docs 与任务台账。三件套门禁全绿。 |

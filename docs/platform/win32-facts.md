@@ -47,6 +47,7 @@
 ## 8. 媒体与 OCR
 
 - MP4：Media Foundation `SinkWriter`；GIF：自写 LZW（无系统依赖）。
+- MP4 SinkWriter 的交错按时间戳进行：两条流中若一条落后另一条约 1 秒以上（默认队列节流），`WriteSample` 会阻塞等待落后的流，表现为越写越慢、尾部卡死、内存上涨。剪辑导出必须把音频连续读到追上当前视频时间戳再写；每帧只读一个音频样本在音频样本短于视频帧距（如 21ms vs 31ms）时会持续累积滞后。
 - 录制鼠标光标需在合成帧上叠加（DXGI 帧不含光标）；键盘按键叠加走 `GetAsyncKeyState` 轮询。
 - Windows OCR：`Windows.Media.Ocr` 依赖系统语言包；中文系统通常可用，缺失时回退本地 MMOJO 子进程。
 

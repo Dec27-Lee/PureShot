@@ -1,5 +1,9 @@
 pub mod audio;
+pub mod devices;
+mod gpu;
 pub mod mp4;
+pub mod playback;
+pub mod trim;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -7,8 +11,35 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 pub use audio::AudioSource;
+pub use devices::{list_audio_devices, AudioDevice, AudioDevices};
 pub use mp4::Mp4Recorder;
+pub use playback::{PlaybackSession, VideoFrame};
 use pureshot_core::CapturedFrame;
+pub use trim::{export_trim, TrimProgress, TrimRequest};
+
+/// 录屏音频来源与设备选择；设备 ID 为空表示跟随系统默认。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioSelection {
+    pub source: AudioSource,
+    pub speaker_id: Option<String>,
+    pub microphone_id: Option<String>,
+}
+
+impl AudioSelection {
+    pub const fn new(source: AudioSource) -> Self {
+        Self {
+            source,
+            speaker_id: None,
+            microphone_id: None,
+        }
+    }
+}
+
+impl Default for AudioSelection {
+    fn default() -> Self {
+        Self::new(AudioSource::System)
+    }
+}
 
 /// 录屏导出格式
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

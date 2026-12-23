@@ -1,5 +1,6 @@
 //! 设置中心键盘、输入框与下拉选择处理。
 
+use pureshot_platform::hotkey::DEFAULT_RECORD_HOTKEY;
 use pureshot_platform::{
     format_hotkey, parse_hotkey, DEFAULT_CAPTURE_HOTKEY, DEFAULT_PIN_HOTKEY,
     DEFAULT_QUICK_COPY_HOTKEY, DEFAULT_TOGGLE_PINS_HOTKEY, DEFAULT_TRANSLATE_HOTKEY,
@@ -25,6 +26,29 @@ use super::{
     UPDATE_SOURCE_OPTIONS, WATERMARK_ANGLE_OPTIONS, WATERMARK_OPACITY_OPTIONS,
 };
 
+/// 把录制得到的规范化快捷键写入对应配置字段（纯状态变更，便于单测覆盖）。
+fn store_hotkey_choice(cfg: &mut AppConfig, target: HotkeyTarget, formatted: String) {
+    match target {
+        HotkeyTarget::Capture => cfg.hotkey_capture = formatted,
+        HotkeyTarget::CaptureExtra(idx) => {
+            if let Some(slot) = cfg.hotkey_capture_extra.get_mut(idx) {
+                *slot = formatted;
+            }
+        }
+        HotkeyTarget::NewCaptureExtra => {
+            if cfg.hotkey_capture_extra.len() < MAX_EXTRA_CAPTURE_HOTKEYS {
+                cfg.hotkey_capture_extra.push(formatted);
+            }
+        }
+        HotkeyTarget::QuickCopy => cfg.hotkey_quick_copy = formatted,
+        HotkeyTarget::DelayedCapture => cfg.hotkey_delayed_capture = formatted,
+        HotkeyTarget::Pin => cfg.hotkey_pin = formatted,
+        HotkeyTarget::TogglePins => cfg.hotkey_toggle_pins = formatted,
+        HotkeyTarget::Translate => cfg.hotkey_translate = formatted,
+        HotkeyTarget::Record => cfg.hotkey_record = formatted,
+    }
+}
+
 pub(super) fn handle_settings_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool) -> bool {
     let mut handled = false;
     SETTINGS_WIN.with(|slot| {
@@ -43,25 +67,7 @@ pub(super) fn handle_settings_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, sh
                             true,
                         );
                     } else {
-                        match target {
-                            HotkeyTarget::Capture => st.config.hotkey_capture = formatted,
-                            HotkeyTarget::CaptureExtra(idx) => {
-                                if let Some(slot) = st.config.hotkey_capture_extra.get_mut(idx) {
-                                    *slot = formatted;
-                                }
-                            }
-                            HotkeyTarget::NewCaptureExtra => {
-                                if st.config.hotkey_capture_extra.len() < MAX_EXTRA_CAPTURE_HOTKEYS
-                                {
-                                    st.config.hotkey_capture_extra.push(formatted);
-                                }
-                            }
-                            HotkeyTarget::QuickCopy => st.config.hotkey_quick_copy = formatted,
-                            HotkeyTarget::DelayedCapture => st.config.hotkey_delayed_capture = formatted,
-                            HotkeyTarget::Pin => st.config.hotkey_pin = formatted,
-                            HotkeyTarget::TogglePins => st.config.hotkey_toggle_pins = formatted,
-                            HotkeyTarget::Translate => st.config.hotkey_translate = formatted,
-                        }
+                        store_hotkey_choice(&mut st.config, target, formatted);
                         st.recording_hotkey = None;
                         persist_config(st, "全局快捷键已生效", false);
                     }
@@ -220,7 +226,7 @@ pub(super) fn apply_dropdown_choice(st: &mut SettingsState, dd_id: DropdownId, i
     }
 }
 
-fn canonical_hotkey_label(spec: &str, default_spec: &str) -> String {
+pub(super) fn canonical_hotkey_label(spec: &str, default_spec: &str) -> String {
     let trimmed = spec.trim();
     let effective = if trimmed.is_empty() {
         default_spec
@@ -273,6 +279,12 @@ fn is_hotkey_taken(cfg: &AppConfig, candidate: &str, exclude: HotkeyTarget) -> b
     {
         return true;
     }
+    if exclude != HotkeyTarget::Record
+        && canonical_hotkey_label(&cfg.hotkey_record, DEFAULT_RECORD_HOTKEY)
+            .eq_ignore_ascii_case(candidate)
+    {
+        return true;
+    }
     false
 }
 
@@ -310,5 +322,44 @@ pub(super) fn apply_edit_text(st: &mut SettingsState, inp: InputId) {
             st.translate_test_status = None;
         }
         persist_config(st, "设置已自动保存", false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_hotkey_default_label_is_canonical() {
+        assert_eq!(
+            canonical_hotkey_label("", DEFAULT_RECORD_HOTKEY),
+            "Ctrl+Shift+R"
+        );
+        assert_eq!(
+            canonical_hotkey_label("ctrl+shift+r", DEFAULT_RECORD_HOTKEY),
+            "Ctrl+Shift+R"
+        );
+    }
+
+    #[test]
+    fn hotkey_conflicts_include_record_hotkey() {
+        let cfg = AppConfig::default();
+        // 空配置等价于默认 Ctrl+Shift+R，其他快捷键不能抢占录屏热键
+        assert!(is_hotkey_taken(&cfg, "Ctrl+Shift+R", HotkeyTarget::Capture));
+        assert!(!is_hotkey_taken(&cfg, "Ctrl+Shift+R", HotkeyTarget::Record));
+
+        let cfg = AppConfig {
+            hotkey_record: "Ctrl+Alt+R".into(),
+            ..AppConfig::default()
+        };
+        assert!(is_hotkey_taken(&cfg, "ctrl+alt+r", HotkeyTarget::Translate));
+        assert!(!is_hotkey_taken(&cfg, "ctrl+alt+r", HotkeyTarget::Record));
+    }
+
+    #[test]
+    fn recording_record_hotkey_writes_config_field() {
+        let mut cfg = AppConfig::default();
+        store_hotkey_choice(&mut cfg, HotkeyTarget::Record, "Ctrl+Shift+F9".into());
+        assert_eq!(cfg.hotkey_record, "Ctrl+Shift+F9");
     }
 }

@@ -959,6 +959,228 @@ pureshot-app-macos  新：AppKit 壳层
   - 证据边界 / 剩余风险：①工具栏修复只覆盖主工具栏，二级样式条、样式弹层与工具下拉在极窄高 DPI 下仍可能超界；可用宽度小于 1.0 缩放下栏宽（约 836px 以下）仍会溢出（下限固定 1.0）；菜单/提示卡保持显示器原始缩放，未做目视验收。②`composite_onto_frame` 现在会改变画布状态（提交草稿、橡皮擦删除），导出不再是纯只读操作，语义与第 17 轮「先完成草稿再导出」一致。③settings_ui 拆分为纯移动，行为等价依赖编译、clippy、既有 6 条 settings 测试与符号唯一性核对；设置窗口 UI 无像素级自动测试，未做真实 GUI 目视验收。④依赖感知缓存项本轮未动，仍待真实性能需求与单独冻结设计。⑤macOS 壳层、CI、签名/公证、真机验收均未开始。
   - 用户实机验证（2026-12-22）：用户回复「以上验证均没问题」，覆盖草稿导出（拖拽未松手 Ctrl+C 保留图形/马赛克、引导虚线不入图、阈值丢弃、正常导出回归）、工具栏常规尺寸外观回归、设置窗口 9 个分页与下拉/快捷键录制、截图→标注→复制/保存、一键打码入口、Ctrl+E 图片编辑器冒烟。记录为第 37 轮三项用户验收通过；窄屏 250% 缩放项用户未单独执行，仍以布局测试为证据。
 
+- [ ] 第 38 轮（调研，未实施）：飞书录屏能力对比
+  - 方法：解包本机飞书 8.0.2（`D:\software_in\Feishu\app`），在 `frame.dll`（384 MB）与 `webcontent/*.asar` 中按 UTF-8/UTF-16 双编码检索录屏标识符与配置键，再与 `pureshot-app` 的 `record_ui`、`record_result` 现有能力逐项对照。证据为二进制字符串，UI 文案由标识符推断，未做 GUI 实机走查。
+  - 飞书有、PureShot 没有：
+    1. 摄像头画中画：`is_camera`、`screenrecord_camera_id`、`screenrecord_camera_is_on`、`screenrecord_mouse_camera_size`，以及 `lark_camera_recorder_impl` / `camera_screen_recorder`。
+    2. 摄像头美颜/镜像/背景虚化：`is_beauty`、`is_mirror`、`is_bokeh` 与 `screenrecord_mouse_{beauty,mirror,bokeh}_enabled`。
+    3. 音频设备选择：系统声音输出设备与麦克风设备分别可选（`screenrecord_speaker_id`、`screenrecord_microphone_id`）；PureShot 只有「不录制/系统声音/麦克风/两者」来源选择，使用系统默认设备。
+    4. 鼠标轨迹开关（`screenrecord_use_mouse_track`）；且「显示鼠标」（`screenrecord_mouse_is_on`）与「鼠标高亮」（`is_mouse_highlight`）是两个独立开关。
+    5. 录制完成后的内置预览窗：播放/暂停、下载、裁剪视频、确认（`public_screen_record_preview_view` 的 `play_video`/`pause_video`/`download`/`crop_video`/`confirm`）；PureShot 结果窗只有首帧缩略图、外部播放器打开、打开文件夹、复制文件。
+    6. 录屏全局快捷键：默认 `Ctrl+Shift+R`（`lark.shortcut.screen_record`）；PureShot 只能从截图工具栏进入。
+    7. 点击强化可独立开关（`screenrecord_use_mouse_click` / `is_click_strengthen`）；PureShot 的点击波纹始终开启。
+  - PureShot 有、飞书字符串中未发现：暂停/继续、帧率选择（15/24/30/60）、录制延迟倒计时、录制中按键显示 HUD、结果窗复制文件到剪贴板。
+  - 双方都有：截图工具栏录屏入口、MP4/GIF、系统声音+麦克风、鼠标环形高亮、点击反馈、隐藏录制窗口（`WDA_EXCLUDEFROMCAPTURE`）、选区录制。
+  - 建议：摄像头相关已在既有「不做」清单（采集依赖与体积）；优先候选为音频设备选择、录屏全局快捷键、点击效果开关、鼠标轨迹；内置预览+裁剪需 Media Foundation 播放/解码，成本高且与单文件体积目标冲突，应单独立项评估。
+  - 证据边界：标识符与配置键存在只证明能力/开关存在，可能受 `lark.feature_gating` 控制；未验证当前账号实际可见性，也未做 UI 走查。证据文件在 `.temp/`（`ctx-public_screen_record.txt`、`ctx-screenrecord.txt`、`ids-screenrecord.txt` 等）。
+
+- [x] 第 39 轮：录屏增强五项（2026-12-22 三项并行开发完成、全量门禁通过，待用户验收）
+  - 范围：音频设备选择、鼠标轨迹与点击强化开关、录屏全局快捷键、录制完成后的内置预览、剪辑导出。摄像头画中画/美颜/镜像/背景虚化不做。
+  - 结论（已定，不再讨论）：
+    1. **音频设备选择**：录制栏新增「设备」入口，分「系统声音」「麦克风」两组，每组首项为「跟随系统默认」，列表可滚动、名称过长截断；选择以 WASAPI 设备 ID 持久化。设备不存在时回落系统默认并轻提示；录制中设备被拔除则停止对应音轨并在提示中说明，视频继续录制。音频来源（不录/系统/麦克风/两者）一并持久化，默认「系统声音」。
+    2. **鼠标轨迹与点击强化**：原「鼠标高亮」按钮改为「鼠标效果」弹层（高亮 / 轨迹 / 点击强化三个开关），录制栏按钮数量不变。默认：高亮关、轨迹关、点击强化开。轨迹采样上限 60Hz、寿命 500ms、缓冲上限 128 点、按选区裁剪，并同样进入烧录帧。
+    3. **录屏全局快捷键**：默认 `Ctrl+Shift+R`，设置中心快捷键页可录制/重置并参与冲突检测；注册失败提示被占用。按下后进入截图选择态（录屏模式），松开选区直接开始录制（沿用延迟倒计时）。同一时间只允许一个录制会话。
+    4. **内置预览**：复用「编辑录屏」窗口内置播放器，支持播放/暂停、拖动定位、入点/出点、区间循环；带声音，音频为主时钟，无音轨时用 QPC 时钟。解码失败时回落当前首帧卡片并提示，不影响文件。
+    5. **剪辑导出**：仅 MP4；入点/出点精确到 100ms；**重编码**导出（与飞书一致：其 `cccreator.dll` 通过 `setTrimIn`/`setTrimOut`/`VECompileImpl` 本地 compile 并上报进度），后台线程执行，显示进度、可取消；输出 `原名-trim.mp4`，成功后保留原文件，失败清理半成品。GIF 不支持剪辑并给出提示。
+  - 冻结契约（主会话已落地并通过 `cargo check` 与配置测试）：
+    - `AppConfig` 新增：`record_audio_source`（`none/system/mic/both`，默认 `system`）、`record_speaker_id`、`record_microphone_id`、`record_mouse_trail`（默认 false）、`record_click_effect`（默认 true）、`hotkey_record`（默认空 → `Ctrl+Shift+R`）；TOML 读写与录屏偏好合并已接好。
+    - `pureshot-recorder` 新增并导出：`AudioDevice{id,name,is_default}`、`AudioDevices{speakers,microphones}`、`list_audio_devices()`、`AudioSelection{source,speaker_id,microphone_id}`、`PlaybackSession`（`open/duration_ms/has_audio/play/pause/is_playing/position_ms/seek/set_loop/next_frame`）、`VideoFrame{width,height,bgra,pts_ms}`、`TrimRequest{input,output,in_ms,out_ms}`、`TrimProgress{done_ms,total_ms}`、`export_trim(&TrimRequest, &mut dyn FnMut(TrimProgress)->bool)`。Cargo 已加 `Win32_Devices_FunctionDiscovery`、`Win32_UI_Shell_PropertiesSystem`。
+  - 并行实施与文件所有权（互不重叠）：
+    - **主会话**：`crates/pureshot-app/src/config.rs`、`crates/pureshot-recorder/{Cargo.toml,src/lib.rs}`、文档与索引；最终集成、门禁、体积测量。
+    - **代理 A（音频设备 + 鼠标效果）**：`crates/pureshot-recorder/src/{devices.rs,audio.rs,mp4.rs}`、`crates/pureshot-app/src/record_ui/{mod.rs,layout.rs,hud_state.rs,hud_render.rs,worker.rs}`。
+    - **代理 B（录屏热键）**：`crates/pureshot-platform/src/hotkey.rs`、`crates/pureshot-app/src/{main.rs,session/mod.rs}`、`crates/pureshot-app/src/settings_ui/{mod.rs,state.rs,input.rs,pages/shortcuts.rs}`。
+    - **代理 C（预览 + 剪辑）**：`crates/pureshot-app/src/record_result.rs`、`crates/pureshot-recorder/src/{playback.rs,trim.rs}`。剪辑的重编码在 `trim.rs` 内自包含实现（可复用 `bgra_to_nv12` 与 mp4.rs 的写法），不改 `mp4.rs`，避免与代理 A 的实时采集链路耦合。
+  - 验收标准：录制栏可选具体扬声器/麦克风并持久化；轨迹与点击强化可独立开关且出现在成品；热键可在设置页录制、按下去选区即开录；结果窗可播放（有声）、定位、设入出点并导出新 MP4，进度与取消可用；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo build --release` 全绿。
+  - 体积预算：合计 +50–105 KB，release 预计 2.10–2.16 MB，按 2.25 MB 预留，仍低于 3 MB 评估线；实施完成后记录实测字节数与差值。
+  - 风险与回退：WASAPI 独占/热插拔、MF 解码器兼容性、音画同步漂移、重编码 CPU 与一次性画质损失、逐帧 DIB 拷贝性能。预览解码不可用时回落首帧卡片；剪辑失败保留原文件并提示；GIF 剪辑不提供。
+  - 飞书对照证据（第 38 轮已记录）：预览为 `record_preview_client` + 原生播放器；裁剪进入视频编辑器，`frame.dll` 有 `OnVideoEditorPreviewStart/CompileProgress/CompileDone`，`cccreator.dll` 有 `setTrimIn/setTrimOut/VECompileImpl`；即本地重编码并显示进度。
+  - 实施结果（三代理并行，文件边界无重叠、无越界改动）：
+    - **音频设备 + 鼠标效果**：`devices.rs` 用 `IMMDeviceEnumerator` 枚举活动端点、读 `PKEY_Device_FriendlyName`（显式处理 `VT_LPWSTR`/`VT_BSTR`），默认置顶、按名排序、按 ID 去重、空名回退「未命名设备」，COM 容忍 `RPC_E_CHANGED_MODE`；`audio.rs` 的 `AudioCapturer::start(&AudioSelection)` 按设备 ID `GetDevice`，失败 `warn!` 并回落默认；`mp4.rs` 的 `create` 改收 `&AudioSelection`；录制栏 10→11 按钮（新增「设备」，原「鼠标高亮」改「鼠标效果」），设备弹层分组 + 默认项 + 最多 8 行滚动、打开时重新枚举并归一化失效 ID，效果弹层三开关；HUD 新增轨迹（≥16ms 采样、500ms 寿命、128 点上限、选区外与工具栏区域不记录、渐隐折线 4px→1px、位于光标环与波纹之下），点击强化开关生效；录制栏按选区所在显示器宽度二分收窄，HUD 保持原始 DPI。
+    - **录屏热键**：`HOTKEY_RECORD_ID=7`、默认 `Ctrl+Shift+R`；启动与配置变更时重绑；设置页新增「屏幕录制」行（空配置显示默认标签），参与冲突检测；`WM_HOTKEY` 在录制中或已有蒙层时忽略，否则以主线程待生效标记让新建会话进入录屏热键模式，松手直接返回 `RecordScreen`；蒙层创建失败撤销标记。
+    - **预览 + 剪辑**：`playback.rs` 后台 MTA 解码线程 + WASAPI 渲染线程，视频队列 8 帧（满则丢帧不阻塞）、音频队列 1 秒；有音频时以 WASAPI 播放位置为主时钟，无音频/失败降级 QPC；seek 用序号握手等待（5s 超时），loop 约 100ms 粒度；实测发现 `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING` 与 `..._ADVANCED_VIDEO_PROCESSING` 同时设置会让 `MFCreateSourceReaderFromURL` 返回 0x80070057，已实现「组合→高级→普通→空」回退链，并先用 `std::path::absolute` 规范化路径（含 `..` 时原会 E_INVALIDARG）；`trim.rs` 复用同一解码配置，RGB32→BGRA→`bgra_to_nv12`→H.264 + PCM→AAC，帧时长取源 PTS 差、末帧截断到出点，写 `.part.mp4` 再 rename，取消/失败清理半成品；结果窗 `record_result.rs` 后台打开播放（10s 超时）、16ms 轮询贴帧、时间轴（拖动 seek 限频 60ms）、入/出点、保存剪辑（进度/取消）、GIF 与不可解码文件禁用剪辑，关闭时先取消并 join 导出线程再销毁窗口。
+  - 验证（主会话串行执行）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo test --workspace -- --list`、`cargo build --release` 全部退出 0；app **203 passed、1 ignored**，工作区 **326 passed、3 ignored，共 332 个测试定义**（较第 37 轮 +39）；含真实 Media Foundation/WASAPI 集成测试：`decodes_mp4_and_seek_produces_poster_frame`、`audio_clock_advances_while_playing`、`exports_trimmed_mp4_and_cancel_cleans_up`。
+  - 实测体积：release `target/release/pureshot.exe` 为 **2,167,296 字节**，SHA-256 `FE74AF3AAF7F2F084A65040A5461BA6EFD0E8314B57E42C48B7D62EBF8E09B8F`；较第 37 轮 2,055,168 增加 **112,128 字节（约 +109 KB）**，略高于估算上限 105 KB（剪辑与预览的 MF/WASAPI 管线代码量偏大），仍远低于 3 MB 评估线。未 commit／push／tag／Release。
+  - 已知边界：热插拔仅在打开设备弹层时重新枚举，录制中拔设备不中途切换；WASAPI 仍为共享模式；弹层滚轮依赖系统「悬停在非活动窗口上时滚动」设置；窄屏收窄下限 1.0（1× 下整栏约 580px）；预览只实测本仓库产出的 H.264/AAC，第三方编码可能不可解码并回落缩略图；点强化的波纹仍受「键鼠实时提示」总开关约束；seek 同步等待最长 5s（UI 可能短暂卡顿）；4K60 软解依赖跳帧。真实 GUI 交互（弹层外观、滚轮、真实设备录制、结果窗拖动与导出）尚未人工验收。
+  - 交付替换记录（用户选择「结束进程并替换」后执行）：替换前目标为第 37 轮 **2,055,168 字节**、SHA-256 `3C9C883EA3FFE709C0D7A774E2852A8F52997D930328E484ED82BDA4A546CA7E`，被 PID 48132 占用；旧文件备份至 `.temp/text-label/pureshot-pre-round39-3C9C883E.exe` 并核对哈希。结束进程后覆盖 `D:\Software_on\pureshot-dev-20261221-0.5.2-highlighter-7903BF2C.exe`，替换后目标与源文件同为 **2,167,296 字节**、SHA-256 `FE74AF3AAF7F2F084A65040A5461BA6EFD0E8314B57E42C48B7D62EBF8E09B8F`；未自动启动，未动目录内其他文件。
+  - 用户验收反馈（2026-12-22）：鼠标效果与录屏热键通过；音频设备入口要求改成与主工具栏一致的「声音按钮右侧下拉箭头」；预览窗口「卡得厉害、直接闪退、画面非常糊」。
+
+- [x] 第 40 轮：录屏验收问题修复（2026-12-22 自动门禁完成，待用户复测）
+  - 设备入口改为下拉箭头：`RecordBtn::Devices` 不再是独立按钮，`RecordBarLayout.buttons` 由 11 项回到 10 项，新增 `devices_chevron_rect`（声音按钮右侧 16×scale）；`hit_button` 在箭头区域返回 `Devices`，`button_rect(Devices)` 返回箭头矩形（弹层锚点随之移动）；箭头由 `draw_chevron_icon` 绘制，展开时朝上，选中了自定义设备时用强调色；删除原独立按钮图标 `draw_devices_icon`。交互与主工具栏「箭头/直线」下拉一致。
+  - 预览卡顿/糊/闪退的三个根因与修复（`pureshot-recorder/src/playback.rs`、`pureshot-app/src/record_result.rs`）：
+    1. **按原分辨率解码**：4K 录制单帧 33 MB，视频队列 8 帧 + DIB + 解码器缓冲，内存峰值可达数百 MB（分配失败即 abort，对应「直接闪退」），逐帧拷贝也拖垮 UI。修复：`open_reader` 新增 `max_width` 参数，预览固定按 `MAX_PREVIEW_WIDTH = 1280` 等比缩小解码（奇数宽高对齐偶数；解码器拒绝自定义尺寸时回落源尺寸），剪辑导出传 `None` 保持原分辨率；视频队列 `8 → 3`。
+    2. **定位阻塞 UI**：`seek()` 会同步等待解码线程完成（最长 5 s），拖动时间轴每秒触发数十次即卡死。修复：新增非阻塞 `request_seek()`，UI 全部改走它并由定时器轮询位置；同步 `seek()` 保留给剪辑与测试。
+    3. **GDI 拉伸模式发糊**：DC 默认 `BLACKONWHITE` 均值压缩，放大时既糊又慢。修复：放大/等比用 `COLORONCOLOR`（最近邻，锐利），缩小用 `HALFTONE`（保留细节）。
+  - 新增测试：`preview_decode_caps_width_to_1280`（1600 宽视频经真实 MF 解码后宽度为 1280、宽高均为偶数，本机实测命中缩放路径）；`decodes_mp4_and_seek_produces_poster_frame` 增加 `request_seek` 断言（50 ms 内返回且位置立即回填 200 ms）；`record_bar_exposes_ten_buttons_plus_audio_device_chevron`（验证箭头紧跟声音按钮、箭头中心命中设备选择、箭头宽 16）。
+  - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo test --workspace -- --list`、`cargo build --release` 全部退出 0；app **203 passed、1 ignored**，工作区 **329 passed、3 ignored，共 333 个测试定义**；release **2,166,784 字节**（比第 39 轮少 512 字节），SHA-256 `00A8A148046F5DC8CD002BA6F718786B14D22285E0D26E334002634A1299404A`。未 commit／push／tag／Release。
+  - 证据边界：缩放与定位改动由真实 Media Foundation 集成测试覆盖；GDI 拉伸模式属于呈现层，自动化测试不覆盖，仍需用户实机确认清晰度与流畅度；仍未做「录制→预览→拖动→导出」的完整人工走查。
+  - 交付替换记录（用户选择「结束进程并替换」后执行）：替换前目标为第 39 轮 **2,167,296 字节**、SHA-256 `FE74AF3AAF7F2F084A65040A5461BA6EFD0E8314B57E42C48B7D62EBF8E09B8F`，被 PID 55176 占用；旧文件备份至 `.temp/text-label/pureshot-pre-round40-FE74AF3A.exe` 并核对哈希。结束进程后覆盖 `D:\Software_on\pureshot-dev-20261221-0.5.2-highlighter-7903BF2C.exe`，替换后目标与源文件同为 **2,166,784 字节**、SHA-256 `00A8A148046F5DC8CD002BA6F718786B14D22285E0D26E334002634A1299404A`；未自动启动，未动目录内其他文件。
+
+- [x] 第 41 轮：预览再次闪退与清晰度修复（2026-12-22 自动门禁完成，待用户复测）
+  - 用户复测反馈：预览窗口「又闪退了，而且预览区域还是比较糊」，并质疑是否无法处理。
+  - 诊断证据：
+    1. Windows 事件日志两次崩溃均为 `0xc0000409`（failfast 7 = `FATAL_APP_EXIT`，即 `abort`），分别发生在「saved MP4 recording」后约 11 秒与 20 秒，均在结果窗预览期间；`%APPDATA%\PureShot\error.log` 无 panic 记录（旧 release 为 `panic = "abort"`，且 GUI 无 stderr）。
+    2. 用真实崩溃产物 `PureShot_Record_2026-12-22_17-02-21.mp4` 跑 `playback_diagnostic_on_mp4`（open/play/3 秒解码/40 次拖动 seek/同步 seek/loop/drop）：duration 33816ms、first frame 1920x1044、decoded 46 frames、`after drag-seeks pos=32994`、`sync seek ok`、`loop phase done`，全程无 panic。解码线程与 seek 路径不是崩溃来源，崩溃在窗口侧；具体 panic 行本次未能定位（无日志可查）。改动完成后用同一文件复跑仍通过。
+  - 结构性根因与修复：
+    1. **`panic = "abort"` 让任何一处 panic 直接终止进程**：release 配置改为 `panic = "unwind"`（`Cargo.toml` 注释写明原因）；`record_result.rs` 的 `card_wnd_proc` 拆为外层 `catch_unwind` + 内层 `card_wnd_proc_inner`，panic 时记录并回落 `DefWindowProcW`，窗口不再随一处绘制缺陷退出。
+    2. **panic 无日志**：`logging.rs` 新增 `install_panic_hook()`，把线程名、`文件:行:列`、panic 消息追加到 `%APPDATA%\PureShot\error.log`（`[PANIC]` 行）并写 stderr；`main.rs` 在 `init_logging()` 后安装。下次若仍 panic，日志可直接定位。
+    3. **1280 固定解码导致二次放大发糊**：`PlaybackSession::open` 改为 `open(path, max_width: Option<u32>)`，预览按结果窗画面区**物理像素宽度**解码（`start_preview` 传 `stage_rect` 宽），`MAX_PREVIEW_WIDTH 1280 → 2560`、新增 `MIN_PREVIEW_WIDTH = 640` 夹取；`open_reader` 仅在源宽超过上限时等比缩小，否则保持源尺寸，贴图接近 1:1；剪辑导出仍传 `None` 保持原分辨率。
+    4. **GDI 状态残留**：`paint_stage` 用 `SaveDC`/`RestoreDC` 包裹 `SetStretchBltMode`，`HALFTONE` 时先 `SetBrushOrgEx(0,0)`；放大用 `COLORONCOLOR`（最近邻，锐利），缩小用 `HALFTONE`（保细节）。
+  - 接口与测试变化：`PlaybackSession::open(path, max_width: Option<u32>)`（`trim.rs` 走 `open_reader` 不受影响）；原 `preview_decode_caps_width_to_1280` 改为 `preview_decode_respects_width_cap`（默认 `None` 保持 1600 源宽；`Some(1024)` 缩到 1024 且宽高为偶数）；保留手动诊断测试 `playback_diagnostic_on_mp4`（`#[ignore]`，读 `PURESHOT_DIAG_MP4`）。
+  - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo test --workspace -- --list`、`cargo build --release` 全部退出 0；app **204 passed、1 ignored**，工作区 **331 passed、3 ignored，共 334 个测试定义**；release 体积与 panic 策略归因见下。
+  - 实测体积与归因：`cargo build --release --config 'profile.release.panic="abort"'` 实测 **2,170,880 字节**，标准配置（unwind）**2,924,544 字节**；即本轮代码净增约 4 KB，`panic = "unwind"` 的展开表带来 **+753,664 字节（约 +736 KB）**，合计较第 40 轮 +757,760 字节。仍低于 3 MB 评估线，但余量收窄到约 75 KB，后续新增依赖或功能需先核算体积。SHA-256 `8F844820CC3E8E1112A63F3C8884CB1887BE486C0F85F9FDA8AD07EAD4FC8425`。未 commit／push／tag／Release。
+  - 证据边界：GDI 呈现清晰度与真实交互流畅度自动化测试不覆盖，需用户实机复测；窗口侧 panic 的具体行待 `error.log` 复现定位，本轮只保证「不再闪退」与「可定位」；`panic = "unwind"` 的代价是展开表增大，体积变化如实记录。
+  - 过程事故：体积实验脚本误用 Windows PowerShell 5.1 的 `Set-Content`（默认 ANSI 编码）写坏 `Cargo.toml` 中文注释，已 `git checkout -- Cargo.toml` 恢复并重新应用本轮改动，最终文件为合法 UTF-8；后续同类实验改用 `cargo --config` 覆盖或 pwsh 7 显式 UTF-8。
+  - 交付替换记录（用户选择「结束进程并替换」后执行）：替换前目标为第 40 轮 **2,166,784 字节**、SHA-256 `00A8A148046F5DC8CD002BA6F718786B14D22285E0D26E334002634A1299404A`，被 PID 62164 占用；旧文件备份至 `.temp/text-label/pureshot-pre-round41-00A8A148.exe` 并核对哈希一致。结束进程后覆盖 `D:\Software_on\pureshot-dev-20261221-0.5.2-highlighter-7903BF2C.exe`，替换后目标与源文件同为 **2,924,544 字节**、SHA-256 `8F844820CC3E8E1112A63F3C8884CB1887BE486C0F85F9FDA8AD07EAD4FC8425`；未自动启动，未动目录内其他文件。
+
+- [x] 第 42 轮：预览清晰度修复（2026-12-22 自动门禁完成，待用户复测）
+  - 用户复测反馈：「不闪退了，但是预览还是好糊」。闪退兜底生效，只剩清晰度问题。
+  - 诊断证据：
+    1. 码率估算：`PureShot_Record_2026-12-22_17-02-21.mp4` 15.9 MB / 33.8 秒 ≈ **3.9 Mbps**（目标 12 Mbps 未达到，但静态 IDE 画面下编码内容本身不糊）。
+    2. 用 `playback_dump_frames_to_png`（新增 `#[ignore]` 诊断测试）把 10 秒处解码帧按原尺寸导出 PNG：**源视频实际为 3840×2088（4K）**，解码帧文字、表格全部锐利——判定源编码无问题。第 41 轮看到的 1920/2560 都是上限缩放后的采样结果。
+    3. 对比实验 `preview_sharpness_compare`（新增 `#[ignore]`，同一帧五种路径导出 PNG 到 `.temp/frames/`）：MF 预缩到 1128 宽最糊（= 第 41 轮产品行为，正是用户所见）；GDI HALFTONE 缩小居中仍虚；**自写面积平均（box filter）缩小最清晰**；MF 缩到 2560 再 box 与 4K 全解码再 box 肉眼几乎无差；1920 再 box 开始变软。
+  - 根因：第 40/41 轮把「按窗口宽度解码」当作省内存手段，但 MF 视频处理器把 3840 缩到窗口宽（约 0.3×）时的重采样质量差，文字被糊掉；糊在解码缩放，不在编码、不在 GDI 1:1 贴图。
+  - 修复：
+    1. `playback.rs`：`MAX_PREVIEW_WIDTH` 定为 **2560**（4K 源先由 MF 缩到 2560；不再按窗口宽度预缩），`PlaybackSession::open(path, None)` 即使用该上限；`Some(w)` 仍可显式指定更小宽度（保留能力）。
+    2. `record_result.rs`：`start_preview` 改为 `PlaybackSession::open(&path, None)`；`paint_stage` 在目标尺寸小于解码帧时走 `resample_bgra`（面积平均缩小）+ `blit_bgra`，结果按「帧序号 + 目标尺寸」缓存（`StageCache`），同帧不重算；放大或 1:1 时仍走 GDI `COLORONCOLOR` 最近邻（CPU 低）。
+    3. 删除第 41 轮为「按窗口预缩」服务的 HALFTONE/SaveDC 包裹逻辑（放大路径改用 `COLORONCOLOR` 并保留 `SaveDC`/`RestoreDC`），`CardState` 新增 `frame_seq` / `stage_cache`。
+  - 性能实测（release `opt-level="z"`，测试内计时）：box 缩小 3840×2088→1128×613 为 19.6 ms；**2560×1392→1128×613 为 12.8 ms**，30fps 预算内；解码内存从 4K 的 96 MB（3 帧队列）降到 43 MB。缓存命中时（暂停、重绘）零重算。
+  - 新增测试：`playback_dump_frames_to_png`（`#[ignore]`，按 `PURESHOT_DIAG_MP4` 导出指定时刻 PNG）、`preview_sharpness_compare`（`#[ignore]`，五种缩放路径对比 PNG）；`preview_decode_respects_width_cap` 语义更新（`None` 使用 2560 上限、`Some(1024)` 仍等比缩到 1024）；recorder 增加 `png` dev-dependency。**测试定义 334 → 336**。
+  - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo test --workspace -- --list`、`cargo build --release` 全部退出 0；app **204 passed、2 ignored**，工作区 **332 passed、4 ignored**；release **2,926,080 字节**，SHA-256 `122AB5728E03712FBEB3E83CC15C30C533E47D049D5C2792E9D3F213346AF9B5`（较第 41 轮 +1,536 字节）。未 commit／push／tag／Release。
+  - 证据边界：清晰度对比是真实 4K 录屏的解码帧 PNG（人工目视），已覆盖「源帧清晰 / 各缩放路径差异」；但 `paint_stage` 的最终屏幕呈现仍需用户实机确认。播放流畅度只按代码路径与单帧耗时估算，未做真实 30fps 连续播放的帧率测量。
+  - 交付替换记录（用户选择「结束进程并替换」后执行）：替换前目标为第 41 轮 **2,924,544 字节**、SHA-256 `8F844820CC3E8E1112A63F3C8884CB1887BE486C0F85F9FDA8AD07EAD4FC8425`，被 PID 36356 占用；旧文件备份至 `.temp/text-label/pureshot-pre-round42-8F844820.exe` 并核对哈希一致。结束进程后覆盖 `D:\Software_on\pureshot-dev-20261221-0.5.2-highlighter-7903BF2C.exe`，替换后目标与源文件同为 **2,926,080 字节**、SHA-256 `122AB5728E03712FBEB3E83CC15C30C533E47D049D5C2792E9D3F213346AF9B5`；未自动启动，未动目录内其他文件。
+
+- [x] 第 43 轮：预览闪屏修复与清晰度二次修复（2026-12-23 自动门禁完成，待用户复测）
+  - 用户复测反馈：「清晰度好了一些，但还是有些糊」「预览播放的时候存在闪屏状态，影响比较大」。
+  - 闪屏根因（第 42 轮引入）：缩小路径在窗口 DC 上分多笔绘制——先 `fill_rect_gdi` 铺背景，再 `blit_bgra`（每次新建 memDC + CreateDIBSection + memcpy + BitBlt）。GDI 对窗口的绘制不是原子批处理，DWM 可能合成到「背景已擦、图像未贴」的中间态；第 42 轮之前的放大/1:1 路径是单笔 `StretchDIBits`，所以旧版不闪。
+  - 闪屏修复（`record_result.rs`）：`StageCache` 改为**持久离屏 DIB**（尺寸 = 画面区物理尺寸；背景色只在建缓冲时铺一次），每帧把重采样结果直接写进 DIB，窗口 DC 上只做一次 `StretchDIBits`。所有路径（面积平均 / GDI HALFTONE / 恒等拷贝）都先合成进缓存再贴图。
+  - 清晰度根因：结果窗可被拉到 4K 宽（用户截图即接近全屏），而解码上限固定 2560 → 放大 1.5× 发糊。修复：解码宽度改为**画面区物理宽度 × 1.5 超采样**（夹 640–3840），窗口变大 350ms 防抖（`TIMER_PREVIEW_RESIZE`）后**异步重开**预览（`maybe_reopen_preview`，解宽度不足时保留位置与播放状态重新打开）；`adopt_preview_result` 通过 `reopen_restore` 恢复位置/入出点/播放状态。
+  - 缩放分档（`use_gdi_stretch`，阈值 ratio ≥ 0.85）：接近 1:1 时面积平均的输出像素与源几乎一样多、CPU 太贵而视觉差异极小，改用 GDI HALFTONE 单笔画进离屏 DIB（全屏 3840→3800 走此路径）；明显缩小仍走自写面积平均（行优先 + 定点倒数乘法替代运行时除法，`resample_box_into` + `StageTarget`）。
+  - 尝试并否决的两条路（有实测依据）：
+    1. **两阶段 box（先水平再垂直）**：输出中间像素 2.36M 是单遍的 3.4 倍，4K→1128 实测 47ms（单遍 12.8–16.3ms），弃用。
+    2. **给 `pureshot-app` 单独 `opt-level = 3`**：实测反而更慢（4K→1128 33.7ms）且 release 体积 3,597,824 字节（超 3MB 线），已回退，profile 保持 `"z"`。
+  - 性能实测（release，`resample_timing_probe`）：3840×2088 → 1128×613 为 16.3ms、→1660×900 为 19.0ms、→1920×1044 为 22.4ms；产品路径中默认窗口解码 2538（比 4K 少 34% 读取）约 12–13ms/帧，30fps 预算内；全屏走 GDI 仅 2–3ms。
+  - 新增测试：`preview_target_width_scales_with_stage`（640 下限 / 1692→2538 / 3800→3840）、`near_one_to_one_scaling_uses_gdi_path`（全屏走 GDI、默认窗口走面积平均、放大、空尺寸）、`resample_box_averages_covered_source_pixels`、`resample_box_writes_only_inside_rect_with_stride`、`resample_box_identity_copy_preserves_pixels`；诊断对照新增 `cmp-near-box.png` / `cmp-near-gdi.png`（3300 宽，ratio≈0.86，GDI 目视清晰可用）。
+  - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo test --workspace -- --list`、`cargo build --release` 全部退出 0；app **209 passed、3 ignored**，工作区 **336 passed、6 ignored，共 342 个测试定义**；release **2,928,640 字节**（较第 42 轮 +2,560），SHA-256 `1817BED53F0B0EBCB1CE49A34D94918AB308D435C930E6E720DEF5632A4BAFD3`。未 commit／push／tag／Release。
+  - 证据边界：闪屏由「窗口 DC 多笔绘制」结构性消除（单笔贴图），但 DWM 合成行为无法自动化验证，需用户实机确认；面积平均清晰度用真实 4K 帧 PNG 对照过（cmp-box / cmp-near-gdi），最终屏幕观感仍需人工验收。窗口拉大后的重开有约 350ms 防抖延迟，期间时间轴显示「正在准备预览…」。
+  - 交付替换记录（用户选择「结束进程并替换」后执行）：替换前目标为第 42 轮 **2,926,080 字节**、SHA-256 `122AB5728E03712FBEB3E83CC15C30C533E47D049D5C2792E9D3F213346AF9B5`，被 PID 43280 占用；旧文件备份至 `.temp/text-label/pureshot-pre-round43-122AB572.exe` 并核对哈希一致。结束进程后覆盖 `D:\Software_on\pureshot-dev-20261221-0.5.2-highlighter-7903BF2C.exe`，替换后目标与源文件同为 **2,928,640 字节**、SHA-256 `1817BED53F0B0EBCB1CE49A34D94918AB308D435C930E6E720DEF5632A4BAFD3`；未自动启动，未动目录内其他文件。
+
+- [x] 第 44 轮：预览掉帧修复（2026-12-23 自动门禁完成，待用户复测）
+  - 用户复测反馈：「等了几秒钟后，清晰度很不错了。闪屏问题没有了。只是预览状态现在有点掉帧，卡卡的」——闪屏与清晰度目标达成，剩掉帧。
+  - 实测各环节成本（`preview_frame_cost_probe`，release）：
+    - **GDI HALFTONE 3840×2088 → 3800×2066：131.96 ms/帧**——全屏预览卡顿的直接原因；
+    - 32 MB Vec 分配 + 拷贝：约 20 ms/帧（解码线程侧）；
+    - 面积平均 4K→1660×900：16.7 ms/帧；
+    - 单笔贴图（memDC）：微秒级。
+  - 根因：第 43 轮「ratio ≥ 0.85 走 GDI HALFTONE」把用户的近全屏窗口推进了 GDI 路径，而 GDI 的 HALFTONE 是 CPU 抖动算法，4K 尺寸下极慢（当时只对比了静态图质量，没测耗时）。
+  - 修复思路：**让解码尺寸精确对齐显示尺寸**，呈现层做 1:1 拷贝（几毫秒），把缩放交给 MF 解码器（硬件路径）：
+    1. `playback.rs`：`Probe` / `PlaybackSession` 新增解码输出宽高 `frame_size()`（来自 `GetCurrentMediaType` 的实际输出尺寸）。
+    2. `desired_decode_width(stage, src_w, src_h)`：显示宽度 ≥ 2560 时按等比适配后的显示宽度精确解码；< 2560 时固定 2560 超采样（小窗口仍需超采样 + 面积平均，MF 大幅预缩会糊）。
+    3. `adopt_preview_result` 校准：实际解码尺寸与期望差 > 6px 且解码器接受了自定义尺寸（输出 ≈ 请求宽度）时，丢弃这次会话、按校准宽度异步重开（`reopen_restore` 保留位置与播放状态）；解码器回落到源尺寸时不反复重试。
+    4. `maybe_reopen_preview` 用同一校准逻辑（防抖 350ms 后，放大/缩小方向都会按需重开）。
+    5. 删除 GDI 0.85 分档（`use_gdi_stretch`）；GDI HALFTONE 只保留给真正的放大场景（stage > 3840 的超宽屏）。
+    6. `near_copy_into`：缩放比例 ≥ 99.5% 时逐像素最近邻（宽度相同时退化为整行 `copy_from_slice`），避免「差几个像素」也做全帧面积平均。
+  - 稳态每帧成本（估算）：全屏 3310×1800 解码 → 恒等行拷贝 24 MB（约 3 ms）+ copy_bgra（约 3 ms）+ 单笔贴图；默认窗口走 2560 超采样 + 面积平均（约 12 ms）。
+  - 测试：新增 `initial_and_desired_decode_widths`（首次 2560/3800；全屏 3800×1800 stage、3840×2088 源 → 3310；默认 1660 → 2560）、`near_copy_uses_nearest_neighbor_for_tiny_differences`（200→199 逐像素原值）；删除 `use_gdi_stretch` 及其测试；`resample_box_*` 三个测试继续覆盖面积平均与跨步/偏移。
+  - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo test --workspace -- --list`、`cargo build --release` 全部退出 0；app **209 passed、4 ignored**，工作区 **336 passed、7 ignored，共 343 个测试定义**；release **2,930,176 字节**（较第 43 轮 +1,536），SHA-256 `C9327D524226A0B04D8AA965A6C18400584601442163B18D22B4B0A2FEC9010E`。未 commit／push／tag／Release。
+  - 证据边界：GDI 132 ms 与各组件耗时是实测；1:1 路径的端到端流畅度（含 MF 解码线程、DWM 呈现）未做真实 30fps 测量，需用户实机确认。超宽屏（画面区 > 3840 宽）仍会走面积平均缩到大尺寸输出，可能偏慢，属已知限制。
+  - 交付替换记录（用户选择「结束进程并替换」后执行）：替换前目标为第 43 轮 **2,928,640 字节**、SHA-256 `1817BED53F0B0EBCB1CE49A34D94918AB308D435C930E6E720DEF5632A4BAFD3`，被 PID 58336 占用；旧文件备份至 `.temp/text-label/pureshot-pre-round44-1817BED5.exe` 并核对哈希一致。结束进程后覆盖 `D:\Software_on\pureshot-dev-20261221-0.5.2-highlighter-7903BF2C.exe`，替换后目标与源文件同为 **2,930,176 字节**、SHA-256 `C9327D524226A0B04D8AA965A6C18400584601442163B18D22B4B0A2FEC9010E`；未自动启动，未动目录内其他文件。
+
+- [x] 第 45 轮：预览播放卡顿根治（GPU 解码）与录制端帧率根因（2026-12-23 自动门禁完成，待用户复测）
+  - 用户复测反馈：「播放还是感觉有掉帧的情况，不顺畅」。
+  - 诊断（三层，全部实测）：
+    1. **解码吞吐**（`playback_decode_throughput_probe`，release）：2560 宽 19.3 fps、3312 宽 13.0 fps、3840 宽 12.0 fps——低于文件帧率即掉帧。
+    2. **格式矩阵**（`playback_format_matrix_probe`）：NV12 原生 **96–106 fps**、RGB32 原生 32.7 fps、RGB32+自定义缩放 23.6 fps——判断慢在 MF 的 **CPU 视频处理器**（YUV→RGB32 + 缩放）。
+    3. **D3D 矩阵**（`playback_d3d_matrix_probe`）：带 MF D3D 设备管理器时 NV12 140/299 fps、**RGB32+自定义尺寸 167 fps**，且样本全部是 GPU 纹理（fmt=88 B8G8R8X8）。
+    4. **管线吞吐**（`gpu_pipeline_throughput_probe`）：GPU 路径 2560 宽 **103.8 fps（8.5ms/帧）**、3312 宽 **59.6 fps（14.4ms/帧）**。
+    5. **源文件真实帧率**：帧 PTS 间隔 51ms ≈ **19.6fps**（录制选的是 30FPS）——所谓「19.7fps」正是文件帧率，管线有余量。
+  - 修复（`pureshot-recorder`）：
+    1. 新增 `src/gpu.rs`（`D3dReader`）：D3D11 硬件设备（BGRA+VIDEO_SUPPORT）+ `MFCreateDXGIDeviceManager` + `ID3D10Multithread::SetMultithreadProtected(TRUE)`（**必需**：不开启时 release 构建 Map 与解码并发直接 access violation）+ staging 纹理读回（复用、按尺寸重建）。
+    2. `open_reader` 改为「GPU 优先、CPU 回退」：`open_reader_impl(url, max_width, Option<D3dReader>)`；GPU 模式挂 `MF_SOURCE_READER_D3D_MANAGER` + ADVANCED_VIDEO_PROCESSING；任何一步失败 warn 后回退原 CPU 链路（预览不因 GPU 不可用而失效）。
+    3. `read_video_frame` 增加 GPU 分支：样本是 D3D 纹理时经 `read_bgra` 读回（BGRA、尺寸取自纹理）；读回失败回退 CPU 拷贝。
+    4. `ReaderBundle.gpu: Option<Mutex<D3dReader>>`；Cargo 增加 `Win32_Graphics_Direct3D{,10,11}`、`Win32_Graphics_Dxgi{,_Common}` 特性。
+  - 修复（结果窗 `record_result.rs`，**第 41 轮起的隐藏 panic**）：日志中每次结果窗都出现 `[PANIC] RefCell already mutably borrowed`。根因：`finish_scrub` 在持有 `ACTIVE_CARD.borrow_mut()` 时调用 `ReleaseCapture()`，Windows 同步重入窗口过程触发 `WM_CAPTURECHANGED` → 再次 `borrow()` 崩溃（被 catch_unwind 兜住所以只表现为某些操作失灵）。修复：`ReleaseCapture`/`SetCapture` 全部移到借用结束后调用。
+  - 修复（录制端，`pureshot-capture/src/dxgi_region.rs`）：`AcquireNextFrame(0)` 零超时在采集节拍与 DWM 呈现相位错位时大量空转（`stale`），实测录制只有 11.8–25fps（日志 `frames=212/18s`）。改为 `AcquireNextFrame(15ms)` 短超时；`capture loop stopped` 统计日志从 `info!` 提升为 `warn!`（release 只编译 warn/error，之前无法诊断 sent/dropped/stale）。
+  - 实测否决：
+    1. 每帧新建 staging / 不缓存：无必要（复用正确）。
+    2. `ID3D11Texture2D::from_raw` + Drop Release：会干扰解码器帧池引用，改为 `ManuallyDrop` 借用语义（sample 存活期间纹理有效）。
+    3. 编码链基准（`encode_throughput_probe_4k`）：4K 90 帧 55.3 fps（18.1ms/帧），**不是**录制瓶颈；瓶颈在采集节拍。
+  - 新增探针/测试（均 `#[ignore]`）：`playback_decode_throughput_probe`、`playback_format_matrix_probe`、`playback_d3d_matrix_probe`、`gpu_pipeline_throughput_probe`、`gpu_readback_smoke`、`encode_throughput_probe_4k`。**测试定义 343 → 349**。
+  - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo test --workspace -- --list`、`cargo build --release` 全部退出 0；app **209 passed、4 ignored**，recorder **22 passed、8 ignored**，工作区 **336 passed、13 ignored，共 349 个测试定义**；release **2,934,784 字节**（较第 44 轮 +4,608），SHA-256 `DB3C8C9C142A08A457979BD74A598B1CA445F6DECF9ACAE2BEE07D2D3BB46D4F`。未 commit／push／tag／Release。
+  - 证据边界：GPU 读回与吞吐为 release 实测；`AcquireNextFrame` 短超时的录制帧率提升需用户实机录制确认（本机无 GUI 自动化授权）；录制「11.8fps 时隐时现」是否完全由零超时导致，仍需实测 sent/dropped/stale 数据验证；GPU 不可用（无显卡/RDP）时自动回退 CPU 路径，性能回到第 44 轮水平。
+  - 交付替换记录（用户选择「结束进程并替换」后执行）：替换前目标为第 44 轮 **2,930,176 字节**、SHA-256 `C9327D524226A0B04D8AA965A6C18400584601442163B18D22B4B0A2FEC9010E`，被 PID 34796 占用；旧文件备份至 `.temp/text-label/pureshot-pre-round45-C9327D52.exe` 并核对哈希一致。结束进程后覆盖 `D:\Software_on\pureshot-dev-20261221-0.5.2-highlighter-7903BF2C.exe`，替换后目标与源文件同为 **2,934,784 字节**、SHA-256 `DB3C8C9C142A08A457979BD74A598B1CA445F6DECF9ACAE2BEE07D2D3BB46D4F`；未自动启动，未动目录内其他文件。
+  - 用户复测（2026-12-23）：「感觉好了很多」。实测当次产物 `PureShot_Record_2026-12-23_11-12-54.mp4`：3840×2088、19.9s、846 帧、**41.1 fps**（目标 60FPS）、帧间隔 p50=p95=24ms、无长空洞；录制日志 `sent=846 dropped=15 stale=261`；结果窗无 PANIC（RefCell 修复生效）。对比修复前 18s/212 帧（11.8fps）：帧率提升 3.5×、时间轴均匀。剩余 60fps 差距在采集循环单轮耗时（DXGI 等待 15ms + 32MB 回读 > 16.7ms 预算），需双缓冲异步回读，风险高，用户同意「可以先这样」。
+
+- [x] 第 46 轮：结果窗交互修复（2026-12-23 自动门禁完成，待用户复测）
+  - 用户反馈三项：
+    1. 设置入点后，时间轴应从入点开始显示蓝色；
+    2. 导出时时间轴中央「正在导出 N%」与轨道重叠；
+    3. 结果窗强制置顶，切换其他应用仍盖在最上层。
+  - 修复（`crates/pureshot-app/src/record_result.rs`）：
+    1. **时间轴蓝色语义改为剪辑区间**：原来把「0→播放头」（播放进度）染蓝，设了入点后蓝区仍从 0 开始，与剪辑语义不符。改为「入点→出点」区间用 ACCENT 填充（导出时底色 ACCENT_SOFT +「已处理进度」ACCENT 叠加）；播放位置只由播放头圆点表达。
+    2. **去掉导出中的中央提示**：导出进度已由轨道进度、左侧百分比、底部操作条三处表达，中央再放一行会与轨道垂直重叠；同时把轨道底色的绘制移入 `preview_ok` 分支，无预览状态（准备中/GIF/无法预览）只显示居中提示、不再画空轨道。
+    3. **移除 `WS_EX_TOPMOST`**：窗口创建改用 `WINDOW_EX_STYLE::default()`，保留创建时一次 `SetForegroundWindow` 激活；切换其他应用后可被正常遮挡。
+  - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo test --workspace -- --list`、`cargo build --release` 全部退出 0；工作区 **336 passed、14 ignored，共 350 个测试定义**（+1：`source_frame_stats_probe` 源帧率探针）；release **2,934,784 字节**（与第 45 轮同体积），SHA-256 `280FDAFB54C1DCFAE05C158312E2547C6E658A59EBA20BB3DFCD7F9F3C123499`。未 commit／push／tag／Release。
+  - 证据边界：三项均为呈现/窗口行为，自动化测试不覆盖，需用户实机确认。
+  - 交付替换记录（用户选择「结束进程并替换」后执行）：替换前目标为第 45 轮 **2,934,784 字节**、SHA-256 `DB3C8C9C142A08A457979BD74A598B1CA445F6DECF9ACAE2BEE07D2D3BB46D4F`，被 PID 31480 占用；旧文件备份至 `.temp/text-label/pureshot-pre-round46-DB3C8C9C.exe` 并核对哈希一致。结束进程后覆盖 `D:\Software_on\pureshot-dev-20261221-0.5.2-highlighter-7903BF2C.exe`，替换后目标与源文件同为 **2,934,784 字节**、SHA-256 `280FDAFB54C1DCFAE05C158312E2547C6E658A59EBA20BB3DFCD7F9F3C123499`；未自动启动，未动目录内其他文件。
+
+- [x] 第 47 轮：键盘快捷键与剪辑按钮层级（2026-12-23 自动门禁完成，待用户复测）
+  - 用户反馈两项：
+    1. 预览需要键盘快捷键：空格 播放/暂停、左右键 前进后退；
+    2. 「恢复全长 / 设为入点 / 设为出点」与主操作按钮同排同样式，层级混乱，应移到进度条下方用次级交互。
+  - 键盘快捷键（`WM_KEYDOWN`，仅结果窗聚焦时生效，不装全局钩子）：
+    - 空格：播放 / 暂停（只响应首次按下，忽略自动重复）；
+    - ← / →：跳转 ±5 秒（`KEY_SEEK_STEP_MS`，允许按住连续跳）；
+    - I / O：以当前位置设入点 / 出点（与次级按钮等价，便于按钮移走后仍可快捷操作）；
+    - Esc 关闭保持不变。无预览时空格不触发「用系统播放器打开」，避免误操作。
+  - 按钮层级重构：
+    - `TIMELINE_H` 42 → 70（逻辑），上 38px 为轨道行（轨道、时间文字、提示），下 32px 为次级剪辑按钮行；
+    - 三个按钮从底部操作条移到时间轴下半部分，改为**文字链接样式**（无边框无填充，hover 只显示浅色圆角底，禁用态变灰），与主操作条（播放圆钮 / 保存剪辑 / 打开文件夹 / 复制到剪贴板）形成清晰层级；
+    - 删除 `in_point_rect` / `out_point_rect` / `reset_range_rect`，新增 `timeline_action_rect_for(scale, index)`；`hit_test` 优先判断时间轴区域按钮；`track_hit_rect` 仍是轨道行客户区坐标，不与按钮行重叠；
+    - 按钮行右侧显示快捷键提示「空格 播放 · ←→ 5 秒 · I/O 入出点」，提升发现性；窗口过窄时提示会被按钮行右边界挤开（LeftEllipsis 截断）；
+    - 抽 `apply_range_action` 供鼠标与键盘共用，删除 `handle_click` 内联的三段逻辑。
+  - 新增测试：`timeline_action_buttons_sit_below_track_row`（三按钮完全位于轨道行下方、彼此不重叠、保持 ≥60×20 可点击尺寸、不超出时间轴）。**测试定义 350 → 351**。
+  - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo test --workspace -- --list`、`cargo build --release` 全部退出 0；app **210 passed、4 ignored**，工作区 **337 passed、14 ignored**；release **2,936,320 字节**（较第 46 轮 +1,536），SHA-256 `8D5EFB8136F9DBBFE5814A9A1220C91B279825E21001F594C8B165C76969B579`。未 commit／push／tag／Release。
+  - 证据边界：键盘响应与按钮外观属窗口交互，自动化仅覆盖按钮几何；快捷键需用户实机确认（焦点在结果窗时生效）。时间轴加高 28 逻辑像素后画面区相应变矮（窗口总高不变）。
+  - 交付替换记录（用户选择「结束进程并替换」后执行）：替换前目标为第 46 轮 **2,934,784 字节**、SHA-256 `280FDAFB54C1DCFAE05C158312E2547C6E658A59EBA20BB3DFCD7F9F3C123499`，被 PID 56280 占用；旧文件备份至 `.temp/text-label/pureshot-pre-round47-280FDAFB.exe` 并核对哈希一致。结束进程后覆盖 `D:\Software_on\pureshot-dev-20261221-0.5.2-highlighter-7903BF2C.exe`，替换后目标与源文件同为 **2,936,320 字节**、SHA-256 `8D5EFB8136F9DBBFE5814A9A1220C91B279825E21001F594C8B165C76969B579`；未自动启动，未动目录内其他文件。
+  - 用户复测（2026-12-23）：快捷键「生效了」；但次级按钮「太丑了，看起来就很随意」——三个文字链接散在轨道行左侧，缺少结构感。
+
+- [x] 第 48 轮：次级剪辑按钮改为分段控件（2026-12-23 自动门禁完成，待用户复测）
+  - 用户反馈：第 47 轮的三个文字链接「太丑了，看起来就很随意」。
+  - 修复（`crates/pureshot-app/src/record_result.rs`）：
+    1. 三个按钮合并为一个**分段控件**：`timeline_action_group_rect` 给出整组外框（3×102×26 逻辑像素），三段等宽首尾相接，组内两条内缩分隔线；段间无间隙，视觉上是一组剪辑工具而不是散落按钮。
+    2. 每段加**自绘小图标**（12×12 逻辑，扫描线填充，随 DPI 放大）：恢复全长 = 水平双向箭头、设为入点 = `[`、设为出点 = `]`；图标 + 文字左对齐排布（12px 内边距 + 12px 图标 + 6px 间距）。
+    3. 悬停：段内浅色圆角底（圆角跟随外框）、图标与文字转白；禁用：图标与文字同时变灰。
+    4. 快捷键提示颜色从 `TOOLBAR_ICON_DISABLED` 提升到可读级别，位置保持在按钮组右侧、不与其重叠（窄窗口时按按钮组右边界挤压）。
+  - 新增测试：`timeline_action_buttons_sit_below_track_row` 更新为分段控件语义（三段共享同一行、首尾相接、与外框两端对齐）；新增 `#[ignore]` 视觉检查 `timeline_range_group_preview_png`（离屏画出外框、分隔线与三个图标，导出 1×/3× PNG 到 `.temp/frames/`，已人工确认图标成形为 ↔ [ ]）。**测试定义 351 → 352**。
+  - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo test --workspace -- --list`、`cargo build --release` 全部退出 0；app **210 passed、5 ignored**，工作区 **337 passed、15 ignored**；release **2,937,856 字节**（较第 47 轮 +1,536），SHA-256 `AE471DBA50F44CE5D637E74345DABC75ABFE4025192F1DF29461EF8E5D517219`。未 commit／push／tag／Release。
+  - 证据边界：图标与控件外观用离屏 PNG 人工确认；真实界面下的文字排布、hover 与禁用态仍需用户实机查看。
+  - 交付替换记录（用户选择「结束进程并替换」后执行）：替换前目标为第 47 轮 **2,936,320 字节**、SHA-256 `8D5EFB8136F9DBBFE5814A9A1220C91B279825E21001F594C8B165C76969B579`，被 PID 56796 占用；旧文件备份至 `.temp/text-label/pureshot-pre-round48-8D5EFB81.exe` 并核对哈希一致。结束进程后覆盖 `D:\Software_on\pureshot-dev-20261221-0.5.2-highlighter-7903BF2C.exe`，替换后目标与源文件同为 **2,937,856 字节**、SHA-256 `AE471DBA50F44CE5D637E74345DABC75ABFE4025192F1DF29461EF8E5D517219`；未自动启动，未动目录内其他文件。
+
+- [x] 第 49 轮：剪辑导出提速（NV12 直通 + 解码/编码双线程流水）（2026-12-23 自动门禁完成，待用户复测）
+  - 用户反馈：第 48 轮界面「看着还可以」，但「保存剪辑，感觉导出的有点慢」。
+  - 原管线与实测：`open_reader(None)` 解码 RGB32（4K 读回 ~20ms）→ `bgra_to_nv12`（~10ms）→ SinkWriter H.264 硬件编码（~9ms）全串行，约 25fps，50 秒视频导出约 96 秒。
+  - 阶段一（NV12 直通，`playback.rs` + `trim.rs`）：新增 `ReaderOutput{Bgra,Nv12}` 与 `open_reader_with(path,max_width,output)`；NV12 模式跳过 GPU 读回链，直接请求解码器原生 NV12（宽高偶数才尝试），被拒时 `warn!` 并回退 RGB32。新增 `ClipPixels{Bgra,Nv12}`、`ClipFrame`、`read_clip_frame`：NV12 时从锁定的 MF buffer 逐行收缩 stride 拷贝为紧密 `w*h*3/2`；源 stride 等于宽度时无多余拷贝。`ClipWriter::write_video` 按像素类型分派：NV12 校验尺寸后直接写编码器，BGRA 保留 `bgra_to_nv12` 回退。实测该文件 stride=3840=宽度，NV12 生效。
+  - 阶段一实测（release，10 秒片段）：300 帧解码 5.51s（54.5fps / 18.4ms）、300 帧编码 2.82s（106.5fps / 9.4ms）；`export_throughput_probe` 10 秒片段 14.12s（0.7x 实时），瓶颈为两者串行相加。
+  - 阶段二（双线程流水，`trim.rs`）：`export_trim_inner` 在调用线程（MTA）创建 writer 后，把 reader 与解码循环整体交给 `trim-decode` 线程（`sync_channel(2)` 有界队列，约 25MB 峰值），编码线程只负责 `WriteSample`/`write_audio` 与进度回调；`ClipWork{Video,Audio,Failed}` 保持原有音视频交错顺序与 PTS/时长裁剪逻辑（`decode_clip_work` 从原循环原样迁移，含「无有效帧」错误）。COM 接口未实现 `Send`，用 `DecoderBundle` newtype + `unsafe impl Send` 表达「MTA 下同一时刻单线程独占」约定，并注释安全前提；调用线程为 STA 时（`CoInitializeEx(MTA)` 失败）退化为同线程串行路径。取消：进度回调返回 false → 编码侧返回 Interrupted → 丢弃接收端 → 解码线程 send 失败退出 → join；解码错误经 `ClipWork::Failed` 回传；线程 panic 映射为错误。
+  - 阶段二实测（release，同一 10 秒片段）：导出 8.57s（1.2x）与 7.63s（1.3x，磁盘缓存暖机后），输出经 `probe_duration_ms` 复读为 10017ms；50 秒视频预计约 38–42 秒（原约 96 秒，整体约 2.3–2.5 倍）。
+  - 新增探针（均 `#[ignore]`）：`export_throughput_probe`（导出前 10 秒并复读时长）、`export_stage_cost_probe`（分别测 NV12 解码与重编码帧率，定位瓶颈）。`ReaderOutput` 增加 `Debug` 派生供探针打印。**测试定义 352 → 354**。
+  - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo test --workspace -- --list`、`cargo build --release` 全部退出 0；app **210 passed、5 ignored**，工作区 **337 passed、17 ignored，共 354 个测试定义**；release **2,969,600 字节**（较第 48 轮 +31,744，NV12 直通与线程流水），SHA-256 `1D9284E52352C5B69AF20BD2E3B5C04D57CC3AD79C7FA65D44DE31F0B2E6D4B3`，仍低于 3 MB。未 commit／push／tag／Release。
+  - 证据边界：速度数据来自本机该 4K 录屏文件的 release 探针与 `probe_duration_ms` 复读；真实界面导出（进度条节奏、取消、失败提示）仍需用户复测。NV12 直通只在源尺寸偶数且解码器接受时生效，否则自动回退旧管线（速度回落到本轮之前）。剩余瓶颈为软件解码约 18ms/帧，GPU NV12 解码与真正的零拷贝直通未实施。
+  - 交付替换记录（用户选择「结束进程并替换」后执行）：替换前目标为第 48 轮 **2,937,856 字节**、SHA-256 `AE471DBA50F44CE5D637E74345DABC75ABFE4025192F1DF29461EF8E5D517219`，被 PID 25388 占用；旧文件备份至 `.temp/text-label/pureshot-pre-round49-AE471DBA.exe` 并核对哈希一致。结束进程后覆盖 `D:\Software_on\pureshot-dev-20261221-0.5.2-highlighter-7903BF2C.exe`，替换后目标与源文件同为 **2,969,600 字节**、SHA-256 `1D9284E52352C5B69AF20BD2E3B5C04D57CC3AD79C7FA65D44DE31F0B2E6D4B3`；未自动启动，未动目录内其他文件。
+
+- [x] 第 50 轮：导出尾部卡顿／「越往后越慢」根因修复（音频交错落后）（2026-12-23 自动门禁完成，待用户复测）
+  - 用户反馈：第 49 轮交付后感觉「越往后导出越慢」，询问是否与电脑性能有关。
+  - 复现：对用户新录的 30 秒 4K 文件（`PureShot_Record_2026-12-23_12-59-32.mp4`，3840×2088、31.8fps）导出前 8 秒，进度到 6 秒只用了约 4 秒，随后尾部停住，总耗时 38.7 秒；导出完整 27 秒时进程内存涨到 2 GB 以上且吞吐骤降。不是 CPU 降频或电脑性能问题。
+  - 临时诊断：给解码/写入路径加 `PURESHOT_DIAG_TRACE` 环境变量控制的逐项日志（定位后已删除），发现视频 PTS 6.5s 时音频 PTS 只有 4.5s——**音频时间戳逐渐落后视频约 2 秒**，`WriteSample(video)` 每帧阻塞约 1 秒。
+  - 根因：解码循环每帧只读一个音频样本。该文件音频样本约 21ms，视频帧约 31.4ms，音频时间戳每帧落后约 11ms，随时间累积到约 2 秒；MP4 SinkWriter 的交错器要等另一条流（默认约 1 秒队列节流）才接受视频写入，于是越往后越慢、尾部卡死，音频交错也可能被推迟。旧串行管线同样每帧只读一个音频样本，只是此前文件音视频时长更接近、滞后不足 1 秒没有触发节流。
+  - 修复（`crates/pureshot-recorder/src/trim.rs` 的 `decode_clip_work`）：新增 `video_clock_ms`／`audio_clock_ms`，每个循环把音频**连续读到追上当前视频时间戳**（或音频 EOS／越过出点）为止；视频 tick 不推进时钟，样本 PTS 推进。线程流水与 STA 串行两条路径共用该函数，同时生效。
+  - 实测（release）：同一 8 秒片段 38.7s → **7.4s（1.08x 实时）**；完整 27 秒文件 **16.0s／17.7s（1.5–1.7x 实时）**，每 2 秒窗口 1.2–2.4x 且无下行趋势，容器时长 26979ms 与源一致；无进程内存暴涨。
+  - 探针增强：`export_throughput_probe` 支持 `PURESHOT_DIAG_MS`（默认仍为 10 秒，按源时长截断），按每 2 秒输出区间打印实时倍率，并打印 finalize 耗时；无新增测试定义。
+  - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo test --workspace -- --list`、`cargo build --release` 全部退出 0；app **210 passed、5 ignored**，工作区 **337 passed、17 ignored，共 354 个测试定义**；release **2,970,112 字节**（较第 49 轮 +512），SHA-256 `C938BBC756AED61E5B990C92A87D99E25764C49AF731DAF34D713AD3A5BA93F0`，仍低于 3 MB。未 commit／push／tag／release。
+  - 证据边界：速度与卡顿结论来自本机两个 4K 录屏文件的 release 探针；音频样本帧率、流偏移不同的其他文件（如麦克风 16k 单声道转 48k 立体声）仍需实测。自动测试用样例视频无音轨，未覆盖音频交错回归；本轮证据为真实文件探针日志。
+  - 交付替换记录（用户选择「结束进程并替换」后执行）：替换前目标为第 49 轮 **2,969,600 字节**、SHA-256 `1D9284E52352C5B69AF20BD2E3B5C04D57CC3AD79C7FA65D44DE31F0B2E6D4B3`，被 PID 64044 占用；旧文件备份至 `.temp/text-label/pureshot-pre-round50-1D9284E5.exe` 并核对哈希一致。结束进程后首次覆盖因文件句柄未释放失败（目标未变），等待进程退出后重试成功；替换后目标与源文件同为 **2,970,112 字节**、SHA-256 `C938BBC756AED61E5B990C92A87D99E25764C49AF731DAF34D713AD3A5BA93F0`；未自动启动，未动目录内其他文件。
+  - 用户实机复测（2026-12-23）：重新导出后回复「这次好了，没问题了」，确认导出速度与尾部卡顿问题均已解决；第 49–50 轮导出优化验收通过。
+
 ### 5. 后续轮次记录模板
 
 ```markdown

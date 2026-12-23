@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.3"
+version = "0.5.4"
 edition = "2021"
 license = "MIT"
 
@@ -35,7 +35,9 @@ opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+# 保留 unwind：窗口过程在外层用 catch_unwind 兜底，单个绘制缺陷只记录日志并跳过本次绘制，
+# 不再整进程 abort（`panic = "abort"` 下任何一处 panic 都会直接闪退）。
+panic = "unwind"
 
 # 像素编解码与拼接热点保留最高速度优化，其余 UI/控制模块优先压减体积
 [profile.release.package.png]

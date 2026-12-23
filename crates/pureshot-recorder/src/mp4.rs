@@ -19,6 +19,7 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTME
 use crate::audio::{
     AudioCapturer, AudioSource, AUDIO_BITS_PER_SAMPLE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE,
 };
+use crate::AudioSelection;
 
 const H264_PROFILE_MAIN: u32 = 77;
 const HNS_PER_MS: i64 = 10_000;
@@ -191,7 +192,7 @@ impl Mp4Recorder {
         width: u32,
         height: u32,
         fps: u32,
-        audio_source: AudioSource,
+        audio: &AudioSelection,
     ) -> io::Result<Self> {
         let enc_w = (width & !1).max(2);
         let enc_h = (height & !1).max(2);
@@ -206,7 +207,7 @@ impl Mp4Recorder {
                 return Err(io::Error::other(format!("MFStartup failed: {err}")));
             }
 
-            let init = Self::init_writer(path, enc_w, enc_h, fps, audio_source);
+            let init = Self::init_writer(path, enc_w, enc_h, fps, audio);
             match init {
                 Ok((writer, video_stream, audio_stream, audio_capturer)) => Ok(Self {
                     writer: Some(writer),
@@ -238,7 +239,7 @@ impl Mp4Recorder {
         width: u32,
         height: u32,
         fps: u32,
-        audio_source: AudioSource,
+        audio: &AudioSelection,
     ) -> io::Result<(IMFSinkWriter, u32, Option<u32>, Option<AudioCapturer>)> {
         let url = HSTRING::from(path.as_os_str());
         // 允许 SinkWriter 选用硬件编码器（Intel QSV / NVENC 均通过 MFT 暴露）。
@@ -295,8 +296,8 @@ impl Mp4Recorder {
         // 3. 可选音频轨（AAC 128 kbps / PCM 48kHz 16-bit 双声道）
         let mut audio_stream = None;
         let mut audio_capturer = None;
-        if audio_source != AudioSource::None {
-            if let Some(cap) = AudioCapturer::start(audio_source) {
+        if audio.source != AudioSource::None {
+            if let Some(cap) = AudioCapturer::start(audio) {
                 match Self::attach_audio_stream(&writer) {
                     Ok(idx) => {
                         audio_stream = Some(idx);
@@ -309,7 +310,7 @@ impl Mp4Recorder {
                 }
             } else {
                 warn!(
-                    ?audio_source,
+                    ?audio.source,
                     "no audio capture device ready, continuing video-only"
                 );
             }
@@ -614,7 +615,8 @@ mod tests {
     fn encodes_valid_mp4_file_via_media_foundation() {
         let tmp = std::env::temp_dir().join("pureshot_test_mf_h264.mp4");
         let _ = std::fs::remove_file(&tmp);
-        let mut rec = Mp4Recorder::create(&tmp, 64, 48, 15, AudioSource::None).unwrap();
+        let mut rec =
+            Mp4Recorder::create(&tmp, 64, 48, 15, &AudioSelection::new(AudioSource::None)).unwrap();
         let frame =
             CapturedFrame::new(PhysicalRect::new(0, 0, 64, 48), vec![0x60; 64 * 48 * 4]).unwrap();
         for _ in 0..3 {
@@ -627,5 +629,49 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         assert!(bytes.len() > 64);
         assert_eq!(&bytes[4..8], b"ftyp");
+    }
+
+    /// 编码链基准（手动执行）：4K BGRA 每帧「NV12 转换 + MF 写入」的耗时，
+    /// 用来定位录制帧率不足发生在编码链还是采集链。
+    #[test]
+    #[ignore]
+    fn encode_throughput_probe_4k() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(".temp");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("encode-probe.mp4");
+        let _ = std::fs::remove_file(&path);
+
+        let (w, h) = (3840u32, 2088u32);
+        let mut rec =
+            match Mp4Recorder::create(&path, w, h, 30, &AudioSelection::new(AudioSource::None)) {
+                Ok(rec) => rec,
+                Err(err) => {
+                    println!("skip: encoder unavailable: {err}");
+                    return;
+                }
+            };
+        let bgra: Vec<u8> = (0..(w * h) as usize * 4)
+            .map(|i| ((i * 7) % 251) as u8)
+            .collect();
+        let frame = CapturedFrame::new(PhysicalRect::new(0, 0, w, h), bgra).unwrap();
+        let started = std::time::Instant::now();
+        let frames = 90u32;
+        for _ in 0..frames {
+            if rec.push_frame(&frame, 33).is_err() {
+                println!("encode failed early");
+                return;
+            }
+        }
+        let elapsed = started.elapsed();
+        let _ = rec.finish();
+        let _ = std::fs::remove_file(&path);
+        println!(
+            "encode {w}x{h}: {frames} frames in {:.2}s = {:.1} fps, {:.1} ms/frame",
+            elapsed.as_secs_f64(),
+            frames as f64 / elapsed.as_secs_f64(),
+            elapsed.as_secs_f64() * 1000.0 / frames as f64
+        );
     }
 }

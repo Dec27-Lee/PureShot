@@ -17,8 +17,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use pureshot_capture::RecordingCapturer;
 use pureshot_core::{CapturedFrame, PhysicalRect};
 use pureshot_platform::local_datetime_stamp;
-use pureshot_recorder::{AudioSource, GifRecorder, Mp4Recorder, RecordConfig, RecordFormat};
-use tracing::{error, info, warn};
+use pureshot_recorder::{AudioSelection, GifRecorder, Mp4Recorder, RecordConfig, RecordFormat};
+use tracing::{error, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_USER};
 
@@ -55,7 +55,7 @@ pub(super) struct WorkerParams {
     pub(super) fps: u32,
     pub(super) delay_secs: u32,
     pub(super) format: RecordFormat,
-    pub(super) audio: AudioSource,
+    pub(super) audio: AudioSelection,
     pub(super) scale: f32,
     pub(super) burn_hud: bool,
     pub(super) hud: Arc<InputHudShared>,
@@ -202,7 +202,7 @@ struct EncodeParams {
     fps: u32,
     delay_secs: u32,
     format: RecordFormat,
-    audio: AudioSource,
+    audio: AudioSelection,
     scale: f32,
     burn_hud: bool,
     hud: Arc<InputHudShared>,
@@ -219,7 +219,7 @@ fn build_encoder(params: &EncodeParams) -> ActiveEncoder {
                 params.rect.width,
                 params.rect.height,
                 params.fps,
-                params.audio,
+                &params.audio,
             ) {
                 Ok(recorder) => ActiveEncoder::Mp4 { recorder, path },
                 Err(err) => {
@@ -514,7 +514,8 @@ fn run_worker_loop(
     }
 
     drop(job_tx);
-    info!(
+    // WARN 级：release 只编译 warn/error，录制帧率与丢帧是排查掉帧的关键数据。
+    warn!(
         sent = sent_frames,
         dropped = dropped_frames.load(Ordering::Relaxed),
         stale = stale_frames,

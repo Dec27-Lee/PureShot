@@ -24,6 +24,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub(super) const RIPPLE_LIFETIME_MS: u64 = 480;
 pub(super) const KEY_LIFETIME_MS: u64 = 1500;
+/// 鼠标轨迹点寿命；超过后从采样队列中淘汰。
+pub(super) const TRAIL_LIFETIME_MS: u64 = 500;
+/// 轨迹采样最小间隔，避免高频鼠标事件产生过密折线。
+pub(super) const TRAIL_SAMPLE_INTERVAL_MS: u64 = 16;
+/// 轨迹缓冲上限，超出时丢弃最旧的点。
+pub(super) const MAX_TRAIL_POINTS: usize = 128;
 const KEY_REPEAT_MERGE_MS: u64 = 1100;
 const MAX_VISIBLE_KEYS: usize = 3;
 
@@ -39,6 +45,14 @@ pub(super) struct ClickRipple {
     pub(super) x: f32,
     pub(super) y: f32,
     pub(super) button: ClickButton,
+    pub(super) created: Instant,
+}
+
+/// 一个鼠标轨迹采样点（相对选区左上角的局部坐标）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct TrailPoint {
+    pub(super) x: f32,
+    pub(super) y: f32,
     pub(super) created: Instant,
 }
 
@@ -72,11 +86,16 @@ pub(super) struct HudSnapshot {
     pub(super) keys: Vec<KeyBubble>,
     /// 选区内的光标坐标（相对选区左上角）；鼠标高亮关闭或光标在选区外时为 `None`。
     pub(super) cursor: Option<HudCursor>,
+    /// 鼠标轨迹采样点（按时间从旧到新）；轨迹关闭时为空。
+    pub(super) trail: Vec<TrailPoint>,
 }
 
 impl HudSnapshot {
     pub(super) fn is_empty(&self) -> bool {
-        self.ripples.is_empty() && self.keys.is_empty() && self.cursor.is_none()
+        self.ripples.is_empty()
+            && self.keys.is_empty()
+            && self.cursor.is_none()
+            && self.trail.is_empty()
     }
 }
 
@@ -89,6 +108,8 @@ struct InputHudInner {
     keys: VecDeque<KeyBubble>,
     cursor: PhysicalPoint,
     cursor_valid: bool,
+    trail: VecDeque<TrailPoint>,
+    last_trail_at: Option<Instant>,
 }
 
 impl InputHudInner {
@@ -102,6 +123,8 @@ impl InputHudInner {
             keys: VecDeque::with_capacity(MAX_VISIBLE_KEYS + 1),
             cursor: PhysicalPoint::new(0, 0),
             cursor_valid: false,
+            trail: VecDeque::with_capacity(MAX_TRAIL_POINTS),
+            last_trail_at: None,
         }
     }
 
@@ -110,13 +133,18 @@ impl InputHudInner {
         self.pending_solo_modifier = None;
         self.ripples.clear();
         self.keys.clear();
+        self.trail.clear();
+        self.last_trail_at = None;
     }
 
     fn prune_expired(&mut self, now: Instant) {
         let ripple_ttl = Duration::from_millis(RIPPLE_LIFETIME_MS);
         let key_ttl = Duration::from_millis(KEY_LIFETIME_MS);
+        let trail_ttl = Duration::from_millis(TRAIL_LIFETIME_MS);
         self.ripples
             .retain(|r| now.saturating_duration_since(r.created) < ripple_ttl);
+        self.trail
+            .retain(|t| now.saturating_duration_since(t.created) < trail_ttl);
         while let Some(front) = self.keys.front() {
             if now.saturating_duration_since(front.updated) >= key_ttl {
                 self.keys.pop_front();
@@ -217,6 +245,35 @@ impl InputHudInner {
         self.cursor_valid = true;
     }
 
+    /// 记录一个鼠标轨迹采样点：只保留选区内部、非工具栏/弹层区域，且采样间隔不小于 16ms。
+    fn record_trail(&mut self, pt: PhysicalPoint, now: Instant) {
+        if !self.rect.contains(pt) {
+            return;
+        }
+        if self
+            .excluded_rects
+            .iter()
+            .any(|ex| !ex.is_empty() && ex.contains(pt))
+        {
+            return;
+        }
+        if let Some(last) = self.last_trail_at {
+            if now.saturating_duration_since(last) < Duration::from_millis(TRAIL_SAMPLE_INTERVAL_MS)
+            {
+                return;
+            }
+        }
+        self.last_trail_at = Some(now);
+        if self.trail.len() >= MAX_TRAIL_POINTS {
+            self.trail.pop_front();
+        }
+        self.trail.push_back(TrailPoint {
+            x: (pt.x - self.rect.x) as f32,
+            y: (pt.y - self.rect.y) as f32,
+            created: now,
+        });
+    }
+
     /// 仅当光标位于选区内部、且不在工具栏/弹层矩形上时返回相对坐标。
     fn cursor_relative(&self) -> Option<HudCursor> {
         if !self.cursor_valid {
@@ -249,6 +306,8 @@ pub(super) fn cursor_relative_to(rect: PhysicalRect, pt: PhysicalPoint) -> Optio
 pub(super) struct InputHudShared {
     enabled: AtomicBool,
     mouse_highlight: AtomicBool,
+    mouse_trail: AtomicBool,
+    click_effect: AtomicBool,
     inner: Mutex<InputHudInner>,
 }
 
@@ -257,6 +316,9 @@ impl InputHudShared {
         Arc::new(Self {
             enabled: AtomicBool::new(enabled),
             mouse_highlight: AtomicBool::new(false),
+            mouse_trail: AtomicBool::new(false),
+            // 点击强化默认开启，与配置默认值保持一致。
+            click_effect: AtomicBool::new(true),
             inner: Mutex::new(InputHudInner::new(rect)),
         })
     }
@@ -289,14 +351,58 @@ impl InputHudShared {
         self.mouse_highlight.load(Ordering::Relaxed)
     }
 
-    /// 键鼠提示或鼠标高亮任一开启时，需要采集/渲染 HUD。
+    /// 鼠标轨迹独立开关：关闭时立即清空已采样的折线，避免重新开启时闪现旧轨迹。
+    pub(super) fn set_mouse_trail(&self, enabled: bool) {
+        self.mouse_trail.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            if let Ok(mut inner) = self.inner.try_lock() {
+                inner.trail.clear();
+                inner.last_trail_at = None;
+            }
+        }
+    }
+
+    pub(super) fn mouse_trail_enabled(&self) -> bool {
+        self.mouse_trail.load(Ordering::Relaxed)
+    }
+
+    /// 点击强化开关：关闭后不再记录新波纹，快照也不再输出已有波纹。
+    pub(super) fn set_click_effect(&self, enabled: bool) {
+        self.click_effect.store(enabled, Ordering::Relaxed);
+    }
+
+    pub(super) fn click_effect_enabled(&self) -> bool {
+        self.click_effect.load(Ordering::Relaxed)
+    }
+
+    /// 键鼠提示、鼠标高亮或鼠标轨迹任一开启时，需要采集/渲染 HUD。
     pub(super) fn is_active(&self) -> bool {
-        self.is_enabled() || self.mouse_highlight_enabled()
+        self.is_enabled() || self.mouse_highlight_enabled() || self.mouse_trail_enabled()
     }
 
     pub(super) fn update_cursor(&self, pt: PhysicalPoint) {
         if let Ok(mut inner) = self.inner.try_lock() {
             inner.update_cursor(pt);
+        }
+    }
+
+    /// 记录鼠标轨迹采样点（仅在轨迹开启时生效）。
+    pub(super) fn push_trail(&self, pt: PhysicalPoint, now: Instant) {
+        if !self.mouse_trail_enabled() {
+            return;
+        }
+        if let Ok(mut inner) = self.inner.try_lock() {
+            inner.record_trail(pt, now);
+        }
+    }
+
+    /// 记录一次鼠标点击波纹；键鼠提示或点击强化任一关闭时忽略。
+    pub(super) fn push_click(&self, pt: PhysicalPoint, button: ClickButton, now: Instant) {
+        if !self.is_enabled() || !self.click_effect_enabled() {
+            return;
+        }
+        if let Ok(mut inner) = self.inner.try_lock() {
+            inner.on_mouse_click(pt, button, now);
         }
     }
 
@@ -316,17 +422,17 @@ impl InputHudShared {
     pub(super) fn snapshot(&self, now: Instant) -> HudSnapshot {
         let input_hud = self.is_enabled();
         let mouse_highlight = self.mouse_highlight_enabled();
-        if !input_hud && !mouse_highlight {
+        let mouse_trail = self.mouse_trail_enabled();
+        let click_effect = self.click_effect_enabled();
+        if !input_hud && !mouse_highlight && !mouse_trail {
             return HudSnapshot::default();
         }
         let Ok(mut inner) = self.inner.lock() else {
             return HudSnapshot::default();
         };
-        if input_hud {
-            inner.prune_expired(now);
-        }
+        inner.prune_expired(now);
         HudSnapshot {
-            ripples: if input_hud {
+            ripples: if input_hud && click_effect {
                 inner.ripples.clone()
             } else {
                 Vec::new()
@@ -340,6 +446,11 @@ impl InputHudShared {
                 inner.cursor_relative()
             } else {
                 None
+            },
+            trail: if mouse_trail {
+                inner.trail.iter().copied().collect()
+            } else {
+                Vec::new()
             },
         }
     }
@@ -462,8 +573,14 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
         let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         let pt = PhysicalPoint::new(ms.pt.x, ms.pt.y);
         if msg == WM_MOUSEMOVE {
-            // 鼠标高亮需要跟随光标；仅在 HUD 活跃时更新，避免空闲时无谓加锁。
-            with_active_hud(|shared| shared.update_cursor(pt));
+            // 光标跟随（高亮）与轨迹采样都只在 HUD 活跃时进行，空闲时不加锁。
+            with_active_hud(|shared| {
+                let now = Instant::now();
+                shared.update_cursor(pt);
+                if shared.mouse_trail_enabled() {
+                    shared.push_trail(pt, now);
+                }
+            });
         } else {
             let button = match msg {
                 WM_LBUTTONDOWN => Some(ClickButton::Left),
@@ -472,14 +589,7 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 _ => None,
             };
             if let Some(btn) = button {
-                with_active_hud(|shared| {
-                    if !shared.is_enabled() {
-                        return;
-                    }
-                    if let Ok(mut inner) = shared.inner.try_lock() {
-                        inner.on_mouse_click(pt, btn, Instant::now());
-                    }
-                });
+                with_active_hud(|shared| shared.push_click(pt, btn, Instant::now()));
             }
         }
     }
@@ -718,5 +828,103 @@ mod tests {
         shared.set_mouse_highlight(false);
         assert!(!shared.is_active());
         assert!(shared.snapshot(Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn trail_sampling_respects_16ms_interval_and_128_point_cap() {
+        let mut st = InputHudInner::new(PhysicalRect::new(100, 100, 400, 300));
+        let t0 = Instant::now();
+        st.record_trail(PhysicalPoint::new(110, 110), t0);
+        st.record_trail(PhysicalPoint::new(120, 120), t0 + Duration::from_millis(8));
+        assert_eq!(st.trail.len(), 1, "小于 16ms 的采样必须丢弃");
+        st.record_trail(PhysicalPoint::new(130, 130), t0 + Duration::from_millis(16));
+        assert_eq!(st.trail.len(), 2);
+        assert_eq!((st.trail[1].x, st.trail[1].y), (30.0, 30.0));
+
+        for i in 0..200u64 {
+            let at = t0 + Duration::from_millis(32 + i * 16);
+            st.record_trail(
+                PhysicalPoint::new(110 + i as i32 % 50, 120 + i as i32 % 40),
+                at,
+            );
+        }
+        assert_eq!(st.trail.len(), MAX_TRAIL_POINTS, "轨迹缓冲必须封顶");
+        assert_eq!(
+            st.trail.back().map(|p| p.created),
+            Some(t0 + Duration::from_millis(32 + 199 * 16)),
+            "超出上限时必须丢弃最旧的点"
+        );
+    }
+
+    #[test]
+    fn trail_skips_outside_excluded_and_expired_points() {
+        let rect = PhysicalRect::new(100, 100, 400, 300);
+        let t0 = Instant::now();
+        let mut st = InputHudInner::new(rect);
+        st.record_trail(PhysicalPoint::new(50, 50), t0);
+        assert!(st.trail.is_empty(), "选区外不记录轨迹");
+
+        st.excluded_rects[0] = PhysicalRect::new(120, 120, 200, 40);
+        st.record_trail(PhysicalPoint::new(150, 135), t0 + Duration::from_millis(16));
+        assert!(st.trail.is_empty(), "工具栏/弹层区域不记录轨迹");
+
+        st.record_trail(PhysicalPoint::new(260, 240), t0 + Duration::from_millis(32));
+        assert_eq!(st.trail.len(), 1);
+        st.prune_expired(t0 + Duration::from_millis(TRAIL_LIFETIME_MS + 32 + 1));
+        assert!(st.trail.is_empty(), "超过寿命的轨迹点必须清理");
+    }
+
+    #[test]
+    fn trail_switch_controls_snapshot_and_is_empty() {
+        let rect = PhysicalRect::new(100, 100, 400, 300);
+        let t0 = Instant::now();
+        let shared = InputHudShared::new(rect, false);
+        assert!(!shared.is_active());
+        shared.set_mouse_trail(true);
+        assert!(shared.is_active(), "仅轨迹开启时 HUD 总线仍需活跃");
+
+        shared.push_trail(PhysicalPoint::new(200, 200), t0);
+        let snap = shared.snapshot(t0);
+        assert_eq!(snap.trail.len(), 1);
+        assert!(
+            !snap.is_empty(),
+            "只有轨迹时快照也不能视为空，否则烧录与浮窗都会跳过绘制"
+        );
+
+        shared.set_mouse_trail(false);
+        shared.push_trail(PhysicalPoint::new(210, 210), t0 + Duration::from_millis(20));
+        let snap = shared.snapshot(t0 + Duration::from_millis(20));
+        assert!(snap.trail.is_empty(), "关闭轨迹后不得再记录采样点");
+        assert!(snap.is_empty());
+    }
+
+    #[test]
+    fn click_effect_switch_gates_recording_and_snapshot_ripples() {
+        let rect = PhysicalRect::new(0, 0, 400, 300);
+        let now = Instant::now();
+        let shared = InputHudShared::new(rect, true);
+        assert!(shared.click_effect_enabled(), "点击强化默认开启");
+
+        shared.set_click_effect(false);
+        shared.push_click(PhysicalPoint::new(200, 150), ClickButton::Left, now);
+        assert!(shared.snapshot(now).ripples.is_empty(), "关闭时不记录波纹");
+
+        shared.set_click_effect(true);
+        shared.push_click(PhysicalPoint::new(200, 150), ClickButton::Left, now);
+        assert_eq!(shared.snapshot(now).ripples.len(), 1);
+
+        shared.set_click_effect(false);
+        assert!(
+            shared.snapshot(now).ripples.is_empty(),
+            "运行中关闭点击强化后已有波纹也不再渲染"
+        );
+
+        shared.set_enabled(false);
+        shared.set_click_effect(true);
+        shared.push_click(PhysicalPoint::new(200, 150), ClickButton::Left, now);
+        assert!(
+            shared.snapshot(now).ripples.is_empty(),
+            "键鼠提示关闭时点击波纹仍归属于 HUD，不应记录"
+        );
     }
 }

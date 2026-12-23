@@ -34,7 +34,9 @@ use crate::floating_ui::exclude_window_from_capture;
 use crate::text::rasterize_text_mask;
 use crate::theme::WHITE;
 
-use super::hud_state::{ClickButton, HudSnapshot, KEY_LIFETIME_MS, RIPPLE_LIFETIME_MS};
+use super::hud_state::{
+    ClickButton, HudSnapshot, KEY_LIFETIME_MS, RIPPLE_LIFETIME_MS, TRAIL_LIFETIME_MS,
+};
 
 const HUD_OVERLAY_CLASS: windows::core::PCWSTR = w!("PureShot.RecordHudOverlay");
 static REGISTER_HUD_CLASS: Once = Once::new();
@@ -347,7 +349,38 @@ fn render_hud_onto_bgra(
         premultiplied,
     };
 
-    // 1. 鼠标高亮聚光圈（最底层；点击波纹随后绘制，保证波纹中心不被遮挡）
+    // 1. 鼠标移动轨迹（最底层）：按采样点年龄渐隐、变细的折线，绘制范围由画布边界裁剪。
+    if snapshot.trail.len() >= 2 {
+        let trail_secs = TRAIL_LIFETIME_MS as f32 / 1000.0;
+        for pair in snapshot.trail.windows(2) {
+            let (from, to) = (pair[0], pair[1]);
+            let age = now
+                .saturating_duration_since(to.created)
+                .as_secs_f32()
+                .clamp(0.0, trail_secs);
+            let freshness = 1.0 - age / trail_secs;
+            let width = (1.0 + 3.0 * freshness) * scale;
+            let alpha = (24.0 + 196.0 * freshness).round().clamp(0.0, 255.0) as u8;
+            let color = Rgba::new(37, 137, 255, alpha);
+            canvas.draw_line_aa(from.x, from.y, to.x, to.y, width, color);
+            // 圆角接头，避免相邻线段因宽度变化出现缺口。
+            canvas.fill_circle(to.x, to.y, width * 0.5, color);
+
+            let pad = (width * 0.5 + 2.0 * scale).ceil() as i32;
+            let x0 = from.x.min(to.x).floor() as i32 - pad;
+            let y0 = from.y.min(to.y).floor() as i32 - pad;
+            let x1 = from.x.max(to.x).ceil() as i32 + pad;
+            let y1 = from.y.max(to.y).ceil() as i32 + pad;
+            dirty.push(PhysicalRect::new(
+                x0,
+                y0,
+                (x1 - x0).max(1) as u32,
+                (y1 - y0).max(1) as u32,
+            ));
+        }
+    }
+
+    // 2. 鼠标高亮聚光圈（点击波纹随后绘制，保证波纹中心不被遮挡）
     if let Some(cursor) = snapshot.cursor {
         let halo_r = 16.0 * scale;
         let outer_r = 24.0 * scale;
@@ -376,7 +409,7 @@ fn render_hud_onto_bgra(
         ));
     }
 
-    // 2. 鼠标点击波纹（左键主题蓝、右键琥珀橙、中键翡翠绿）
+    // 3. 鼠标点击波纹（左键主题蓝、右键琥珀橙、中键翡翠绿）
     let ripple_secs = RIPPLE_LIFETIME_MS as f32 / 1000.0;
     for r in &snapshot.ripples {
         let p =
@@ -403,7 +436,7 @@ fn render_hud_onto_bgra(
         ));
     }
 
-    // 3. 底部居中按键胶囊队列（最多同时展示 3 组最近按键，支持连按 ×N 与平滑淡出）
+    // 4. 底部居中按键胶囊队列（最多同时展示 3 组最近按键，支持连按 ×N 与平滑淡出）
     if snapshot.keys.is_empty() {
         return dirty;
     }
@@ -643,6 +676,34 @@ impl HudCanvas<'_> {
         }
     }
 
+    /// 抗锯齿胶囊线段（用于鼠标轨迹），与 `Surface::draw_line_aa` 同一距离场。
+    fn draw_line_aa(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: Rgba) {
+        let half = width * 0.5;
+        let pad = half + 1.5;
+        let min_x = x0.min(x1).floor() as i32 - pad.ceil() as i32;
+        let max_x = x0.max(x1).ceil() as i32 + pad.ceil() as i32;
+        let min_y = y0.min(y1).floor() as i32 - pad.ceil() as i32;
+        let max_y = y0.max(y1).ceil() as i32 + pad.ceil() as i32;
+        let vx = x1 - x0;
+        let vy = y1 - y0;
+        let len_sq = (vx * vx + vy * vy).max(1e-6);
+
+        for py in min_y.max(0)..=max_y.min(self.height as i32 - 1) {
+            let fy = py as f32 + 0.5;
+            for px in min_x.max(0)..=max_x.min(self.width as i32 - 1) {
+                let fx = px as f32 + 0.5;
+                let t = (((fx - x0) * vx + (fy - y0) * vy) / len_sq).clamp(0.0, 1.0);
+                let dx = fx - (x0 + t * vx);
+                let dy = fy - (y0 + t * vy);
+                let dist = dx.hypot(dy) - half;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, c, cov);
+                }
+            }
+        }
+    }
+
     fn blit_glyph_mask(&mut self, dst_x: i32, dst_y: i32, mask: &GlyphMask, color: Rgba) {
         for my in 0..mask.h {
             let py = dst_y + my as i32;
@@ -673,7 +734,7 @@ fn sd_rounded_box(dx: f32, dy: f32, radius: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::record_ui::hud_state::{ClickRipple, HudCursor};
+    use crate::record_ui::hud_state::{ClickRipple, HudCursor, TrailPoint};
 
     fn render_snapshot(snapshot: &HudSnapshot, w: usize, h: usize) -> Vec<u8> {
         let glyphs = HudGlyphCache::new();
@@ -736,5 +797,58 @@ mod tests {
             b > r + 20,
             "波纹中心应保持蓝色主导（环在底层），实际 BGRA = ({b}, {g}, {r}, {a})"
         );
+    }
+
+    #[test]
+    fn mouse_trail_draws_fading_path_and_is_clipped_to_selection() {
+        let now = Instant::now();
+        let snap = HudSnapshot {
+            trail: vec![
+                TrailPoint {
+                    x: 10.0,
+                    y: 40.0,
+                    created: now - std::time::Duration::from_millis(300),
+                },
+                TrailPoint {
+                    x: 40.0,
+                    y: 40.0,
+                    created: now - std::time::Duration::from_millis(150),
+                },
+                TrailPoint {
+                    x: 70.0,
+                    y: 40.0,
+                    created: now,
+                },
+            ],
+            ..Default::default()
+        };
+        let buf = render_snapshot(&snap, 80, 80);
+        assert!(
+            pixel(&buf, 80, 40, 40).iter().any(|&b| b != 0),
+            "轨迹路径上应有可见像素"
+        );
+        assert!(
+            pixel(&buf, 80, 20, 20).iter().all(|&b| b == 0),
+            "轨迹不应溢出到路径外"
+        );
+
+        // 轨迹点全部位于选区外时，画布保持透明（整体按选区裁剪）。
+        let outside = HudSnapshot {
+            trail: vec![
+                TrailPoint {
+                    x: -40.0,
+                    y: 40.0,
+                    created: now,
+                },
+                TrailPoint {
+                    x: -10.0,
+                    y: 40.0,
+                    created: now,
+                },
+            ],
+            ..Default::default()
+        };
+        let buf = render_snapshot(&outside, 80, 80);
+        assert!(buf.iter().all(|&b| b == 0), "选区外轨迹不得绘制任何像素");
     }
 }

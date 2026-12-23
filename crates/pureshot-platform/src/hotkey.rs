@@ -13,6 +13,7 @@ pub const HOTKEY_TOGGLE_PINS_ID: i32 = 3;
 pub const HOTKEY_QUICK_COPY_ID: i32 = 4;
 pub const HOTKEY_DELAYED_CAPTURE_ID: i32 = 5;
 pub const HOTKEY_TRANSLATE_ID: i32 = 6;
+pub const HOTKEY_RECORD_ID: i32 = 7;
 pub const HOTKEY_CAPTURE_EXTRA_BASE_ID: i32 = 100;
 pub const MAX_EXTRA_CAPTURE_HOTKEYS: usize = 5;
 
@@ -21,6 +22,7 @@ pub const DEFAULT_QUICK_COPY_HOTKEY: &str = "F4";
 pub const DEFAULT_PIN_HOTKEY: &str = "F3";
 pub const DEFAULT_TOGGLE_PINS_HOTKEY: &str = "Shift+F3";
 pub const DEFAULT_TRANSLATE_HOTKEY: &str = "Ctrl+Alt+T";
+pub const DEFAULT_RECORD_HOTKEY: &str = "Ctrl+Shift+R";
 
 /// 判断给定 `WM_HOTKEY` ID 是否属于截图快捷键（主快捷键或附加自定义快捷键）。
 pub const fn is_capture_hotkey_id(id: i32) -> bool {
@@ -286,6 +288,11 @@ impl HotKeyRegistration {
         )
     }
 
+    /// 注册全局屏幕录制快捷键（默认 `Ctrl+Shift+R`，选区完成后直接开始录屏）。
+    pub fn register_record(hwnd: HWND, preferred: &str) -> Result<Self, PlatformError> {
+        Self::register_single(hwnd, HOTKEY_RECORD_ID, preferred, DEFAULT_RECORD_HOTKEY)
+    }
+
     fn register_single(
         hwnd: HWND,
         id: i32,
@@ -395,6 +402,37 @@ mod tests {
         ));
         assert!(!is_capture_hotkey_id(HOTKEY_PIN_ID));
         assert!(!is_capture_hotkey_id(HOTKEY_TOGGLE_PINS_ID));
+        assert!(!is_capture_hotkey_id(HOTKEY_RECORD_ID));
+    }
+
+    #[test]
+    fn record_hotkey_id_is_distinct_from_other_global_hotkeys() {
+        let ids = [
+            HOTKEY_CAPTURE_ID,
+            HOTKEY_PIN_ID,
+            HOTKEY_TOGGLE_PINS_ID,
+            HOTKEY_QUICK_COPY_ID,
+            HOTKEY_DELAYED_CAPTURE_ID,
+            HOTKEY_TRANSLATE_ID,
+            HOTKEY_RECORD_ID,
+        ];
+        assert_eq!(HOTKEY_RECORD_ID, 7);
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            assert!(seen.insert(id), "duplicate global hotkey id: {id}");
+        }
+    }
+
+    #[test]
+    fn default_record_hotkey_parses_to_canonical_label() {
+        assert_eq!(DEFAULT_RECORD_HOTKEY, "Ctrl+Shift+R");
+        let parsed = parse_hotkey(DEFAULT_RECORD_HOTKEY).expect("default record hotkey parses");
+        assert_eq!(parsed.label, "Ctrl+Shift+R");
+        assert_eq!(parsed.vk, b'R' as u32);
+        assert_eq!(
+            parsed.modifiers,
+            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0)
+        );
     }
 
     #[test]

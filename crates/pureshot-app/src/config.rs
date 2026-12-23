@@ -188,6 +188,18 @@ pub struct AppConfig {
     pub record_hide_self: bool,
     /// 录屏时绘制跟随光标的鼠标高亮环。
     pub record_mouse_highlight: bool,
+    /// 录屏声音来源：`none` / `system` / `mic` / `both`。
+    pub record_audio_source: String,
+    /// 系统声音输出设备 ID；空表示跟随系统默认。
+    pub record_speaker_id: String,
+    /// 麦克风设备 ID；空表示跟随系统默认。
+    pub record_microphone_id: String,
+    /// 录屏时绘制鼠标移动轨迹。
+    pub record_mouse_trail: bool,
+    /// 录屏时显示点击强化波纹。
+    pub record_click_effect: bool,
+    /// 录屏全局快捷键；空表示使用默认 `Ctrl+Shift+R`。
+    pub hotkey_record: String,
 }
 
 impl Default for AppConfig {
@@ -205,6 +217,12 @@ impl Default for AppConfig {
             record_delay: 3,
             record_hide_self: true,
             record_mouse_highlight: false,
+            record_audio_source: "system".into(),
+            record_speaker_id: String::new(),
+            record_microphone_id: String::new(),
+            record_mouse_trail: false,
+            record_click_effect: true,
+            hotkey_record: String::new(),
             ocr_engine: "local".into(),
             ocr_fallback_windows: true,
             local_ocr_bridge: String::new(),
@@ -431,6 +449,11 @@ impl AppConfig {
         self.record_delay = disk.record_delay;
         self.record_hide_self = disk.record_hide_self;
         self.record_mouse_highlight = disk.record_mouse_highlight;
+        self.record_audio_source = disk.record_audio_source.clone();
+        self.record_speaker_id = disk.record_speaker_id.clone();
+        self.record_microphone_id = disk.record_microphone_id.clone();
+        self.record_mouse_trail = disk.record_mouse_trail;
+        self.record_click_effect = disk.record_click_effect;
     }
 
     /// 保存配置，但保留磁盘上由录屏浮窗独立写入的最新录屏偏好。
@@ -719,6 +742,30 @@ impl AppConfig {
             self.record_mouse_highlight
         ));
         out.push_str(&format!(
+            "record_audio_source = \"{}\"\n",
+            escape_toml(&self.record_audio_source)
+        ));
+        out.push_str(&format!(
+            "record_speaker_id = \"{}\"\n",
+            escape_toml(&self.record_speaker_id)
+        ));
+        out.push_str(&format!(
+            "record_microphone_id = \"{}\"\n",
+            escape_toml(&self.record_microphone_id)
+        ));
+        out.push_str(&format!(
+            "record_mouse_trail = {}\n",
+            self.record_mouse_trail
+        ));
+        out.push_str(&format!(
+            "record_click_effect = {}\n",
+            self.record_click_effect
+        ));
+        out.push_str(&format!(
+            "hotkey_record = \"{}\"\n",
+            escape_toml(&self.hotkey_record)
+        ));
+        out.push_str(&format!(
             "hotkey_capture = \"{}\"\n",
             escape_toml(&self.hotkey_capture)
         ));
@@ -918,6 +965,25 @@ impl AppConfig {
                         cfg.record_mouse_highlight = b;
                     }
                 }
+                "record_audio_source" => {
+                    let s = unescape_toml(val);
+                    if matches!(s.as_str(), "none" | "system" | "mic" | "both") {
+                        cfg.record_audio_source = s;
+                    }
+                }
+                "record_speaker_id" => cfg.record_speaker_id = unescape_toml(val),
+                "record_microphone_id" => cfg.record_microphone_id = unescape_toml(val),
+                "record_mouse_trail" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.record_mouse_trail = b;
+                    }
+                }
+                "record_click_effect" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.record_click_effect = b;
+                    }
+                }
+                "hotkey_record" => cfg.hotkey_record = unescape_toml(val),
                 "save_dir" => cfg.save_dir = unescape_toml(val),
                 "file_prefix" => {
                     let s = unescape_toml(val);
@@ -1693,6 +1759,12 @@ mod tests {
             record_delay: 5,
             record_hide_self: false,
             record_mouse_highlight: true,
+            record_audio_source: "both".into(),
+            record_speaker_id: "{0.0.0.00000000}.speaker".into(),
+            record_microphone_id: "{0.0.1.00000000}.mic".into(),
+            record_mouse_trail: true,
+            record_click_effect: false,
+            hotkey_record: "Ctrl+Shift+R".into(),
             ocr_engine: "ai".into(),
             ocr_fallback_windows: false,
             local_ocr_bridge: r"C:\Tools\ocr_bridge.exe".into(),
@@ -1887,6 +1959,44 @@ mod tests {
             AppConfig::from_toml_str(&parsed.to_toml_string_redacted()),
             parsed
         );
+    }
+
+    #[test]
+    fn record_audio_devices_and_effects_round_trip() {
+        let defaults = AppConfig::default();
+        assert_eq!(defaults.record_audio_source, "system");
+        assert!(defaults.record_speaker_id.is_empty());
+        assert!(defaults.record_microphone_id.is_empty());
+        assert!(!defaults.record_mouse_trail);
+        assert!(defaults.record_click_effect);
+        assert!(defaults.hotkey_record.is_empty());
+
+        // 旧配置没有这些键时保持默认，不因缺省关闭点击效果。
+        let legacy = AppConfig::from_toml_str("record_fps = 30\n");
+        assert_eq!(legacy.record_audio_source, "system");
+        assert!(legacy.record_click_effect);
+
+        let parsed = AppConfig::from_toml_str(
+            "record_audio_source = \"both\"\n\
+             record_speaker_id = \"{0.0.0.00000000}.speaker\"\n\
+             record_microphone_id = \"{0.0.1.00000000}.mic\"\n\
+             record_mouse_trail = true\n\
+             record_click_effect = false\n\
+             hotkey_record = \"Ctrl+Shift+R\"\n",
+        );
+        assert_eq!(parsed.record_audio_source, "both");
+        assert_eq!(parsed.record_speaker_id, "{0.0.0.00000000}.speaker");
+        assert_eq!(parsed.record_microphone_id, "{0.0.1.00000000}.mic");
+        assert!(parsed.record_mouse_trail);
+        assert!(!parsed.record_click_effect);
+        assert_eq!(parsed.hotkey_record, "Ctrl+Shift+R");
+
+        let round_trip = AppConfig::from_toml_str(&parsed.to_toml_string());
+        assert_eq!(round_trip, parsed);
+
+        // 非法来源值保持默认，避免把未知字符串写进运行时选择。
+        let invalid = AppConfig::from_toml_str("record_audio_source = \"speaker\"\n");
+        assert_eq!(invalid.record_audio_source, "system");
     }
 
     #[test]

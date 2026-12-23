@@ -5,6 +5,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use tracing::warn;
+use windows::core::HSTRING;
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
     MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
@@ -14,6 +15,8 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
+
+use crate::AudioSelection;
 
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u16 = 2;
@@ -62,7 +65,9 @@ pub struct AudioCapturer {
 }
 
 impl AudioCapturer {
-    pub fn start(source: AudioSource) -> Option<Self> {
+    /// 按音频来源与设备选择启动采集；设备 ID 为空或不可用时回落系统默认端点。
+    pub fn start(selection: &AudioSelection) -> Option<Self> {
+        let source = selection.source;
         if source == AudioSource::None {
             return None;
         }
@@ -83,8 +88,9 @@ impl AudioCapturer {
             let stop_c = Arc::clone(&stop);
             let paused_c = Arc::clone(&paused);
             let buf_c = Arc::clone(&sys_buf);
+            let device_id = normalize_device_id(selection.speaker_id.as_deref());
             let handle = thread::spawn(move || {
-                run_wasapi_loop(true, stop_c, paused_c, buf_c, tx);
+                run_wasapi_loop(true, device_id, stop_c, paused_c, buf_c, tx);
             });
             if rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false) {
                 has_sys = true;
@@ -99,8 +105,9 @@ impl AudioCapturer {
             let stop_c = Arc::clone(&stop);
             let paused_c = Arc::clone(&paused);
             let buf_c = Arc::clone(&mic_buf);
+            let device_id = normalize_device_id(selection.microphone_id.as_deref());
             let handle = thread::spawn(move || {
-                run_wasapi_loop(false, stop_c, paused_c, buf_c, tx);
+                run_wasapi_loop(false, device_id, stop_c, paused_c, buf_c, tx);
             });
             if rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false) {
                 has_mic = true;
@@ -193,8 +200,15 @@ fn push_samples(buf: &Mutex<VecDeque<i16>>, samples: &[i16]) {
     g.extend(samples.iter().copied());
 }
 
+fn normalize_device_id(id: Option<&str>) -> Option<String> {
+    id.map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(ToString::to_string)
+}
+
 fn run_wasapi_loop(
     loopback: bool,
+    device_id: Option<String>,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     out_buf: Arc<Mutex<VecDeque<i16>>>,
@@ -202,7 +216,7 @@ fn run_wasapi_loop(
 ) {
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-        let init_res = init_wasapi_client(loopback);
+        let init_res = init_wasapi_client(loopback, device_id.as_deref());
         let Ok((client, capture)) = init_res else {
             let _ = ready_tx.send(false);
             if com_ok {
@@ -271,10 +285,28 @@ fn run_wasapi_loop(
 
 unsafe fn init_wasapi_client(
     loopback: bool,
+    device_id: Option<&str>,
 ) -> windows::core::Result<(IAudioClient, IAudioCaptureClient)> {
     let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let flow = if loopback { eRender } else { eCapture };
-    let device = enumerator.GetDefaultAudioEndpoint(flow, eConsole)?;
+    let device = match device_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => {
+            let wanted = HSTRING::from(id);
+            match enumerator.GetDevice(&wanted) {
+                Ok(device) => device,
+                Err(err) => {
+                    warn!(
+                        loopback,
+                        device_id = id,
+                        %err,
+                        "configured audio endpoint unavailable; falling back to system default"
+                    );
+                    enumerator.GetDefaultAudioEndpoint(flow, eConsole)?
+                }
+            }
+        }
+        None => enumerator.GetDefaultAudioEndpoint(flow, eConsole)?,
+    };
     let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
 
     let block_align = AUDIO_CHANNELS * (AUDIO_BITS_PER_SAMPLE / 8);
@@ -313,5 +345,16 @@ mod tests {
         let src = [20_000i16, -20_000, 500, 500];
         mix_pcm16_into(&mut dst, &src);
         assert_eq!(dst, [i16::MAX, i16::MIN, 1500, 0]);
+    }
+
+    #[test]
+    fn configured_device_ids_are_trimmed_and_empty_ids_follow_default() {
+        assert_eq!(normalize_device_id(None), None);
+        assert_eq!(normalize_device_id(Some("")), None);
+        assert_eq!(normalize_device_id(Some("   ")), None);
+        assert_eq!(
+            normalize_device_id(Some("  {0.0.0.00000000}.speaker ")),
+            Some("{0.0.0.00000000}.speaker".to_string())
+        );
     }
 }

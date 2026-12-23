@@ -256,6 +256,7 @@ pub struct ActiveHotkeys {
     pub pin: Option<String>,
     pub toggle_pins: Option<String>,
     pub translate: Option<String>,
+    pub record: Option<String>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HotkeyTarget {
@@ -267,6 +268,7 @@ pub(super) enum HotkeyTarget {
     Pin,
     TogglePins,
     Translate,
+    Record,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ControlId {
@@ -1161,6 +1163,12 @@ unsafe extern "system" fn settings_wnd_proc(
                                 HotkeyTarget::Translate => {
                                     if !st.config.hotkey_translate.is_empty() {
                                         st.config.hotkey_translate.clear();
+                                        persist_config(st, "已恢复默认快捷键", false);
+                                    }
+                                }
+                                HotkeyTarget::Record => {
+                                    if !st.config.hotkey_record.is_empty() {
+                                        st.config.hotkey_record.clear();
                                         persist_config(st, "已恢复默认快捷键", false);
                                     }
                                 }

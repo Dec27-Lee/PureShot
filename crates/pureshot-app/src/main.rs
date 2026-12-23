@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 
 use pureshot_capture::capture_desktop;
 use pureshot_core::{CapturedFrame, PhysicalPoint, PhysicalRect};
+use pureshot_platform::hotkey::HOTKEY_RECORD_ID;
 use pureshot_platform::{
     enable_per_monitor_v2, enumerate_monitors, enumerate_visible_windows, is_capture_hotkey_id,
     save_png_with_dialog, write_image_to_clipboard, write_text_to_clipboard, HotKeyRegistration,
@@ -80,6 +81,7 @@ struct AppController {
     pin_hotkey: Option<HotKeyRegistration>,
     toggle_pins_hotkey: Option<HotKeyRegistration>,
     translate_hotkey: Option<HotKeyRegistration>,
+    record_hotkey: Option<HotKeyRegistration>,
     overlay: Option<ActiveOverlay>,
     delayed_capture_at: Option<Instant>,
     overlay_quick_copy: bool,
@@ -192,6 +194,7 @@ impl AppController {
                 .translate_hotkey
                 .as_ref()
                 .map(|h| h.label().to_string()),
+            record: self.record_hotkey.as_ref().map(|h| h.label().to_string()),
         }
     }
 
@@ -236,6 +239,7 @@ impl AppController {
         self.pin_hotkey = None;
         self.toggle_pins_hotkey = None;
         self.translate_hotkey = None;
+        self.record_hotkey = None;
 
         let mut any_conflict = false;
         match HotKeyRegistration::register_capture(self.hwnd, &self.config.hotkey_capture) {
@@ -290,6 +294,13 @@ impl AppController {
                 any_conflict = true;
             }
         }
+        match HotKeyRegistration::register_record(self.hwnd, &self.config.hotkey_record) {
+            Ok(reg) => self.record_hotkey = Some(reg),
+            Err(err) => {
+                warn!("failed to bind record hotkey: {err}");
+                any_conflict = true;
+            }
+        }
 
         let tooltip = self.build_tray_tooltip();
         self.tray.update_tooltip(&tooltip);
@@ -304,7 +315,8 @@ impl AppController {
             || self.config.hotkey_delayed_capture != next.hotkey_delayed_capture
             || self.config.hotkey_pin != next.hotkey_pin
             || self.config.hotkey_toggle_pins != next.hotkey_toggle_pins
-            || self.config.hotkey_translate != next.hotkey_translate;
+            || self.config.hotkey_translate != next.hotkey_translate
+            || self.config.hotkey_record != next.hotkey_record;
         let auto_check_changed = self.config.update_check_interval != next.update_check_interval;
         let update_source_changed = self.config.update_source != next.update_source;
         let expected_history_dir = AppConfig::app_data_dir().join("history");
@@ -410,6 +422,20 @@ impl AppController {
     /// 全局翻译快捷键：选区完成后直接打开翻译窗口，无需再按 T。
     fn start_translate_capture(&mut self) {
         self.start_capture_with_mode(false, true);
+    }
+
+    /// 全局录屏快捷键：打开截图蒙层并复用免工具栏的快速选区流程，松手后直接开始录屏。
+    fn start_record_hotkey_capture(&mut self) {
+        if record_ui::is_active() || self.overlay.is_some() {
+            info!("ignored record hotkey while capture or recording is already active");
+            return;
+        }
+        crate::session::arm_record_hotkey_mode();
+        self.start_capture_with_mode(false, false);
+        if self.overlay.is_none() {
+            // 截屏或蒙层创建失败时撤销标记，避免影响下一次普通截图。
+            crate::session::disarm_record_hotkey_mode();
+        }
     }
 
     fn start_capture_with_mode(&mut self, quick_copy_mode: bool, auto_translate: bool) {
@@ -728,6 +754,7 @@ impl AppController {
 
 fn main() {
     logging::init_logging();
+    logging::install_panic_hook();
     enable_per_monitor_v2();
 
     let _instance = match SingleInstance::acquire() {
@@ -799,6 +826,8 @@ fn run_app() -> Result<(), PlatformError> {
         HotKeyRegistration::register_toggle_pins(hwnd, &config.hotkey_toggle_pins).ok();
     let translate_hotkey =
         HotKeyRegistration::register_translate(hwnd, &config.hotkey_translate).ok();
+    // 录屏热键注册失败不阻塞启动，设置页会显示实际绑定状态。
+    let record_hotkey = HotKeyRegistration::register_record(hwnd, &config.hotkey_record).ok();
 
     let capture_label =
         format_capture_hotkey_summary(capture_hotkey.as_ref(), &capture_extra_hotkeys);
@@ -821,6 +850,7 @@ fn run_app() -> Result<(), PlatformError> {
         pin_hotkey,
         toggle_pins_hotkey,
         translate_hotkey,
+        record_hotkey,
         overlay: None,
         delayed_capture_at: None,
         overlay_quick_copy: false,
@@ -906,6 +936,7 @@ unsafe extern "system" fn controller_wnd_proc(
                     let _ = crate::pin::toggle_all_pins_visibility();
                 }
                 HOTKEY_TRANSLATE_ID => controller.borrow_mut().start_translate_capture(),
+                HOTKEY_RECORD_ID => controller.borrow_mut().start_record_hotkey_capture(),
                 _ => {}
             }
             LRESULT(0)

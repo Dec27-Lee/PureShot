@@ -140,6 +140,47 @@ pub fn init_logging() {
     let _ = tracing::subscriber::set_global_default(subscriber);
 }
 
+/// 安装 panic 钩子：在 `panic = "abort"` 下进程会立刻终止，
+/// 只有在这里落盘才能留下崩溃位置（文件:行号、消息、线程名）。
+///
+/// 崩溃前累计的信息随后可从 `error.log` 与设置页「导出诊断日志」中取得。
+pub fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>");
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+            .unwrap_or_else(|| "<unknown>".into());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".into()
+        };
+        append_panic_log(name, &location, &payload);
+        // 同时写 stderr，Debug 构建下可直接看到。
+        eprintln!("PANIC in thread '{name}' at {location}: {payload}");
+    }));
+}
+
+fn append_panic_log(thread: &str, location: &str, payload: &str) {
+    let dir = AppConfig::app_data_dir();
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join(ERROR_LOG_FILE);
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let stamp = local_datetime_stamp();
+        let _ = writeln!(
+            file,
+            "[{stamp}] [PANIC] pureshot: thread={thread} at {location}: {payload}"
+        );
+        let _ = file.flush();
+    }
+}
+
 /// 获取当前数据目录下的错误日志文件路径。
 pub fn log_file_path() -> PathBuf {
     AppConfig::app_data_dir().join(ERROR_LOG_FILE)

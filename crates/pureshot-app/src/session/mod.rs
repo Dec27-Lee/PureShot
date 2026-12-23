@@ -10,6 +10,7 @@ mod layout;
 
 pub(crate) use layout::compute_region_pill_local_rect;
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use pureshot_core::{
@@ -27,6 +28,28 @@ use crate::size_editor::{SizeEditorHit, SizeEditorState};
 
 const HANDLE_HIT_RADIUS: i32 = 8;
 const MIN_SELECTION_PX: u32 = 2;
+
+thread_local! {
+    /// 全局录屏快捷键触发后、下一次 `CaptureSession::new` 前的待生效标记。
+    ///
+    /// `ActiveOverlay::start` 是截图蒙层的唯一创建入口，且只透传现有选项，
+    /// 因此用主线程内的待办标记把「录屏热键模式」交给新建的会话，避免改动蒙层与布局模块。
+    static PENDING_RECORD_HOTKEY_MODE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 标记下一次创建的截图蒙层进入录屏热键模式（由全局录屏快捷键在主线程调用）。
+pub(crate) fn arm_record_hotkey_mode() {
+    PENDING_RECORD_HOTKEY_MODE.with(|flag| flag.set(true));
+}
+
+/// 蒙层创建失败时清除待生效标记，避免后续普通截图误入录屏模式。
+pub(crate) fn disarm_record_hotkey_mode() {
+    PENDING_RECORD_HOTKEY_MODE.with(|flag| flag.set(false));
+}
+
+fn take_pending_record_hotkey_mode() -> bool {
+    PENDING_RECORD_HOTKEY_MODE.with(|flag| flag.take())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorFormat {
@@ -534,6 +557,8 @@ pub struct CaptureSession {
     pub show_ruler: bool,
     /// 一键框选直拷模式（默认 F4 触发）：框选/点选完区域立即复制到剪贴板并关闭，不弹出任何工具栏。
     pub quick_copy_mode: bool,
+    /// 全局录屏快捷键模式：框选松手后直接开始录屏，不展示工具栏；未产生有效选区则不启动录制。
+    pub record_hotkey_mode: bool,
     pub last_selection: Option<PhysicalRect>,
     pub snap_level: usize,
     pub hovered_snap: Option<PhysicalRect>,
@@ -592,6 +617,7 @@ impl CaptureSession {
             show_guide_enabled: true,
             show_ruler: false,
             quick_copy_mode: false,
+            record_hotkey_mode: false,
             last_selection: None,
             snap_level: 0,
             hovered_snap: None,
@@ -620,6 +646,7 @@ impl CaptureSession {
             polyline_drag_controls: Vec::new(),
             canvas: AnnotationCanvas::default(),
         };
+        session.set_record_hotkey_mode(take_pending_record_hotkey_mode());
         session.hovered_snap = session.find_snap_rect(cursor);
         session
     }
@@ -959,8 +986,25 @@ impl CaptureSession {
         self.auto_mask_request = None;
     }
 
-    /// 一键框选直拷模式下，一旦选区确定立即产出复制结果（不展示工具栏与样式条）。
+    /// 设置录屏热键模式：启用时复用一键直拷的无工具栏布局，
+    /// 用户框选松手后由 [`Self::finish_quick_copy_if_ready`] 直接产出录屏请求。
+    pub fn set_record_hotkey_mode(&mut self, enabled: bool) {
+        self.record_hotkey_mode = enabled;
+        if enabled {
+            self.quick_copy_mode = true;
+        }
+    }
+
+    /// 一键框选直拷或录屏热键模式下，一旦选区确定立即产出对应结果（不展示工具栏与样式条）。
+    ///
+    /// 录屏热键模式优先于直拷模式；未产生有效选区时返回 `None`，不启动录制。
     pub fn finish_quick_copy_if_ready(&self) -> Option<CaptureOutcome> {
+        if self.record_hotkey_mode {
+            return self
+                .selection
+                .filter(|sel| !sel.is_empty())
+                .map(CaptureOutcome::RecordScreen);
+        }
         if self.quick_copy_mode {
             self.selection.map(CaptureOutcome::CopyImage)
         } else {
@@ -3237,6 +3281,50 @@ mod tests {
                 100, 120, 320, 240
             )))
         );
+    }
+
+    #[test]
+    fn record_hotkey_mode_finishes_with_record_outcome_and_hides_toolbar() {
+        let mut s = test_session();
+        s.set_record_hotkey_mode(true);
+
+        s.on_left_down(PhysicalPoint::new(100, 120));
+        s.on_mouse_move(PhysicalPoint::new(420, 360));
+        s.on_left_up(PhysicalPoint::new(420, 360));
+
+        assert!(s.toolbar_layout().is_none());
+        assert!(s.style_bar_layout().is_none());
+        assert_eq!(
+            s.finish_quick_copy_if_ready(),
+            Some(CaptureOutcome::RecordScreen(PhysicalRect::new(
+                100, 120, 320, 240
+            )))
+        );
+    }
+
+    #[test]
+    fn record_hotkey_mode_without_selection_does_not_start_recording() {
+        let mut s = test_session();
+        s.set_record_hotkey_mode(true);
+
+        // 空白处单击未形成有效选区，不产生录屏结果
+        s.on_left_down(PhysicalPoint::new(20, 20));
+        s.on_left_up(PhysicalPoint::new(20, 20));
+        assert_eq!(s.selection, None);
+        assert_eq!(s.finish_quick_copy_if_ready(), None);
+    }
+
+    #[test]
+    fn normal_capture_mode_still_shows_toolbar_and_skips_quick_finish() {
+        let mut s = test_session();
+
+        s.on_left_down(PhysicalPoint::new(100, 120));
+        s.on_mouse_move(PhysicalPoint::new(420, 360));
+        s.on_left_up(PhysicalPoint::new(420, 360));
+
+        assert!(!s.record_hotkey_mode);
+        assert!(s.toolbar_layout().is_some());
+        assert_eq!(s.finish_quick_copy_if_ready(), None);
     }
 
     #[test]

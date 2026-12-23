@@ -1,4 +1,5 @@
 use pureshot_core::PhysicalRect;
+use pureshot_platform::hotkey::DEFAULT_RECORD_HOTKEY;
 use pureshot_platform::MAX_EXTRA_CAPTURE_HOTKEYS;
 
 use crate::floating_ui::{draw_modern_button, draw_panel_card, ButtonStyle, ButtonVariant};
@@ -6,6 +7,7 @@ use crate::text::{TextAlign, TextRun, TextStyle};
 use crate::theme::{PANEL_DIVIDER, TEXT_HINT, TOOLBAR_ICON, TOOLTIP_KEY_BG};
 
 use super::super::controls::PageCtx;
+use super::super::input::canonical_hotkey_label;
 use super::super::{ControlId, HitItem, HotkeyTarget};
 use super::TabView;
 
@@ -44,7 +46,7 @@ pub(super) fn render_shortcuts_tab(
         AddExtra,
     }
 
-    let mut hk_rows = Vec::with_capacity(4 + cfg.hotkey_capture_extra.len());
+    let mut hk_rows = Vec::with_capacity(8 + cfg.hotkey_capture_extra.len());
     hk_rows.push(ShortcutRowKind::Hotkey {
         target: HotkeyTarget::Capture,
         label: "全局唤起截图（主）".into(),
@@ -132,6 +134,28 @@ pub(super) fn render_shortcuts_tab(
         action_id: ControlId::ResetHotkey(HotkeyTarget::Translate),
         action_label: "默认",
         action_enabled: !cfg.hotkey_translate.is_empty(),
+    });
+    hk_rows.push(ShortcutRowKind::Hotkey {
+        target: HotkeyTarget::Record,
+        label: "屏幕录制".into(),
+        display: if cfg.hotkey_record.is_empty() {
+            let default_label = canonical_hotkey_label("", DEFAULT_RECORD_HOTKEY);
+            format!(
+                "默认 ({})",
+                view.active_hotkeys
+                    .record
+                    .as_deref()
+                    .unwrap_or(&default_label)
+            )
+        } else {
+            view.active_hotkeys
+                .record
+                .clone()
+                .unwrap_or_else(|| format!("{} (被占用)", cfg.hotkey_record))
+        },
+        action_id: ControlId::ResetHotkey(HotkeyTarget::Record),
+        action_label: "默认",
+        action_enabled: !cfg.hotkey_record.is_empty(),
     });
     hk_rows.push(ShortcutRowKind::Hotkey {
         target: HotkeyTarget::Pin,

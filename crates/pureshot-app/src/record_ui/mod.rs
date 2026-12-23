@@ -19,7 +19,9 @@ use std::time::Instant;
 
 use pureshot_core::{PhysicalPoint, PhysicalRect};
 use pureshot_platform::PlatformError;
-use pureshot_recorder::{AudioSource, RecordFormat};
+use pureshot_recorder::{
+    list_audio_devices, AudioDevices, AudioSelection, AudioSource, RecordFormat,
+};
 use tracing::info;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -30,8 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, KillTimer, RegisterClassW,
     SetTimer, SetWindowDisplayAffinity, ShowWindow, CS_HREDRAW, CS_VREDRAW, SW_HIDE,
     SW_SHOWNOACTIVATE, WDA_NONE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::floating_ui::{
@@ -46,9 +48,11 @@ use crate::theme::{ACCENT, DANGER};
 use self::hud_render::{HudGlyphCache, InputHudOverlay};
 use self::hud_state::{InputHudShared, LowLevelInputHook};
 use self::layout::{
-    fps_option_indices, hide_self_button_clickable, render_record_bar, render_record_popup,
-    RecordBarLayout, RecordBarRenderView, RecordBtn, RecordPhase, RecordPopupKind, DELAY_PRESETS,
-    FPS_PRESETS, GIF_FPS_INDICES,
+    audio_index_from_key, audio_source_key, clamp_device_scroll, device_id_at, device_id_stale,
+    device_popup_rows, device_popup_visible_rows, fps_option_indices, hide_self_button_clickable,
+    render_devices_popup, render_mouse_effects_popup, render_record_bar, render_record_popup,
+    DeviceGroup, DevicePopupRow, RecordBarLayout, RecordBarRenderView, RecordBtn, RecordPhase,
+    RecordPopupKind, DELAY_PRESETS, FPS_PRESETS, GIF_FPS_INDICES,
 };
 use self::worker::{RecorderWorker, WorkerParams};
 
@@ -78,6 +82,8 @@ struct RecordSessionState {
     tooltip: FloatingTooltip,
     esc_guard: GlobalEscGuard,
     layout: RecordBarLayout,
+    /// HUD / 烧录使用的原始 DPI 缩放；工具栏收窄时不影响 HUD 元素尺寸。
+    hud_scale: f32,
     fonts: FontSet,
     bar_bgra: Vec<u8>,
     phase: RecordPhase,
@@ -85,10 +91,16 @@ struct RecordSessionState {
     format_idx: usize,
     fps_idx: usize,
     audio_idx: usize,
+    speaker_id: String,
+    microphone_id: String,
+    devices: AudioDevices,
+    device_scroll: usize,
     show_input_hud: bool,
     hide_self: bool,
     hide_self_supported: bool,
     mouse_highlight: bool,
+    mouse_trail: bool,
+    click_effect: bool,
     hud_shared: Arc<InputHudShared>,
     hud_glyphs: Arc<HudGlyphCache>,
     _hud_hook: LowLevelInputHook,
@@ -115,10 +127,24 @@ impl RecordSessionState {
         self.hud_shared.set_excluded_rects(bar_rect, popup_rect);
     }
 
-    /// HUD 浮窗按需懒加载：键鼠提示与鼠标高亮任一开启时才创建，二者都关闭时不占资源。
+    /// HUD 浮窗按需懒加载：键鼠提示、鼠标高亮与鼠标轨迹任一开启时才创建。
     fn ensure_hud_overlay(&mut self) {
-        if self.hud_overlay.is_none() && (self.show_input_hud || self.mouse_highlight) {
-            self.hud_overlay = InputHudOverlay::new(self.rect, self.layout.m.scale);
+        if self.hud_overlay.is_none()
+            && (self.show_input_hud || self.mouse_highlight || self.mouse_trail)
+        {
+            self.hud_overlay = InputHudOverlay::new(self.rect, self.hud_scale);
+        }
+    }
+
+    fn hud_should_be_active(&self) -> bool {
+        self.show_input_hud || self.mouse_highlight || self.mouse_trail
+    }
+
+    fn hide_hud_overlay_if_inactive(&mut self) {
+        if !self.hud_should_be_active() {
+            if let Some(overlay) = self.hud_overlay.as_mut() {
+                overlay.hide();
+            }
         }
     }
 
@@ -144,6 +170,9 @@ impl RecordSessionState {
             hide_self: self.hide_self,
             hide_self_supported: self.hide_self_supported,
             mouse_highlight: self.mouse_highlight,
+            mouse_trail: self.mouse_trail,
+            speaker_custom: !self.speaker_id.trim().is_empty(),
+            microphone_custom: !self.microphone_id.trim().is_empty(),
             elapsed_secs: self.elapsed_secs,
             hovered: self.hovered,
             active_popup: self.active_popup,
@@ -187,8 +216,9 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
 
     let frame = HollowFrameWindow::new(rect, ACCENT)?;
     let scale = window_scale_factor(frame.hwnd());
-    let layout = RecordBarLayout::compute(scale);
-    let (bar_x, bar_y) = compute_floating_bar_pos(rect, layout.width, layout.m.bar_h, scale);
+    let layout = RecordBarLayout::compute_for_selection(scale, rect);
+    let (bar_x, bar_y) =
+        compute_floating_bar_pos(rect, layout.width, layout.m.bar_h, layout.m.scale);
 
     let hinstance = unsafe { GetModuleHandleW(None)? };
     let bar_wc = WNDCLASSW {
@@ -257,21 +287,28 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
         }
     }
 
-    // 恢复上次选择的容器格式、帧率、录制延迟、隐藏自身与鼠标高亮。
+    // 恢复上次选择的容器格式、帧率、录制延迟、隐藏自身、声音来源/设备与鼠标效果。
     let saved = crate::config::AppConfig::load();
     let show_input_hud = true;
     let hide_self_supported = supports_exclude_from_capture();
     let hide_self = saved.record_hide_self;
     let mouse_highlight = saved.record_mouse_highlight;
+    let mouse_trail = saved.record_mouse_trail;
+    let click_effect = saved.record_click_effect;
+    let audio_idx = audio_index_from_key(&saved.record_audio_source);
+    let speaker_id = saved.record_speaker_id.trim().to_string();
+    let microphone_id = saved.record_microphone_id.trim().to_string();
 
     let hud_shared = InputHudShared::new(rect, show_input_hud);
     hud_shared.set_mouse_highlight(mouse_highlight);
+    hud_shared.set_mouse_trail(mouse_trail);
+    hud_shared.set_click_effect(click_effect);
     let hud_glyphs = HudGlyphCache::new();
     let hud_hook = LowLevelInputHook::install(&hud_shared);
 
-    let tooltip = FloatingTooltip::new(scale)?;
+    let tooltip = FloatingTooltip::new(layout.m.scale)?;
     let bar_bgra = vec![0u8; (layout.width as usize) * (layout.m.bar_h as usize) * 4];
-    let fonts = FontSet::new(scale);
+    let fonts = FontSet::new(layout.m.scale);
 
     let saved_format_idx = usize::from(saved.record_format == "gif");
     let saved_fps_idx = FPS_PRESETS
@@ -299,17 +336,24 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
         tooltip,
         esc_guard,
         layout,
+        hud_scale: scale,
         fonts,
         bar_bgra,
         phase: RecordPhase::Idle,
         delay_idx: saved_delay_idx,
         format_idx: saved_format_idx,
         fps_idx: saved_fps_idx,
-        audio_idx: 1, // 默认采集系统声音
+        audio_idx,
+        speaker_id,
+        microphone_id,
+        devices: AudioDevices::default(),
+        device_scroll: 0,
         show_input_hud,
         hide_self,
         hide_self_supported,
         mouse_highlight,
+        mouse_trail,
+        click_effect,
         hud_shared,
         hud_glyphs,
         _hud_hook: hud_hook,
@@ -351,7 +395,7 @@ fn record_rect_center(state: &RecordSessionState) -> PhysicalPoint {
     )
 }
 
-/// 把当前选择的格式、帧率、录制延迟、隐藏自身与鼠标高亮写回配置，下次打开录屏沿用。
+/// 把当前选择的格式、帧率、录制延迟、隐藏自身、声音来源/设备与鼠标效果写回配置。
 fn save_record_prefs(state: &RecordSessionState) {
     let format = if RecordFormat::ALL[state.format_idx] == RecordFormat::Gif {
         "gif"
@@ -360,20 +404,37 @@ fn save_record_prefs(state: &RecordSessionState) {
     };
     let fps = FPS_PRESETS[state.fps_idx];
     let delay = DELAY_PRESETS[state.delay_idx];
+    let audio_source = audio_source_key(AudioSource::ALL[state.audio_idx]);
     let mut cfg = crate::config::AppConfig::load();
     if cfg.record_format != format
         || cfg.record_fps != fps
         || cfg.record_delay != delay
         || cfg.record_hide_self != state.hide_self
         || cfg.record_mouse_highlight != state.mouse_highlight
+        || cfg.record_audio_source != audio_source
+        || cfg.record_speaker_id != state.speaker_id
+        || cfg.record_microphone_id != state.microphone_id
+        || cfg.record_mouse_trail != state.mouse_trail
+        || cfg.record_click_effect != state.click_effect
     {
         cfg.record_format = format.to_string();
         cfg.record_fps = fps;
         cfg.record_delay = delay;
         cfg.record_hide_self = state.hide_self;
         cfg.record_mouse_highlight = state.mouse_highlight;
+        cfg.record_audio_source = audio_source.to_string();
+        cfg.record_speaker_id.clone_from(&state.speaker_id);
+        cfg.record_microphone_id.clone_from(&state.microphone_id);
+        cfg.record_mouse_trail = state.mouse_trail;
+        cfg.record_click_effect = state.click_effect;
         let _ = cfg.save();
     }
+}
+
+/// 空设备 ID 表示跟随系统默认，交给采集层回落。
+fn configured_device_id(id: &str) -> Option<String> {
+    let trimmed = id.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 fn close_active_record() {
@@ -405,26 +466,68 @@ fn render_active_popup(state: &RecordSessionState) {
     let (Some(kind), Some(placement)) = (state.active_popup, state.popup_placement.as_ref()) else {
         return;
     };
-    let fmt = RecordFormat::ALL[state.format_idx];
-    let selected = match kind {
-        RecordPopupKind::Delay => state.delay_idx,
-        RecordPopupKind::Format => state.format_idx,
-        RecordPopupKind::Fps => fps_option_indices(fmt)
-            .iter()
-            .position(|&i| i == state.fps_idx)
-            .unwrap_or(0),
-        RecordPopupKind::Audio => state.audio_idx,
-    };
-    render_record_popup(
-        state.popup_hwnd,
-        kind,
-        placement,
-        fmt,
-        selected,
-        state.popup_hovered,
-        &state.fonts,
-        state.layout.m.scale,
-    );
+    let scale = state.layout.m.scale;
+    match kind {
+        RecordPopupKind::Devices => render_devices_popup(
+            state.popup_hwnd,
+            placement,
+            &state.devices,
+            &state.speaker_id,
+            &state.microphone_id,
+            state.device_scroll,
+            state.popup_hovered,
+            &state.fonts,
+            scale,
+        ),
+        RecordPopupKind::MouseEffects => render_mouse_effects_popup(
+            state.popup_hwnd,
+            placement,
+            state.mouse_highlight,
+            state.mouse_trail,
+            state.click_effect,
+            state.popup_hovered,
+            &state.fonts,
+            scale,
+        ),
+        RecordPopupKind::Delay
+        | RecordPopupKind::Format
+        | RecordPopupKind::Fps
+        | RecordPopupKind::Audio => {
+            let fmt = RecordFormat::ALL[state.format_idx];
+            let selected = match kind {
+                RecordPopupKind::Delay => state.delay_idx,
+                RecordPopupKind::Format => state.format_idx,
+                RecordPopupKind::Fps => fps_option_indices(fmt)
+                    .iter()
+                    .position(|&i| i == state.fps_idx)
+                    .unwrap_or(0),
+                RecordPopupKind::Audio => state.audio_idx,
+                RecordPopupKind::Devices | RecordPopupKind::MouseEffects => 0,
+            };
+            render_record_popup(
+                state.popup_hwnd,
+                kind,
+                placement,
+                fmt,
+                selected,
+                state.popup_hovered,
+                &state.fonts,
+                scale,
+            );
+        }
+    }
+}
+
+/// 弹层行数：设备弹层受运行时设备数量与最大可见行数约束，其余弹层使用固定选项数。
+fn popup_row_count(state: &RecordSessionState, kind: RecordPopupKind) -> usize {
+    match kind {
+        RecordPopupKind::Devices => {
+            let total = device_popup_rows(&state.devices).len();
+            device_popup_visible_rows(total)
+        }
+        RecordPopupKind::MouseEffects => layout::MOUSE_EFFECT_LABELS.len(),
+        _ => kind.items_for(RecordFormat::ALL[state.format_idx]).len(),
+    }
 }
 
 fn update_active_popup_placement(state: &mut RecordSessionState) -> bool {
@@ -435,14 +538,25 @@ fn update_active_popup_placement(state: &mut RecordSessionState) -> bool {
     let scale = state.layout.m.scale;
     let card_w = (kind.card_width_base() * scale).round() as i32;
     let anchor = state.layout.button_rect(kind.trigger_button());
-    state.popup_placement = compute_popover_placement(
-        state.bar_hwnd,
-        anchor,
-        card_w,
-        kind.items_for(RecordFormat::ALL[state.format_idx]).len(),
-        scale,
-    );
+    let rows = popup_row_count(state, kind);
+    state.popup_placement = compute_popover_placement(state.bar_hwnd, anchor, card_w, rows, scale);
     state.popup_placement.is_some()
+}
+
+/// 配置中保存的设备已被拔出时回到「跟随系统默认」；枚举结果为空（无设备或枚举失败）时保留原配置。
+fn normalize_device_ids(state: &mut RecordSessionState) {
+    let mut cleared = false;
+    if device_id_stale(&state.devices.speakers, &state.speaker_id) {
+        state.speaker_id.clear();
+        cleared = true;
+    }
+    if device_id_stale(&state.devices.microphones, &state.microphone_id) {
+        state.microphone_id.clear();
+        cleared = true;
+    }
+    if cleared {
+        save_record_prefs(state);
+    }
 }
 
 fn set_active_popup(state: &mut RecordSessionState, next: Option<RecordPopupKind>) {
@@ -451,6 +565,12 @@ fn set_active_popup(state: &mut RecordSessionState, next: Option<RecordPopupKind
     }
     state.active_popup = next;
     state.popup_hovered = None;
+    if next == Some(RecordPopupKind::Devices) {
+        // 设备可能热插拔：每次打开都重新枚举，并把滚动位置归零。
+        state.devices = list_audio_devices();
+        state.device_scroll = 0;
+        normalize_device_ids(state);
+    }
     if next.is_some() {
         state.tooltip.hide();
         if update_active_popup_placement(state) {
@@ -490,8 +610,12 @@ fn begin_recording_now(state: &mut RecordSessionState) {
         fps: FPS_PRESETS[state.fps_idx],
         delay_secs: DELAY_PRESETS[state.delay_idx],
         format: RecordFormat::ALL[state.format_idx],
-        audio: AudioSource::ALL[state.audio_idx],
-        scale: state.layout.m.scale,
+        audio: AudioSelection {
+            source: AudioSource::ALL[state.audio_idx],
+            speaker_id: configured_device_id(&state.speaker_id),
+            microphone_id: configured_device_id(&state.microphone_id),
+        },
+        scale: state.hud_scale,
         burn_hud,
         hud: Arc::clone(&state.hud_shared),
         glyphs: Arc::clone(&state.hud_glyphs),
@@ -524,7 +648,11 @@ unsafe extern "system" fn record_popup_wnd_proc(
                         track_mouse_leave(hwnd);
                         state.tracking_popup = true;
                     }
-                    let next = state.popup_placement.as_ref().and_then(|p| p.hit_item(pt));
+                    let next = state
+                        .popup_placement
+                        .as_ref()
+                        .and_then(|p| p.hit_item(pt))
+                        .filter(|&index| popup_row_selectable(state, index));
                     if next != state.popup_hovered {
                         state.popup_hovered = next;
                         render_active_popup(state);
@@ -538,6 +666,30 @@ unsafe extern "system" fn record_popup_wnd_proc(
                 if let Some(state) = slot.borrow_mut().as_mut() {
                     state.tracking_popup = false;
                     if state.popup_hovered.take().is_some() {
+                        render_active_popup(state);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+            ACTIVE_RECORD.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    if state.active_popup != Some(RecordPopupKind::Devices) || delta == 0 {
+                        return;
+                    }
+                    let total = device_popup_rows(&state.devices).len();
+                    let visible = device_popup_visible_rows(total);
+                    let max_scroll = total.saturating_sub(visible);
+                    let next = if delta > 0 {
+                        state.device_scroll.saturating_sub(1)
+                    } else {
+                        (state.device_scroll + 1).min(max_scroll)
+                    };
+                    if next != state.device_scroll {
+                        state.device_scroll = next;
+                        state.popup_hovered = None;
                         render_active_popup(state);
                     }
                 }
@@ -565,8 +717,11 @@ unsafe extern "system" fn record_popup_wnd_proc(
                 if let Some(state) = slot.borrow_mut().as_mut() {
                     let hit = state.popup_placement.as_ref().and_then(|p| p.hit_item(pt));
                     if let (Some(kind), Some(idx)) = (state.active_popup, hit) {
-                        match kind {
-                            RecordPopupKind::Delay => state.delay_idx = idx,
+                        let keep_open = match kind {
+                            RecordPopupKind::Delay => {
+                                state.delay_idx = idx;
+                                false
+                            }
                             RecordPopupKind::Format => {
                                 state.format_idx = idx;
                                 if RecordFormat::ALL[idx] == RecordFormat::Gif
@@ -574,21 +729,42 @@ unsafe extern "system" fn record_popup_wnd_proc(
                                 {
                                     state.fps_idx = 0; // GIF 仅支持 15/30FPS，24/60 回落 15
                                 }
+                                false
                             }
                             RecordPopupKind::Fps => {
                                 let fmt = RecordFormat::ALL[state.format_idx];
                                 if let Some(&fps_idx) = fps_option_indices(fmt).get(idx) {
                                     state.fps_idx = fps_idx;
                                 }
+                                false
                             }
-                            RecordPopupKind::Audio => state.audio_idx = idx,
-                        }
-                        set_active_popup(state, None);
+                            RecordPopupKind::Audio => {
+                                state.audio_idx = idx;
+                                save_record_prefs(state);
+                                false
+                            }
+                            RecordPopupKind::Devices => {
+                                handle_devices_popup_click(state, idx);
+                                true
+                            }
+                            RecordPopupKind::MouseEffects => {
+                                handle_mouse_effects_popup_click(state, idx);
+                                true
+                            }
+                        };
                         if matches!(
                             kind,
                             RecordPopupKind::Delay | RecordPopupKind::Format | RecordPopupKind::Fps
                         ) {
                             save_record_prefs(state);
+                        }
+                        if keep_open {
+                            render_active_popup(state);
+                            unsafe {
+                                let _ = InvalidateRect(state.bar_hwnd, None, false);
+                            }
+                        } else {
+                            set_active_popup(state, None);
                         }
                     }
                 }
@@ -597,6 +773,83 @@ unsafe extern "system" fn record_popup_wnd_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// 设备弹层的分组标题不可悬停/点选，其余弹层所有行都可交互。
+fn popup_row_selectable(state: &RecordSessionState, visible_index: usize) -> bool {
+    if state.active_popup != Some(RecordPopupKind::Devices) {
+        return true;
+    }
+    let rows = device_popup_rows(&state.devices);
+    let visible = device_popup_visible_rows(rows.len());
+    let scroll = clamp_device_scroll(rows.len(), visible, state.device_scroll);
+    rows.get(scroll + visible_index)
+        .is_some_and(|row| matches!(row, DevicePopupRow::Option(..)))
+}
+
+fn handle_devices_popup_click(state: &mut RecordSessionState, visible_index: usize) {
+    let rows = device_popup_rows(&state.devices);
+    let visible = device_popup_visible_rows(rows.len());
+    let scroll = clamp_device_scroll(rows.len(), visible, state.device_scroll);
+    let Some(&row) = rows.get(scroll + visible_index) else {
+        return;
+    };
+    let DevicePopupRow::Option(group, option) = row else {
+        return;
+    };
+    let id = match group {
+        DeviceGroup::Speakers => device_id_at(&state.devices.speakers, option),
+        DeviceGroup::Microphones => device_id_at(&state.devices.microphones, option),
+    };
+    match group {
+        DeviceGroup::Speakers => state.speaker_id = id,
+        DeviceGroup::Microphones => state.microphone_id = id,
+    }
+    save_record_prefs(state);
+}
+
+fn handle_mouse_effects_popup_click(state: &mut RecordSessionState, index: usize) {
+    match index {
+        0 => set_mouse_highlight(state, !state.mouse_highlight),
+        1 => {
+            state.mouse_trail = !state.mouse_trail;
+            state.hud_shared.set_mouse_trail(state.mouse_trail);
+            if state.mouse_trail {
+                state.ensure_hud_overlay();
+            } else {
+                state.hide_hud_overlay_if_inactive();
+            }
+        }
+        2 => {
+            state.click_effect = !state.click_effect;
+            state.hud_shared.set_click_effect(state.click_effect);
+        }
+        _ => return,
+    }
+    save_record_prefs(state);
+}
+
+fn set_mouse_highlight(state: &mut RecordSessionState, enabled: bool) {
+    state.mouse_highlight = enabled;
+    state.hud_shared.set_mouse_highlight(enabled);
+    if enabled {
+        state.ensure_hud_overlay();
+    } else {
+        state.hide_hud_overlay_if_inactive();
+    }
+}
+
+fn toggle_mouse_effects_popup() {
+    ACTIVE_RECORD.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            let next = if state.active_popup == Some(RecordPopupKind::MouseEffects) {
+                None
+            } else {
+                Some(RecordPopupKind::MouseEffects)
+            };
+            set_active_popup(state, next);
+        }
+    });
 }
 
 unsafe extern "system" fn bar_wnd_proc(
@@ -692,12 +945,12 @@ unsafe extern "system" fn bar_wnd_proc(
                         Some(RecordBtn::TimerDelay | RecordBtn::Format | RecordBtn::Fps) => {
                             s.phase == RecordPhase::Idle
                         }
-                        Some(RecordBtn::Audio) => {
+                        Some(RecordBtn::Audio | RecordBtn::Devices) => {
                             s.phase == RecordPhase::Idle
                                 && RecordFormat::ALL[s.format_idx] == RecordFormat::Mp4
                         }
                         Some(RecordBtn::HideSelf) => hide_self_button_clickable(&view),
-                        Some(RecordBtn::KeyMouseHud | RecordBtn::MouseHighlight) => true,
+                        Some(RecordBtn::KeyMouseHud | RecordBtn::MouseEffects) => true,
                         Some(RecordBtn::PauseToggle) => {
                             matches!(s.phase, RecordPhase::Recording | RecordPhase::Paused)
                         }
@@ -757,6 +1010,8 @@ fn handle_bar_click(hwnd: HWND, pt: pureshot_core::PhysicalPoint) {
         Some(Ok(RecordBtn::Format)) => toggle_popup(RecordPopupKind::Format, true),
         Some(Ok(RecordBtn::Fps)) => toggle_popup(RecordPopupKind::Fps, true),
         Some(Ok(RecordBtn::Audio)) => toggle_popup(RecordPopupKind::Audio, false),
+        Some(Ok(RecordBtn::Devices)) => toggle_popup(RecordPopupKind::Devices, false),
+        Some(Ok(RecordBtn::MouseEffects)) => toggle_mouse_effects_popup(),
         Some(Ok(RecordBtn::HideSelf)) => {
             ACTIVE_RECORD.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
@@ -780,32 +1035,10 @@ fn handle_bar_click(hwnd: HWND, pt: pureshot_core::PhysicalPoint) {
                     state.hud_shared.set_enabled(state.show_input_hud);
                     if state.show_input_hud {
                         state.ensure_hud_overlay();
-                    } else if !state.mouse_highlight {
-                        if let Some(overlay) = state.hud_overlay.as_mut() {
-                            overlay.hide();
-                        }
+                    } else {
+                        state.hide_hud_overlay_if_inactive();
                     }
                     refresh_button_tooltip(state, hwnd, RecordBtn::KeyMouseHud);
-                    unsafe {
-                        let _ = InvalidateRect(hwnd, None, false);
-                    }
-                }
-            });
-        }
-        Some(Ok(RecordBtn::MouseHighlight)) => {
-            ACTIVE_RECORD.with(|slot| {
-                if let Some(state) = slot.borrow_mut().as_mut() {
-                    state.mouse_highlight = !state.mouse_highlight;
-                    state.hud_shared.set_mouse_highlight(state.mouse_highlight);
-                    if state.mouse_highlight {
-                        state.ensure_hud_overlay();
-                    } else if !state.show_input_hud {
-                        if let Some(overlay) = state.hud_overlay.as_mut() {
-                            overlay.hide();
-                        }
-                    }
-                    save_record_prefs(state);
-                    refresh_button_tooltip(state, hwnd, RecordBtn::MouseHighlight);
                     unsafe {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
@@ -920,7 +1153,7 @@ fn handle_bar_timer(timer_id: usize) {
                     should_close = true;
                 }
             } else if timer_id == TIMER_HUD {
-                if state.show_input_hud || state.mouse_highlight {
+                if state.hud_should_be_active() {
                     let now = Instant::now();
                     let snap = state.hud_shared.snapshot(now);
                     if let Some(overlay) = state.hud_overlay.as_mut() {

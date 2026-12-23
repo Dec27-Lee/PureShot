@@ -5,8 +5,8 @@
 //! - 桌面复制会话、D3D11 设备和 staging 纹理在 [`DxgiRegionCapturer::new`] 时建立一次，
 //!   整个录制期间复用（`capture_dxgi` 每次调用都重建，只适合单次截图）；
 //! - 每帧只把与录制选区相交的那块 `CopySubresourceRegion` 回读，不下载整块桌面；
-//! - `AcquireNextFrame` 使用零超时非阻塞语义，桌面静止时返回 `false` 由调用方复用上一帧
-//!   （DXGI 在画面无变化时不产生新帧，这是正常语义而非错误）；
+//! - `AcquireNextFrame` 使用短超时（约半个帧间隔）：桌面静止时会超时返回 `false`，
+//!   由调用方复用上一帧；有变化时等待到下一次呈现，避免零超时与 DWM 呈现相位错位；
 //! - 系统光标按 `GetFramePointerShape` 提供的形状合成进帧，与 GDI 路径的可见效果一致。
 //!
 //! 截图 / 贴图 / 长截图链路仍走 `capture_desktop`，本模块不影响它们。
@@ -35,6 +35,9 @@ use crate::error::CaptureError;
 
 /// 首帧等待预算：桌面静止时 DXGI 不出帧，超过这个时间才判定本次采集失败。
 const FIRST_FRAME_BUDGET: Duration = Duration::from_millis(300);
+/// 每轮采集等待新帧的超时：约 30fps 的半个帧间隔。
+/// 零超时会在桌面更新与采集节拍相位错位时反复空转，实测录制帧率掉到 12–25 fps。
+const ACQUIRE_TIMEOUT_MS: u32 = 15;
 
 struct FrameRelease(IDXGIOutputDuplication);
 
@@ -83,8 +86,10 @@ impl OutputSession {
         let mut fresh = false;
 
         match unsafe {
+            // 短超时等待：0 会让采集节拍与 DWM 呈现相位错位时大量空转
+            // （实测录制掉到 12–25 fps）；等待半个帧间隔能对齐到下一次呈现。
             self.duplication
-                .AcquireNextFrame(0, &mut info, &mut resource)
+                .AcquireNextFrame(ACQUIRE_TIMEOUT_MS, &mut info, &mut resource)
         } {
             Ok(()) => {
                 let _release = FrameRelease(self.duplication.clone());
