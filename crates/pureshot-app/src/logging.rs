@@ -140,8 +140,9 @@ pub fn init_logging() {
     let _ = tracing::subscriber::set_global_default(subscriber);
 }
 
-/// 安装 panic 钩子：在 `panic = "abort"` 下进程会立刻终止，
-/// 只有在这里落盘才能留下崩溃位置（文件:行号、消息、线程名）。
+/// 安装 panic 钩子：release 使用 `panic = "unwind"`，窗口过程有 `catch_unwind` 兜底；
+/// 钩子在任何 panic 展开前落盘崩溃位置（文件:行号、消息、线程名），
+/// 即使后续被兜底吞掉也能从日志追溯。
 ///
 /// 崩溃前累计的信息随后可从 `error.log` 与设置页「导出诊断日志」中取得。
 pub fn install_panic_hook() {

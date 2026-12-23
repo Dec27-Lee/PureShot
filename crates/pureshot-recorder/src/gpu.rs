@@ -15,7 +15,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
     D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Media::MediaFoundation::{
     IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFSample, MFCreateDXGIDeviceManager,
     MF_SOURCE_READER_D3D_MANAGER,
@@ -113,6 +115,11 @@ impl D3dReader {
             if width == 0 || height == 0 {
                 return None;
             }
+            // 只接受 4 字节 BGRA/RGB 纹理：其他格式（如驱动忽略 RGB32 请求给出 NV12）
+            // 映射区更小，按 width*4 拷贝会越界；返回 None 让调用方回退 CPU 路径。
+            if format != DXGI_FORMAT_B8G8R8A8_UNORM && format != DXGI_FORMAT_B8G8R8X8_UNORM {
+                return None;
+            }
             let need_new = self.staging.as_ref().is_none_or(|staging| {
                 staging.width != width || staging.height != height || staging.format != format
             });
@@ -167,6 +174,10 @@ impl D3dReader {
                 return None;
             }
             let row_bytes = width as usize * 4;
+            if (mapped.RowPitch as usize) < row_bytes {
+                self.context.Unmap(&staging.texture, 0);
+                return None;
+            }
             let mut bgra = vec![0u8; row_bytes * height as usize];
             for row in 0..height as usize {
                 let src = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);

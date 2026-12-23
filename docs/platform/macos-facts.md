@@ -2,6 +2,16 @@
 
 > **阶段 0 模板，不是实测报告。** 本文尚未登记任何 spike、CI 或真实 Mac 验证证据，以下全部是待验证项。「待填写」不得预先改成「通过」。Apple 文档、目标选型和调研结论只能作为设计输入，不能包装成本机实测。
 
+## 0. 当前实现状态（2026-12-23）
+
+- `crates/pureshot-app-macos` 已建立 MVP 壳层：菜单栏常驻、主显示器单帧抓屏、矩形选区、复制/保存 PNG、屏幕录制权限引导；打包脚本与 `macos-app` CI Job 已配置。
+- 已实际执行的只有：Windows 本机对 `aarch64-apple-darwin` 目标的 `cargo check`/`cargo clippy`（类型检查，不链接、不运行）。
+- **未执行**：真实 macOS 编译、链接、运行、TCC 授权、覆盖窗键盘焦点、剪贴板/保存面板互操作、Gatekeeper、CI Job 运行。
+- 标准 GitHub-hosted macOS runner（2026-12 核对）：`macos-15` / `macos-26` 为 arm64（M1，3 核 / 7 GB 内存），`macos-15-intel` / `macos-26-intel` 为 Intel；官方列表已不再包含 `macos-14`，CI 已改用 `macos-15`。公共仓库的标准 runner 分钟免费。
+- `pureshot-macos --self-test` 可在无屏幕权限的情况下验证 AppKit/CoreGraphics 链接、PNG 编码与剪贴板。
+- MVP 抓屏暂用 `CGDisplayCreateImage`（macOS 14 起弃用但可用）；`SCScreenshotManager` 仍是目标方案，待首轮真机反馈后迁移。
+- ad-hoc 签名每次构建可能变化，TCC 会按新应用处理；正式分发需要 Developer ID 签名与公证。
+
 ## 证据状态约定
 
 - **待 spike**：需要在 macOS 环境实际运行探针，并记录命令、环境、输出和局限；spike 只证明本次探针覆盖的行为。
@@ -23,6 +33,7 @@
 | 待验证项 | 所需证据 | 证据状态 | 实际结果与证据位置 |
 | --- | --- | --- | --- |
 | `SCScreenshotManager` 单帧抓屏及 CGImage → BGRA 转换 | 抓屏 spike 的输入/输出与像素核对 | 待 spike | 待填写 |
+| `CGDisplayCreateImage`（MVP 临时路径）在 macOS 14/15 的实际输出与弃用影响 | 真实 Mac 抓屏结果与系统版本记录 | 待真实 Mac | 待填写 |
 | 光标合成、黑帧/失败处理及多显示器数据传入 | 异常与多显示器探针记录 | 待 spike | 待填写 |
 | macOS 抓屏代码的编译、链接和非交互测试 | 阶段 2 macOS runner 日志 | 待 CI | 待填写 |
 | TCC 首次授权、授权后重启及失败恢复 | 真实 Mac 权限验收记录 | 待真实 Mac | 待填写 |
@@ -74,6 +85,7 @@
 | 待验证项 | 所需证据 | 证据状态 | 实际结果与证据位置 |
 | --- | --- | --- | --- |
 | macOS fmt、clippy、test 和 release 编译、链接 | 阶段 2 macOS runner 日志 | 待 CI | 待填写 |
+| `macos-app` Job 构建 MVP、打包 `.app` 并上传 zip | Actions 实际运行日志与产物 | 待 CI | 待填写 |
 | `.app` 打包及可安装产物 | 阶段 2 打包日志与产物清单 | 待 CI | 待填写 |
 | Developer ID 签名 | 凭据可用时的实际签名日志 | 待 CI | 待填写 |
 | 公证与装订 | 凭据可用时的实际公证/装订日志 | 待 CI | 待填写 |

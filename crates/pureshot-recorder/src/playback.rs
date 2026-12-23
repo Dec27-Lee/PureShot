@@ -1192,6 +1192,11 @@ fn push_audio(shared: &Shared, audio: DecodedAudio) -> QueueOutcome {
         if st.stop || st.seek_target.is_some() || !st.playing {
             return QueueOutcome::Aborted;
         }
+        // 音频渲染线程已失效（设备掉线等）：队列再无消费者，继续等待会死锁。
+        if shared.audio_state.load(Ordering::SeqCst) == AUDIO_DISABLED {
+            st.audio_q.clear();
+            return QueueOutcome::Aborted;
+        }
         if st.audio_q.is_empty() {
             st.audio_base_ms = audio.pts_ms;
             st.audio_base_frames = 0;

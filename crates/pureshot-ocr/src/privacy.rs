@@ -158,11 +158,13 @@ fn bounds_for_match(
 }
 
 /// 计算每个 word 在整行文本中的字符区间；OCR 偶尔给出错位文本，找不到的 word 直接跳过。
+/// `text` 已按 `normalize_wide_char` 归一化，word 文本必须做同样归一化后再匹配，
+/// 否则含全角数字/长横线的 word 找不到，命中串边缘会漏出未打码部分。
 fn word_char_spans(text: &[char], words: &[OcrWord]) -> Vec<(usize, usize, PhysicalRect)> {
     let mut spans = Vec::with_capacity(words.len());
     let mut cursor = 0usize;
     for word in words {
-        let needle: Vec<char> = word.text.chars().collect();
+        let needle: Vec<char> = word.text.chars().map(normalize_wide_char).collect();
         if needle.is_empty() || cursor > text.len() {
             continue;
         }
@@ -1103,6 +1105,24 @@ mod tests {
         assert_eq!(hit[0].bounds, pad_and_clamp(first.union(&second)));
         assert_eq!(hit[0].bounds.x, 68);
         assert_eq!(hit[0].bounds.right(), 210);
+    }
+
+    #[test]
+    fn full_width_word_text_still_contributes_to_mask_bounds() {
+        let label = PhysicalRect::new(0, 80, 40, 20);
+        let first = PhysicalRect::new(50, 80, 70, 20);
+        let second = PhysicalRect::new(130, 80, 40, 20);
+        let line = ocr_line(
+            "电话 1380013 ８０００",
+            PhysicalRect::new(0, 80, 260, 20),
+            &[("电话", label), ("1380013", first), ("８０００", second)],
+        );
+
+        let hit = detect_sensitive_text(&ocr_result(vec![line]));
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].kind, SensitiveKind::Phone);
+        // 全角数字的 word 归一化后仍必须参与外接矩形，否则后四位会裸露。
+        assert_eq!(hit[0].bounds, pad_and_clamp(first.union(&second)));
     }
 
     #[test]

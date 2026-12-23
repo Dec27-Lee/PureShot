@@ -1181,6 +1181,27 @@ pureshot-app-macos  新：AppKit 壳层
   - 交付替换记录（用户选择「结束进程并替换」后执行）：替换前目标为第 49 轮 **2,969,600 字节**、SHA-256 `1D9284E52352C5B69AF20BD2E3B5C04D57CC3AD79C7FA65D44DE31F0B2E6D4B3`，被 PID 64044 占用；旧文件备份至 `.temp/text-label/pureshot-pre-round50-1D9284E5.exe` 并核对哈希一致。结束进程后首次覆盖因文件句柄未释放失败（目标未变），等待进程退出后重试成功；替换后目标与源文件同为 **2,970,112 字节**、SHA-256 `C938BBC756AED61E5B990C92A87D99E25764C49AF731DAF34D713AD3A5BA93F0`；未自动启动，未动目录内其他文件。
   - 用户实机复测（2026-12-23）：重新导出后回复「这次好了，没问题了」，确认导出速度与尾部卡顿问题均已解决；第 49–50 轮导出优化验收通过。
 
+- [x] 第 51 轮：全仓代码审查与关键缺陷修复（2026-12-23 自动门禁完成）
+  - 来源：用户执行 `/code-review max`（全工作树，462k tokens），共 15 条发现：7 条 important、2 条 pre-existing、6 条 nit。
+  - 本轮修复：
+    1. **剪辑导出忙循环卡死**（`trim.rs`，第 50 轮引入）：视频先于音频 EOS 时视频时钟冻结，音频循环不再读取，`audio_eos` 永远为 false，外层循环 100% CPU 空转且取消无效。音频循环条件改为「视频 EOS 时继续读到音频 EOS 或越过出点」；完整 27 秒文件导出复测 14.3s（1.88x 实时），无卡顿。
+    2. **翻译目标语言白名单**（`config.rs`）：改为与 `pureshot_ocr::TARGET_LANGUAGES` 共用 17 项，修复 zh-TW/fr/de 等 12 种语言写盘后被静默丢弃；`merge_record_prefs_from` 同时合并磁盘 `translate_target_lang`，修复翻译窗口切换语言后被其他保存覆盖回旧值。
+    3. **点击强化独立开关**（`record_ui/hud_state.rs`、`mod.rs`、`layout.rs`）：`push_click`、`snapshot` 波纹、`is_active`、HUD 浮窗活跃条件与工具栏按钮激活态全部按 `click_effect` 独立判断，不再依赖「键鼠提示」；原测试中「键鼠提示关闭时不记录波纹」的旧断言改为验证独立性。
+    4. **剪贴板 DROPFILES 未初始化**（`record_result.rs`）：`GlobalAlloc` 加 `GMEM_ZEROINIT`，不再把未初始化堆内存作为拖放坐标交给其他进程。
+    5. **打码区域合并**（`session/mod.rs`）：并集扩张后反复扫描到无重叠；新增「扩张覆盖更早矩形」回归用例。
+    6. **GPU 读回格式校验**（`gpu.rs`）：仅接受 `B8G8R8A8/B8G8R8X8` 且 `RowPitch >= width*4`，否则回退 CPU，避免非 BGRA 纹理越界读取。
+    7. **音频队列背压**（`playback.rs`）：音频线程失效（`AUDIO_DISABLED`）时 `push_audio` 直接清队返回，避免解码线程永久阻塞。
+    8. **录屏热键状态显示**（`settings_ui/pages/shortcuts.rs`）：注册失败时显示「默认 (未绑定)」，不再把失败的默认值显示成已生效。
+    9. **打码 word 归一化**（`pureshot-ocr/privacy.rs`）：`word_char_spans` 先对 word 文本做 `normalize_wide_char` 再匹配；新增全角数字词参与外接矩形的回归测试（修复「1380013 ８０００」后四位裸露）。
+    10. **文档同步**（`docs/design/principles.md`、`docs/runtime/build-and-verify.md`、`logging.rs`）：`panic = "unwind"` 与 catch_unwind 兜底、约 +736 KB 展开表代价写入维护者文档，不再写 `panic="abort"`。
+  - 暂缓项（记录原因，不在本轮改）：
+    - 预览播放读到 EOS 即结束，结尾约 0.5s 音频/1–2 帧视频被截掉：需重设「播放结束」判定为队列播完，改动集中在播放状态机，留待预览体验专项。
+    - GPU 纹理 `ManuallyDrop` 不 Release：第 45 轮实测 `from_raw` 后 Release 会破坏帧池并崩溃，属有意取舍；泄漏按解码器帧池有界，暂保持并保留注释。
+    - `mp4.rs` 帧时长钳制 10–1000ms 导致静止段音画漂移（pre-existing）：需改录制时间戳策略（按 job.pts 或补帧），单独立项评估。
+    - 快捷键提示卡在 1366×768@150% / 1920×1080@200% 超出屏幕被隐藏：需要面板按可用高度缩放/减行，属布局专项。
+  - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo test --workspace -- --list`、`cargo build --release` 全部退出 0；`cargo clippy -p pureshot-app-macos --target aarch64-apple-darwin --all-targets -- -D warnings` 退出 0；工作区 **342 passed、17 ignored，共 359 个测试定义**（+1 OCR 归一化回归）；release **2,970,112 字节**，SHA-256 `CF8295A72CAFFBCE1E25F167181F34D6571DC4D2767FBA99AA179FE28A9705A6`。未 commit／push／tag／Release。
+  - 证据边界：忙循环修复以真实文件整段导出复测，未构造「音频轨更长」的确定性夹具；预览结尾截断、GPU 引用、静止段漂移三项仍存在，未修复前不得声称已解决。
+
 ### 5. 后续轮次记录模板
 
 ```markdown

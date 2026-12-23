@@ -544,6 +544,25 @@ pub(crate) fn merge_auto_mask_rects(
         }
         merged.push(candidate);
     }
+
+    // 并集扩张后的外接矩形可能覆盖更早加入的矩形（前面的元素不会重检），
+    // 最后反复扫描直到没有相交对，避免输出相互重叠的打码区。
+    loop {
+        let mut overlapping = None;
+        'scan: for i in 0..merged.len() {
+            for j in (i + 1)..merged.len() {
+                if merged[i].intersect(&merged[j]).is_some() {
+                    overlapping = Some((i, j));
+                    break 'scan;
+                }
+            }
+        }
+        let Some((i, j)) = overlapping else {
+            break;
+        };
+        let other = merged.swap_remove(j);
+        merged[i] = merged[i].union(&other);
+    }
     merged
 }
 
@@ -3855,6 +3874,17 @@ mod tests {
         assert_eq!(
             merge_auto_mask_rects(&duplicate, selection),
             vec![PhysicalRect::new(105, 205, 120, 22)]
+        );
+
+        // 并集扩张后覆盖更早加入的矩形时，必须继续合并到没有重叠为止。
+        let expansion = [
+            PhysicalRect::new(12, 0, 2, 4),
+            PhysicalRect::new(0, 0, 10, 10),
+            PhysicalRect::new(5, 5, 10, 10),
+        ];
+        assert_eq!(
+            merge_auto_mask_rects(&expansion, selection),
+            vec![PhysicalRect::new(100, 200, 15, 15)]
         );
     }
 

@@ -454,6 +454,10 @@ impl AppConfig {
         self.record_microphone_id = disk.record_microphone_id.clone();
         self.record_mouse_trail = disk.record_mouse_trail;
         self.record_click_effect = disk.record_click_effect;
+        // 翻译窗口也会直接写盘目标语言；主程序内存快照里是旧值，直接保存会覆盖回去。
+        if !disk.translate_target_lang.is_empty() {
+            self.translate_target_lang = disk.translate_target_lang.clone();
+        }
     }
 
     /// 保存配置，但保留磁盘上由录屏浮窗独立写入的最新录屏偏好。
@@ -1097,7 +1101,11 @@ impl AppConfig {
                 "translate_api_key" => cfg.translate_api_key = unescape_toml(val),
                 "translate_target_lang" => {
                     let s = unescape_toml(val);
-                    if matches!(s.as_str(), "auto" | "zh-CN" | "en" | "ja" | "ko") {
+                    // 白名单与设置页/翻译窗口共用同一份语言表，避免新增语言写盘后被丢弃。
+                    if pureshot_ocr::TARGET_LANGUAGES
+                        .iter()
+                        .any(|(code, _)| *code == s)
+                    {
                         cfg.translate_target_lang = s;
                     }
                 }

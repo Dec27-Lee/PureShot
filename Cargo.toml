@@ -9,10 +9,11 @@ members = [
     "crates/pureshot-stitch",
     "crates/pureshot-recorder",
     "crates/pureshot-app",
+    "crates/pureshot-app-macos",
 ]
 
 [workspace.package]
-version = "0.5.4"
+version = "0.5.5"
 edition = "2021"
 license = "MIT"
 

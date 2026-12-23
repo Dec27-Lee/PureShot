@@ -55,7 +55,7 @@
 ## 硬规则
 
 - **当前 Windows 依赖方向**：`pureshot-core` ← `pureshot-ui` ← `pureshot-app`；`pureshot-core` ← `pureshot-platform`/`pureshot-capture`/`pureshot-ocr`/`pureshot-stitch`/`pureshot-recorder` ← `pureshot-app`；`core` 禁止引入 Win32 依赖，`ui` 共享层不得泄漏平台副作用。
-- **目标双平台边界（分阶段实施）**：`pureshot-ui` 已建立并完成 B1/B0/B2/B2c/B2d/B2e/B2f/B2g 的 Windows 自动门禁，阶段 1 零散抽取已结束，后续共享模块必须根据真实壳层或配置契约重新冻结垂直切片；`pureshot-app-macos` 计划在阶段 3 建立。目标共享层不直接调用 Win32、不持有 `HWND`、不访问注册表，平台副作用只留在 facade 或壳层；`core`/`stitch` 保持纯逻辑。每批公共类型、签名、依赖边和文件边界必须先由主会话冻结，目标图不代替接口基线。
+- **目标双平台边界（分阶段实施）**：`pureshot-ui` 已建立并完成 B1/B0/B2/B2c/B2d/B2e/B2f/B2g 的 Windows 自动门禁，阶段 1 零散抽取已结束，后续共享模块必须根据真实壳层或配置契约重新冻结垂直切片；`pureshot-app-macos` 已建 MVP 壳层（菜单栏截图，仅完成类型检查，未在真实 macOS 构建或真机验证），阶段 3 其余能力待实施。目标共享层不直接调用 Win32、不持有 `HWND`、不访问注册表，平台副作用只留在 facade 或壳层；`core`/`stitch` 保持纯逻辑。每批公共类型、签名、依赖边和文件边界必须先由主会话冻结，目标图不代替接口基线。
 - **系统 API 优先**：当前 Windows 抓屏用 DXGI/GDI、渲染用 Direct2D/DirectWrite、编码用 Media Foundation、OCR 用 Windows.Media.Ocr、网络用 WinHttp；目标 macOS 同样优先系统框架。macOS 依赖必须使用 target-specific dependencies，Windows 产物不链接 AppKit、ScreenCaptureKit、Core Text。不引入 Skia/egui/Tauri 或通用跨平台 GUI 框架及重型依赖（`serde`、`reqwest`、`tokio`、`clap` 等），不复制 app，不强行统一 WndProc/NSWindow。
 - **启动路径零初始化**：当前 Windows 的 `main` / `run_app` 及目标双壳都不得在启动路径做网络、OCR、字体枚举或大文件 IO；重资源一律懒加载并在空闲时回收。目标 macOS 启动行为尚需实际验证。
 - **体积预算**：当前 Windows release 产物目标 2 MB 级，超过 3 MB 需先评估；架构改动必须记录 exe 体积与启动路径变化，新增依赖必须说明系统 API 为何不能替代及体积影响。macOS `.app` 的统计口径和正式阈值待阶段 2 确定，不直接采用调研数字。

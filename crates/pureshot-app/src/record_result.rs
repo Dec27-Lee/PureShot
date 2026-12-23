@@ -33,7 +33,9 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+};
 use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, VK_ESCAPE, VK_I, VK_LEFT, VK_O, VK_RIGHT, VK_SPACE,
@@ -1029,7 +1031,7 @@ fn copy_file_to_clipboard(hwnd: HWND, path: &Path) -> bool {
     let total = header + wide.len() * 2;
 
     unsafe {
-        let Ok(handle) = GlobalAlloc(GMEM_MOVEABLE, total) else {
+        let Ok(handle) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total) else {
             return false;
         };
         let ptr = GlobalLock(handle);

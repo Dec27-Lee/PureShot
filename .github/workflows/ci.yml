@@ -6,6 +6,7 @@ on:
     tags: [ "v*" ]
   pull_request:
     branches: [ dev, main, "release/**" ]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
@@ -18,7 +19,7 @@ env:
 jobs:
   macos-pure-crates:
     name: macOS pure crates (core / stitch / ui)
-    runs-on: macos-14
+    runs-on: macos-15
     permissions:
       contents: read
     steps:
@@ -44,6 +45,51 @@ jobs:
 
       - name: Build pure crate release libraries
         run: cargo build --release -p pureshot-core -p pureshot-stitch -p pureshot-ui
+
+  macos-app:
+    name: macOS app (MVP screenshot)
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy for macOS app
+        run: cargo clippy -p pureshot-app-macos --all-targets -- -D warnings
+
+      - name: Run macOS app unit tests
+        run: cargo test -p pureshot-app-macos
+
+      - name: Build release binary
+        run: cargo build --release -p pureshot-app-macos
+
+      - name: Run macOS runtime self-test
+        run: ./target/release/pureshot-macos --self-test
+
+      - name: Package PureShot.app
+        run: |
+          VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+          bash crates/pureshot-app-macos/packaging/macos-package.sh \
+            target/release/pureshot-macos target/macos "$VERSION"
+
+      - name: Upload app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pureshot-macos-mvp
+          path: target/macos/PureShot-macos.zip
+          if-no-files-found: error
 
   windows-build:
     runs-on: windows-latest

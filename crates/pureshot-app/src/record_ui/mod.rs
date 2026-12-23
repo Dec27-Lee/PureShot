@@ -127,17 +127,20 @@ impl RecordSessionState {
         self.hud_shared.set_excluded_rects(bar_rect, popup_rect);
     }
 
-    /// HUD 浮窗按需懒加载：键鼠提示、鼠标高亮与鼠标轨迹任一开启时才创建。
+    /// HUD 浮窗按需懒加载：键鼠提示、鼠标高亮、鼠标轨迹或点击强化任一开启时才创建。
     fn ensure_hud_overlay(&mut self) {
         if self.hud_overlay.is_none()
-            && (self.show_input_hud || self.mouse_highlight || self.mouse_trail)
+            && (self.show_input_hud
+                || self.mouse_highlight
+                || self.mouse_trail
+                || self.click_effect)
         {
             self.hud_overlay = InputHudOverlay::new(self.rect, self.hud_scale);
         }
     }
 
     fn hud_should_be_active(&self) -> bool {
-        self.show_input_hud || self.mouse_highlight || self.mouse_trail
+        self.show_input_hud || self.mouse_highlight || self.mouse_trail || self.click_effect
     }
 
     fn hide_hud_overlay_if_inactive(&mut self) {
@@ -171,6 +174,7 @@ impl RecordSessionState {
             hide_self_supported: self.hide_self_supported,
             mouse_highlight: self.mouse_highlight,
             mouse_trail: self.mouse_trail,
+            click_effect: self.click_effect,
             speaker_custom: !self.speaker_id.trim().is_empty(),
             microphone_custom: !self.microphone_id.trim().is_empty(),
             elapsed_secs: self.elapsed_secs,

@@ -22,7 +22,7 @@
 | 改构建、门禁、发布产物 | [`runtime/build-and-verify.md`](runtime/build-and-verify.md) | 构建说明、平台/证据/状态表与 CI；macOS 尚未实施时保持「阶段 2 计划」 |
 | 改启动路径、空闲回收、OCR、录屏、更新器 | [`runtime/runtime-behaviors.md`](runtime/runtime-behaviors.md) | 运行行为文档与任务文档；尚未实施的平台行为不得写成当前事实 |
 | 改 Windows DPI/多屏、吸附、热键、剪贴板、Media Foundation、Windows OCR | [`platform/win32-facts.md`](platform/win32-facts.md) | 平台实测事实与任务文档 |
-| 改 macOS 抓屏、AppKit、Core Text、热键、剪贴板、TCC 或打包 | [`platform/macos-facts.md`](platform/macos-facts.md)、[`design/architecture.md`](design/architecture.md) 的目标契约 | 用实际 spike/CI/真机证据更新对应事实和任务文档；不得直接把模板项改成通过 |
+| 改 macOS 抓屏、AppKit、Core Text、热键、剪贴板、TCC 或打包 | [`platform/macos-facts.md`](platform/macos-facts.md)、[`design/architecture.md`](design/architecture.md) 的目标契约、[`runtime/macos-mvp-test.md`](runtime/macos-mvp-test.md) | 用实际 spike/CI/真机证据更新对应事实和任务文档；不得直接把模板项改成通过 |
 | 改配置项 | `crates/pureshot-app/src/config.rs`（当前 Windows 实现）、[`design/architecture.md`](design/architecture.md) | 配置字段与任务文档；阶段 1 迁移后同步新归属，不提前改写路径 |
 | 发版本、写 CHANGELOG | [`../CLAUDE.md`](../CLAUDE.md) 的版本与发版流程节 | `CHANGELOG.md` 与 `Cargo.toml` |
 | 同类项目选型、参考台账 | [`reference/comparable-projects.md`](reference/comparable-projects.md) | 参考结论与任务文档 |
@@ -37,6 +37,7 @@
 | [`design/principles.md`](design/principles.md) | 维护者 | 五条原则与违反后果，含共享层纯逻辑、target-specific 依赖及证据限制 |
 | [`design/architecture.md`](design/architecture.md) | 维护者 | 当前 Windows 分层、渲染管线、标注模型，以及明确标注的目标双平台 crate 图、七类契约、MVP 与验证状态 |
 | [`runtime/build-and-verify.md`](runtime/build-and-verify.md) | 维护者 | Windows 当前构建环境、三件套门禁、release 产物与体积预算；macOS 阶段 2 计划及平台/证据/状态表 |
+| [`runtime/macos-mvp-test.md`](runtime/macos-mvp-test.md) | 维护者／Mac 测试者 | macOS MVP 壳层的构建、打包、权限授权与真机验收步骤；尚未验证，不代表已支持 macOS |
 | [`runtime/runtime-behaviors.md`](runtime/runtime-behaviors.md) | 维护者 | 当前 Windows 启动流程、空闲回收、OCR 引擎、录屏、长截图、更新器；目标变化需另行标注 |
 | [`platform/win32-facts.md`](platform/win32-facts.md) | 维护者 | Win32 实测事实：DPI/多屏、吸附、热键、剪贴板、Media Foundation、Windows OCR |
 | [`platform/macos-facts.md`](platform/macos-facts.md) | 维护者 | macOS 待验证模板及 spike/CI/真实 Mac 证据状态，不包含预设的实测结论 |

@@ -1,5 +1,4 @@
 use pureshot_core::PhysicalRect;
-use pureshot_platform::hotkey::DEFAULT_RECORD_HOTKEY;
 use pureshot_platform::MAX_EXTRA_CAPTURE_HOTKEYS;
 
 use crate::floating_ui::{draw_modern_button, draw_panel_card, ButtonStyle, ButtonVariant};
@@ -7,7 +6,6 @@ use crate::text::{TextAlign, TextRun, TextStyle};
 use crate::theme::{PANEL_DIVIDER, TEXT_HINT, TOOLBAR_ICON, TOOLTIP_KEY_BG};
 
 use super::super::controls::PageCtx;
-use super::super::input::canonical_hotkey_label;
 use super::super::{ControlId, HitItem, HotkeyTarget};
 use super::TabView;
 
@@ -139,13 +137,10 @@ pub(super) fn render_shortcuts_tab(
         target: HotkeyTarget::Record,
         label: "屏幕录制".into(),
         display: if cfg.hotkey_record.is_empty() {
-            let default_label = canonical_hotkey_label("", DEFAULT_RECORD_HOTKEY);
+            // 注册失败时显示「未绑定」，与翻译/贴图行一致，不把失败的默认值显示成已生效。
             format!(
                 "默认 ({})",
-                view.active_hotkeys
-                    .record
-                    .as_deref()
-                    .unwrap_or(&default_label)
+                view.active_hotkeys.record.as_deref().unwrap_or("未绑定")
             )
         } else {
             view.active_hotkeys

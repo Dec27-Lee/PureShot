@@ -335,7 +335,9 @@ unsafe fn decode_clip_work(
         // 音频时间戳会随导出推进越来越落后于视频；MP4 sink 为按时间交错会阻塞视频
         // 写入（表现为越往后越慢、尾部卡住），导出音频也可能被截短。
         // 这里一次读到音频追上当前视频时间为止。
-        while !audio_eos && audio_clock_ms < video_clock_ms {
+        // 视频已 EOS 时视频时钟冻结，必须继续把剩余音频读到 EOS 或越过出点，
+        // 否则 audio_eos 永远不置位，外层循环会空转（音频轨比视频轨长时触发）。
+        while !audio_eos && (video_eos || audio_clock_ms < video_clock_ms) {
             match read_audio_frame(&bundle.reader)? {
                 Some((audio, eos)) => {
                     if !audio.samples.is_empty() {

@@ -324,7 +324,7 @@ pub(super) fn record_button_active(view: &RecordBarRenderView, btn: RecordBtn) -
         RecordBtn::HideSelf => hide_self_available(view.hide_self_supported) && view.hide_self,
         RecordBtn::KeyMouseHud => view.show_input_hud,
         RecordBtn::Devices => view.speaker_custom || view.microphone_custom,
-        RecordBtn::MouseEffects => view.mouse_highlight || view.mouse_trail,
+        RecordBtn::MouseEffects => view.mouse_highlight || view.mouse_trail || view.click_effect,
         _ => false,
     }
 }
@@ -528,6 +528,7 @@ pub(super) struct RecordBarRenderView {
     pub(super) hide_self_supported: bool,
     pub(super) mouse_highlight: bool,
     pub(super) mouse_trail: bool,
+    pub(super) click_effect: bool,
     pub(super) speaker_custom: bool,
     pub(super) microphone_custom: bool,
     pub(super) elapsed_secs: u32,
@@ -1257,6 +1258,7 @@ mod tests {
             hide_self_supported: true,
             mouse_highlight: false,
             mouse_trail: false,
+            click_effect: false,
             speaker_custom: false,
             microphone_custom: false,
             elapsed_secs: 0,
@@ -1419,6 +1421,14 @@ mod tests {
             record_button_active(&v, RecordBtn::MouseEffects),
             "仅轨迹开启时鼠标效果按钮也应显示激活态"
         );
+
+        v.mouse_trail = false;
+        v.click_effect = true;
+        assert!(
+            record_button_active(&v, RecordBtn::MouseEffects),
+            "仅点击强化开启时鼠标效果按钮也应显示激活态"
+        );
+        v.click_effect = false;
 
         v.speaker_custom = true;
         assert!(record_button_active(&v, RecordBtn::Devices));

@@ -375,9 +375,12 @@ impl InputHudShared {
         self.click_effect.load(Ordering::Relaxed)
     }
 
-    /// 键鼠提示、鼠标高亮或鼠标轨迹任一开启时，需要采集/渲染 HUD。
+    /// 键鼠提示、鼠标高亮、鼠标轨迹或点击强化任一开启时，需要采集/渲染 HUD。
     pub(super) fn is_active(&self) -> bool {
-        self.is_enabled() || self.mouse_highlight_enabled() || self.mouse_trail_enabled()
+        self.is_enabled()
+            || self.mouse_highlight_enabled()
+            || self.mouse_trail_enabled()
+            || self.click_effect_enabled()
     }
 
     pub(super) fn update_cursor(&self, pt: PhysicalPoint) {
@@ -396,9 +399,9 @@ impl InputHudShared {
         }
     }
 
-    /// 记录一次鼠标点击波纹；键鼠提示或点击强化任一关闭时忽略。
+    /// 记录一次鼠标点击波纹；仅在点击强化开启时生效（与键鼠提示开关相互独立）。
     pub(super) fn push_click(&self, pt: PhysicalPoint, button: ClickButton, now: Instant) {
-        if !self.is_enabled() || !self.click_effect_enabled() {
+        if !self.click_effect_enabled() {
             return;
         }
         if let Ok(mut inner) = self.inner.try_lock() {
@@ -424,7 +427,7 @@ impl InputHudShared {
         let mouse_highlight = self.mouse_highlight_enabled();
         let mouse_trail = self.mouse_trail_enabled();
         let click_effect = self.click_effect_enabled();
-        if !input_hud && !mouse_highlight && !mouse_trail {
+        if !input_hud && !mouse_highlight && !mouse_trail && !click_effect {
             return HudSnapshot::default();
         }
         let Ok(mut inner) = self.inner.lock() else {
@@ -432,7 +435,7 @@ impl InputHudShared {
         };
         inner.prune_expired(now);
         HudSnapshot {
-            ripples: if input_hud && click_effect {
+            ripples: if click_effect {
                 inner.ripples.clone()
             } else {
                 Vec::new()
@@ -816,6 +819,8 @@ mod tests {
     fn mouse_highlight_alone_keeps_hud_bus_active_without_keys_or_ripples() {
         let rect = PhysicalRect::new(0, 0, 400, 300);
         let shared = InputHudShared::new(rect, false);
+        // 本用例只验证高亮开关，先关掉默认开启的点击强化。
+        shared.set_click_effect(false);
         assert!(!shared.is_active());
         shared.set_mouse_highlight(true);
         assert!(shared.is_active(), "仅鼠标高亮开启时 HUD 总线仍需活跃");
@@ -879,6 +884,8 @@ mod tests {
         let rect = PhysicalRect::new(100, 100, 400, 300);
         let t0 = Instant::now();
         let shared = InputHudShared::new(rect, false);
+        // 本用例只验证轨迹开关，先关掉默认开启的点击强化。
+        shared.set_click_effect(false);
         assert!(!shared.is_active());
         shared.set_mouse_trail(true);
         assert!(shared.is_active(), "仅轨迹开启时 HUD 总线仍需活跃");
@@ -922,9 +929,14 @@ mod tests {
         shared.set_enabled(false);
         shared.set_click_effect(true);
         shared.push_click(PhysicalPoint::new(200, 150), ClickButton::Left, now);
+        assert_eq!(
+            shared.snapshot(now).ripples.len(),
+            1,
+            "点击强化独立于键鼠提示：键鼠提示关闭时也应记录波纹"
+        );
         assert!(
-            shared.snapshot(now).ripples.is_empty(),
-            "键鼠提示关闭时点击波纹仍归属于 HUD，不应记录"
+            shared.snapshot(now).keys.is_empty(),
+            "键鼠提示关闭时不输出按键提示"
         );
     }
 }

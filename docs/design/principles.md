@@ -48,7 +48,10 @@
 ## 4. 体积预算
 
 当前 Windows release 产物目标 **2 MB 级**；超过 3 MB 必须先评估并说明原因。
-`opt-level = "z"` + fat LTO + strip + `panic="abort"` 是基线，不得为了局部性能全局关闭。
+`opt-level = "z"` + fat LTO + strip 是基线；`panic = "unwind"` 为当前配置——窗口过程在外层用
+`catch_unwind` 兜底，单个绘制缺陷只记录日志并跳过本次绘制，不再整进程闪退（代价是展开表，
+实测约 +736 KB）。不得为了局部性能全局关闭 LTO/strip，也不得在没有 catch_unwind 兜底的情况下
+改回 `panic = "abort"`。
 
 目标双平台改动必须检查 Windows exe 体积与启动路径是否回退，并保证 macOS 依赖不会被链接进 Windows 产物。
 macOS `.app` 的体积统计口径和正式阈值留待阶段 2 构建链验证后确定，不把调研中的警告线或性能数字直接当作已批准门禁。

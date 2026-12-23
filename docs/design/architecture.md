@@ -131,7 +131,7 @@ render_monitor_incremental —— 11 个图层按画家顺序合成：
 
 ### 2.1 目标 crate 图
 
-以下是目标设计，不是当前 workspace 清单。`pureshot-ui` 已建立并完成 B1/B0/B2/B2c/B2d/B2e/B2f/B2g 的 Windows 自动门禁，阶段 1 零散抽取已结束，后续共享模块须基于真实壳层或配置契约重新冻结；`pureshot-app-macos` 计划在阶段 3 建立。阶段 2 已配置仅覆盖 `core`/`stitch`/`ui` 的 macOS CI Job，但 Actions 尚未运行；`.app` 打包链路仍待壳层实施后验证。
+以下是目标设计，不是当前 workspace 清单。`pureshot-ui` 已建立并完成 B1/B0/B2/B2c/B2d/B2e/B2f/B2g 的 Windows 自动门禁，阶段 1 零散抽取已结束，后续共享模块须基于真实壳层或配置契约重新冻结；`pureshot-app-macos` 已建 MVP 壳层（菜单栏截图，仅类型检查，未在真实 macOS 构建或真机验证），阶段 3 其余能力待实施。阶段 2 已配置仅覆盖 `core`/`stitch`/`ui` 的 macOS CI Job，并新增 `macos-app` MVP 构建 Job，但 Actions 均尚未运行；`.app` 打包脚本已存在，尚未在 macOS 实际执行。
 
 ```text
 pureshot-core       纯几何、颜色、帧处理（保持纯逻辑）
@@ -177,7 +177,7 @@ pureshot-app-macos  目标 macOS 壳层：NSApplication、NSWindow/NSPanel、NSS
 - **目标 macOS MVP 纳入**：最低 macOS 14.0；菜单栏常驻（`LSUIElement`）；Carbon 全局热键；TCC 屏幕录制权限引导；`SCScreenshotManager` 单帧抓屏；Retina 单屏覆盖层；区域与顶层窗口选区；矩形、椭圆、箭头、画笔、文字、马赛克及撤销/重做；剪贴板 PNG/TIFF；`NSSavePanel` 保存；基础设置；macOS CI 构建与 `.app` 打包。
 - **不纳入 MVP 前置**：贴图、历史、完整设置页、长截图、录屏、OCR、翻译、图片编辑器、更新器、跨屏混合 DPI、摄像头画中画。需要这些能力时再按独立垂直切片扩展。
 
-以上范围是计划，不代表相应 macOS 代码、CI 产物或安装包已经存在。
+以上范围是目标。首批 MVP 壳层代码已建立（菜单栏、主屏抓屏、区域选区、复制/保存 PNG，仅完成类型检查），标注、热键、录屏、OCR 等其余项以及真实 macOS 构建、CI 产物和安装包均未验证。
 
 ### 2.5 完成与验证状态定义
 

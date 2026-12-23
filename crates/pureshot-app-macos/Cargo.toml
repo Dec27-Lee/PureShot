@@ -1,0 +1,19 @@
+[package]
+name = "pureshot-app-macos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PureShot macOS shell (MVP): menu-bar screenshot capture"
+
+[[bin]]
+name = "pureshot-macos"
+path = "src/bin/pureshot-macos.rs"
+
+[dependencies]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = "0.3.2"
+objc2-core-foundation = "0.3.2"
+objc2-core-graphics = "0.3.2"
+objc2-foundation = "0.3.2"

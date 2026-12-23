@@ -50,7 +50,21 @@ cargo build --release -p pureshot-core -p pureshot-stitch -p pureshot-ui
 cargo check --target aarch64-apple-darwin -p pureshot-core -p pureshot-stitch -p pureshot-ui --all-targets
 ```
 
-`.app` 打包命令待 macOS 壳层存在后补充，不能直接照抄 Windows 产物路径或把 Windows 交叉检查当作最终验证。
+macOS MVP 壳层（`pureshot-app-macos`）新增 `macos-app` CI Job，**同样尚未在 Actions 实际运行**：
+
+```bash
+cargo clippy -p pureshot-app-macos --all-targets -- -D warnings
+cargo test -p pureshot-app-macos
+cargo build --release -p pureshot-app-macos
+./target/release/pureshot-macos --self-test
+VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+bash crates/pureshot-app-macos/packaging/macos-package.sh \
+  target/release/pureshot-macos target/macos "$VERSION"
+```
+
+`--self-test` 在真实 macOS 上验证 AppKit/CoreGraphics 链接、PNG 编码与剪贴板往返，不需要屏幕录制权限，适合 CI 无交互执行；抓屏本身受 TCC 限制，自检只打印权限状态，不把未授权判为失败。
+
+打包产物为 `target/macos/PureShot.app` 与 `PureShot-macos.zip`，ad-hoc 签名、未公证；Gatekeeper、TCC 与真机交互仍未验证。测试步骤见 [`macos-mvp-test.md`](macos-mvp-test.md)。
 
 ## 3. 提交前门禁与证据状态
 
@@ -94,9 +108,11 @@ opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+panic = "unwind"
 ```
 
+- `panic = "unwind"`：窗口过程以 `catch_unwind` 兜底，panic 只记录日志并跳过本次绘制，不整进程闪退；
+  展开表使 release 体积增加约 736 KB，已计入当前体积实测。
 - 像素编解码与拼接/录屏热点单独覆盖 `opt-level = 3`（`png`、`fdeflate`、`flate2`、`miniz_oxide`、`pureshot-stitch`、`pureshot-recorder`）。
 - 当前 Windows 体积目标 2 MB 级；**超过 3 MB 需先评估并说明原因**。
 - 当前 Windows `build.rs` 把 d2d1 / d3d11 / dxgi / dwrite / mfplat / mfreadwrite / winhttp / comdlg32 / imm32 设为延迟加载，降低冷启动与常驻内存。
@@ -119,7 +135,7 @@ panic = "abort"
 
 ### 5.2 macOS CI 与发布（阶段 2 实施中）
 
-- 已添加 `macos-pure-crates` Job，使用 `macos-14`，只对 `core`/`stitch`/`ui` 执行 fmt、clippy、test 和 release build；不运行仍含 Win32 的全 workspace，也不生成 `.app` 或发布产物。
+- 已添加 `macos-pure-crates` Job，使用 `macos-15`（arm64，2026-12 起标准 runner 已不再提供 `macos-14` 标签），只对 `core`/`stitch`/`ui` 执行 fmt、clippy、test 和 release build；不运行仍含 Win32 的全 workspace，也不生成 `.app` 或发布产物。
 - 该 Job 尚未通过 Actions 实际运行。本机已完成 YAML/结构检查、相同 package 命令及 `aarch64-apple-darwin` 类型检查，这些结果不能写成 macOS CI 通过。
 - 后续仍需在真实 runner 验证编译、链接和测试；macOS 壳层存在后再实施 `.app` 打包并上传可安装产物及测试报告。
 - 签名、公证只在凭据可用且实际执行时记录；CI 构建成功不自动等于签名、公证或真机验收完成。
