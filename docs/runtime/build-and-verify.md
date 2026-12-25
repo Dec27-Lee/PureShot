@@ -19,7 +19,7 @@ $env:CARGO_HOME  = '<Cargo 安装目录>'
 ### 1.2 macOS 环境（CI 已真实运行，真机未验收）
 
 - MVP 最低系统版本为 macOS 14.0；CI 使用 `macos-15`（arm64），实际系统版本以 runner 日志为准。
-- `macos-pure-crates` 与 `macos-app` 已在 Actions 真实执行编译、链接、157 个壳层单测、`--self-test`、GUI 自检截图与 `.app` 打包（run 51709361544、51724683660 全绿）。
+- `macos-pure-crates` 与 `macos-app` 已在 Actions 真实执行编译、链接、160 个壳层单测、`--self-test`、GUI 自检截图与 `.app` 打包（run 51709361544、51724683660、51730016772 全绿）。
 - 签名和公证依赖可用凭据，必须分别记录实际执行结果；没有凭据或未执行时不得标记为通过。
 - TCC、Retina、IME、热键、剪贴板、性能和 Gatekeeper 等交互项另需真实 Mac 验收，见 [`../platform/macos-facts.md`](../platform/macos-facts.md)。
 
@@ -50,7 +50,7 @@ cargo build --release -p pureshot-core -p pureshot-stitch -p pureshot-ui
 cargo check --target aarch64-apple-darwin -p pureshot-core -p pureshot-stitch -p pureshot-ui --all-targets
 ```
 
-macOS 壳层（`pureshot-app-macos`）由 `macos-app` Job 构建，run 51709361544（152 个单测）与 run 51724683660（157 个单测）均真实通过、0 失败：
+macOS 壳层（`pureshot-app-macos`）由 `macos-app` Job 构建，run 51709361544（152 个单测）、run 51724683660（157 个）与 run 51730016772 attempt 2（160 个）均真实通过、0 失败：
 
 ```bash
 cargo clippy -p pureshot-app-macos --all-targets -- -D warnings
