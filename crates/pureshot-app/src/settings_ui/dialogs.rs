@@ -9,7 +9,9 @@ use windows::Win32::Graphics::Gdi::InvalidateRect;
 use crate::config::{AppConfig, DataDirSwitchOutcome};
 
 use super::state::{path_field_mut, persist_config, set_notice, PathField};
-use super::{NoticeKind, SETTINGS_WIN};
+use crate::toast::ToastTone;
+
+use super::SETTINGS_WIN;
 
 pub(super) enum ModalDialogAction {
     BrowseFolder {
@@ -106,9 +108,9 @@ pub(super) fn run_modal_dialog(hwnd: HWND, action: ModalDialogAction) {
             SETTINGS_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
                     match write_res {
-                        Ok(()) => set_notice(st, NoticeKind::Success, "配置文件已导出", true),
+                        Ok(()) => set_notice(st, ToastTone::Success, "配置文件已导出", true),
                         Err(err) => {
-                            set_notice(st, NoticeKind::Warning, format!("导出失败：{err}"), true);
+                            set_notice(st, ToastTone::Error, format!("导出失败：{err}"), true);
                         }
                     }
                     unsafe {
@@ -136,7 +138,7 @@ pub(super) fn run_modal_dialog(hwnd: HWND, action: ModalDialogAction) {
                             persist_config(st, "配置文件已导入并生效", true);
                         }
                         Err(err) => {
-                            set_notice(st, NoticeKind::Warning, format!("读取失败：{err}"), true);
+                            set_notice(st, ToastTone::Error, format!("读取失败：{err}"), true);
                         }
                     }
                     unsafe {
@@ -163,14 +165,9 @@ pub(super) fn run_modal_dialog(hwnd: HWND, action: ModalDialogAction) {
             SETTINGS_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
                     match write_res {
-                        Ok(()) => set_notice(st, NoticeKind::Success, "诊断日志已导出", true),
+                        Ok(()) => set_notice(st, ToastTone::Success, "诊断日志已导出", true),
                         Err(err) => {
-                            set_notice(
-                                st,
-                                NoticeKind::Warning,
-                                format!("导出日志失败：{err}"),
-                                true,
-                            );
+                            set_notice(st, ToastTone::Error, format!("导出日志失败：{err}"), true);
                         }
                     }
                     unsafe {
@@ -192,18 +189,18 @@ fn switch_data_dir(hwnd: HWND, target: Option<&std::path::Path>) {
         if let Some(st) = slot.borrow_mut().as_mut() {
             match result {
                 Ok(DataDirSwitchOutcome::Unchanged) => {
-                    set_notice(st, NoticeKind::Success, "当前已使用该配置目录", true);
+                    set_notice(st, ToastTone::Success, "当前已使用该配置目录", true);
                 }
                 Ok(DataDirSwitchOutcome::Migrated(loaded)) => {
                     st.config = loaded;
                     let (active, warn_msg) = (st.on_saved)(st.config.clone());
                     st.active_hotkeys = active;
                     if let Some(w) = warn_msg {
-                        set_notice(st, NoticeKind::Warning, w, true);
+                        set_notice(st, ToastTone::Error, w, true);
                     } else {
                         set_notice(
                             st,
-                            NoticeKind::Success,
+                            ToastTone::Success,
                             "已迁移配置、截图历史与日志到新目录",
                             true,
                         );
@@ -214,18 +211,13 @@ fn switch_data_dir(hwnd: HWND, target: Option<&std::path::Path>) {
                     let (active, warn_msg) = (st.on_saved)(st.config.clone());
                     st.active_hotkeys = active;
                     if let Some(w) = warn_msg {
-                        set_notice(st, NoticeKind::Warning, w, true);
+                        set_notice(st, ToastTone::Error, w, true);
                     } else {
-                        set_notice(
-                            st,
-                            NoticeKind::Success,
-                            "已切换至目标目录中的已有配置",
-                            true,
-                        );
+                        set_notice(st, ToastTone::Success, "已切换至目标目录中的已有配置", true);
                     }
                 }
                 Err(err) => {
-                    set_notice(st, NoticeKind::Warning, err, true);
+                    set_notice(st, ToastTone::Error, err, true);
                 }
             }
             unsafe {

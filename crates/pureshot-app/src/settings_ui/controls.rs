@@ -1,34 +1,37 @@
 //! 设置中心通用表单控件与顶层浮层绘制模块。
 //!
 //! 职责划分：
-//! - [`PageCtx`]：封装当前页渲染上下文（像素画布、文本队列、命中列表、面板主题与交互状态），
-//!   提供高复用的复选框行、下拉选择行、只读路径预览行、右侧操作按钮行、带小眼睛扩展的输入框行以及分组标题；
-//! - [`draw_overlay_layer`]：在第二阶段覆盖绘制吸顶标题栏、分色自动淡出提示胶囊、
-//!   现代半透明滚动条及全部下拉浮层菜单，彻底杜绝滚动文字穿透。
+//! - [`PageCtx`]：封装当前页渲染上下文（像素画布、文本队列、命中列表、悬浮提示、面板主题与交互状态），
+//!   提供分组标题、开关行、下拉选择行、分段切换行、输入框行、操作按钮行、单行路径行与问号说明；
+//! - [`draw_overlay_layer`]：在第二阶段覆盖绘制无边框窗口顶部栏（页面图标/名称/三个窗口按钮）、
+//!   现代半透明滚动条、悬浮下拉菜单与悬浮提示气泡。
+
+use std::borrow::Cow;
 
 use pureshot_core::{PhysicalRect, Rgba};
 
 use crate::config::AppConfig;
 use crate::floating_ui::{
-    draw_modern_button, draw_modern_checkbox, draw_modern_dropdown, draw_modern_input, ButtonStyle,
+    draw_modern_button, draw_modern_dropdown, draw_modern_input, draw_modern_switch, ButtonStyle,
     ButtonVariant,
 };
-use crate::icons::{draw_eye_icon, draw_file_icon, draw_folder_icon};
-use crate::render::Surface;
-use crate::text::{TextAlign, TextRun, TextStyle};
-use crate::theme::{
-    PanelTheme, DANGER, DANGER_SOFT, PANEL_CANVAS_BG, PANEL_DIVIDER, SUCCESS_SOFT, SUCCESS_TEXT,
-    TEXT_HINT, TEXT_MUTED, TOOLBAR_HOVER, TOOLBAR_ICON, TOOLBAR_ICON_DISABLED, WHITE,
+use crate::icons::{
+    draw_eye_icon, draw_file_icon, draw_folder_icon, draw_help_icon, draw_reset_icon,
+    draw_settings_icon, draw_toolbar_icon_sized, draw_window_control_icon, WindowControlIcon,
 };
+use crate::render::Surface;
+use crate::session::ToolbarAction;
+use crate::text::{measure_text_width, TextAlign, TextRun, TextStyle};
+use crate::theme::{PanelTheme, DANGER_BTN_HOVER, WHITE};
 
 use super::state::InputId;
 use super::{
-    ControlId, DropdownId, HitItem, NoticeKind, AI_PROTOCOL_OPTIONS, ANNO_CORNER_RADIUS_OPTIONS,
-    ANNO_TEXT_SIZE_OPTIONS, ANNO_THICKNESS_OPTIONS, HISTORY_LIMIT_OPTIONS, OCR_OPTIONS,
-    PIN_CARD_STYLE_OPTIONS, PIN_DBLCLK_OPTIONS, SAVE_NAME_FORMAT_OPTIONS, SNAP_MODE_OPTIONS,
-    TRANSLATE_ENGINE_OPTIONS, TRANSLATE_FREE_PRIORITY_OPTIONS, TRANSLATE_LANG_OPTIONS,
-    UPDATE_INTERVAL_OPTIONS, UPDATE_SOURCE_OPTIONS, WATERMARK_ANGLE_OPTIONS,
-    WATERMARK_OPACITY_OPTIONS,
+    ControlId, DropdownId, HitItem, SettingsTab, TipItem, AI_PROTOCOL_OPTIONS,
+    ANNO_CORNER_RADIUS_OPTIONS, ANNO_TEXT_SIZE_OPTIONS, ANNO_THICKNESS_OPTIONS,
+    HISTORY_LIMIT_OPTIONS, OCR_OPTIONS, PIN_CARD_STYLE_OPTIONS, PIN_DBLCLK_OPTIONS,
+    SAVE_NAME_FORMAT_OPTIONS, SNAP_MODE_OPTIONS, TRANSLATE_ENGINE_OPTIONS,
+    TRANSLATE_FREE_PRIORITY_OPTIONS, TRANSLATE_LANG_OPTIONS, UPDATE_INTERVAL_OPTIONS,
+    WATERMARK_ANGLE_OPTIONS, WATERMARK_OPACITY_OPTIONS,
 };
 
 /// 输入框行右侧可选附属控件（目前仅用于 API Key 明文显示/隐藏切换）。
@@ -45,14 +48,55 @@ pub(super) enum PathKind {
     File,
 }
 
-/// 路径预览行右上角操作按钮描述。
+/// 路径行尾部图标按钮。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PathActionIcon {
+    PickFolder,
+    PickFile,
+    Reset,
+    Clear,
+}
+
+/// 路径行尾部图标按钮描述。
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PathAction {
-    pub label: &'static str,
     pub id: ControlId,
-    pub variant: ButtonVariant,
-    pub disabled: bool,
-    pub width_dp: f32,
+    pub enabled: bool,
+    pub icon: PathActionIcon,
+}
+
+impl PathAction {
+    pub(super) fn pick_folder(id: ControlId) -> Self {
+        Self {
+            id,
+            enabled: true,
+            icon: PathActionIcon::PickFolder,
+        }
+    }
+
+    pub(super) fn pick_file(id: ControlId) -> Self {
+        Self {
+            id,
+            enabled: true,
+            icon: PathActionIcon::PickFile,
+        }
+    }
+
+    pub(super) fn reset(id: ControlId, enabled: bool) -> Self {
+        Self {
+            id,
+            enabled,
+            icon: PathActionIcon::Reset,
+        }
+    }
+
+    pub(super) fn clear(id: ControlId, enabled: bool) -> Self {
+        Self {
+            id,
+            enabled,
+            icon: PathActionIcon::Clear,
+        }
+    }
 }
 
 /// 表单行共享上下文，消除各分页重复传递 10+ 绘图参数的样板代码。
@@ -60,6 +104,7 @@ pub(super) struct PageCtx<'a, 'b> {
     pub surface: &'a mut Surface<'b>,
     pub texts: &'a mut Vec<TextRun>,
     pub hits: &'a mut Vec<HitItem>,
+    pub tips: &'a mut Vec<TipItem>,
     pub pt: PanelTheme,
     pub content_x: i32,
     pub content_w: i32,
@@ -84,14 +129,24 @@ impl PageCtx<'_, '_> {
         self.content_w - self.pt.card_pad_x * 2
     }
 
-    /// 两行式只读路径预览控件的总行高（顶部标题+按钮，底部全宽柔和预览槽）。
-    pub fn path_row_height(&self) -> i32 {
+    /// 分组标题：绘制在卡片外，返回下方卡片的起始 Y。
+    ///
+    /// 行高 28dp、标题与卡片间距 [`PanelTheme::group_gap`]，与 CC Switch 的分组节奏一致；
+    /// 卡片与下一分组之间由页面 `gap`（36dp）控制。
+    pub fn group_title(&mut self, y: i32, title: &str) -> i32 {
         let s = self.scale();
-        (8.0 * s).round() as i32
-            + (32.0 * s).round() as i32
-            + (8.0 * s).round() as i32
-            + (34.0 * s).round() as i32
-            + (12.0 * s).round() as i32
+        let h = (28.0 * s).round() as i32;
+        self.texts.push(TextRun {
+            x: self.content_x,
+            y,
+            width: self.content_w,
+            height: h,
+            text: title.into(),
+            style: TextStyle::UiGroup,
+            align: TextAlign::Left,
+            color: self.pt.text_primary,
+        });
+        y + h + self.pt.group_gap
     }
 
     pub fn draw_row_divider(&mut self, row_y: i32, row_h: i32) {
@@ -100,29 +155,118 @@ impl PageCtx<'_, '_> {
             row_y + row_h - 1,
             self.inner_w(),
             1,
-            PANEL_DIVIDER,
+            self.pt.divider,
         );
     }
 
-    pub fn draw_section_title(&mut self, y: i32, title: &str) {
+    /// 绘制行首名称，返回名称（含可选问号）结束的 X 坐标。
+    ///
+    /// 统一使用 13/500 的 [`TextStyle::UiLabel`]（对齐 CC Switch 的 body + font-medium）。
+    #[allow(clippy::too_many_arguments)]
+    fn draw_label(
+        &mut self,
+        x: i32,
+        row_y: i32,
+        row_h: i32,
+        label: &str,
+        hint: Option<&'static str>,
+        max_w: i32,
+        color: Rgba,
+    ) -> i32 {
         let s = self.scale();
+        let style = TextStyle::UiLabel;
+        let tw = (measure_text_width(label, style, s).ceil() as i32).min(max_w.max(40));
         self.texts.push(TextRun {
-            x: self.content_x,
-            y,
-            width: self.content_w,
-            height: (30.0 * s).round() as i32,
-            text: title.into(),
-            style: TextStyle::UiTitle,
-            align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            x,
+            y: row_y,
+            width: max_w,
+            height: row_h,
+            text: label.into(),
+            style,
+            align: TextAlign::LeftEllipsis,
+            color,
+        });
+        let mut end = x + tw;
+        if let Some(text) = hint {
+            let gap = (6.0 * s).round() as i32;
+            let sz = (18.0 * s).round() as i32;
+            end += gap + sz;
+            self.hint_mark_at(end - sz, row_y + (row_h - sz) / 2, text);
+        }
+        end
+    }
+
+    /// 供页面自定义行使用的行首名称（可带问号），返回结束 X。
+    pub fn label(
+        &mut self,
+        x: i32,
+        row_y: i32,
+        row_h: i32,
+        text: &str,
+        hint: Option<&'static str>,
+        max_w: i32,
+    ) -> i32 {
+        self.draw_label(x, row_y, row_h, text, hint, max_w, self.pt.text_primary)
+    }
+
+    /// 在指定位置绘制问号说明图标，悬停时展示说明气泡。
+    pub fn hint_mark_at(&mut self, x: i32, y: i32, text: &'static str) {
+        let s = self.scale();
+        let sz = (18.0 * s).round() as i32;
+        let idx = self.tips.len();
+        let hovered = self.hovered == Some(ControlId::Hint(idx));
+        let cx = x as f32 + sz as f32 * 0.5;
+        let cy = y as f32 + sz as f32 * 0.5;
+        if hovered {
+            // 与 CC Switch 一致：悬停给「?」一圈浅色圆底，明确这是个可点的说明入口。
+            self.surface
+                .fill_circle(cx, cy, sz as f32 * 0.5, self.pt.hover_bg);
+        }
+        draw_help_icon(
+            self.surface,
+            cx,
+            cy,
+            s,
+            if hovered {
+                self.pt.accent
+            } else {
+                self.pt.text_hint
+            },
+        );
+        let anchor = PhysicalRect::new(x, y, sz as u32, sz as u32);
+        self.hits.push(HitItem {
+            id: ControlId::Hint(idx),
+            rect: anchor,
+        });
+        self.tips.push(TipItem {
+            id: ControlId::Hint(idx),
+            anchor,
+            text: text.into(),
         });
     }
 
-    pub fn checkbox_row(
+    /// 为禁用控件登记悬浮说明：命中只更新 hovered，不参与点击动作。
+    pub(super) fn disabled_tip(
+        &mut self,
+        rect: PhysicalRect,
+        text: impl Into<std::borrow::Cow<'static, str>>,
+    ) {
+        let idx = self.tips.len();
+        let id = ControlId::Tip(idx);
+        self.hits.push(HitItem { id, rect });
+        self.tips.push(TipItem {
+            id,
+            anchor: rect,
+            text: text.into(),
+        });
+    }
+
+    /// 左侧名称（可带问号）+ 右侧开关的标准行；点击整行切换。
+    pub fn switch_row(
         &mut self,
         row_y: i32,
         label: &str,
-        bold: bool,
+        hint: Option<&'static str>,
         checked: bool,
         id: ControlId,
         divider_below: bool,
@@ -130,31 +274,33 @@ impl PageCtx<'_, '_> {
         let s = self.scale();
         let ix = self.inner_x();
         let iw = self.inner_w();
-        let row_rect = PhysicalRect::new(ix, row_y, iw as u32, self.pt.row_h as u32);
-        let is_hov = self.hovered == Some(id);
-        draw_modern_checkbox(
-            self.surface,
+        let sw_w = (30.0 * s).round() as i32;
+        let sw_h = (18.0 * s).round() as i32;
+        let sw_x = ix + iw - sw_w;
+        let sw_y = row_y + (self.pt.row_h - sw_h) / 2;
+        let max_label = iw - sw_w - (24.0 * s).round() as i32;
+        // 整行命中先入栈：问号的命中在 draw_label 里更晚加入，点击问号时必须优先命中问号，
+        // 否则会被整行命中覆盖，点说明图标反而切换了开关并触发自动保存。
+        self.hits.push(HitItem {
+            id,
+            rect: PhysicalRect::new(ix, row_y, iw as u32, self.pt.row_h as u32),
+        });
+        self.draw_label(
             ix,
-            row_y + self.pt.row_h / 2,
+            row_y,
+            self.pt.row_h,
+            label,
+            hint,
+            max_label,
+            self.pt.text_primary,
+        );
+        draw_modern_switch(
+            self.surface,
+            PhysicalRect::new(sw_x, sw_y, sw_w as u32, sw_h as u32),
             checked,
-            is_hov,
+            self.hovered == Some(id),
             self.pt,
         );
-        self.texts.push(TextRun {
-            x: ix + self.pt.checkbox_sz + (12.0 * s).round() as i32,
-            y: row_y,
-            width: (iw - self.pt.checkbox_sz - (16.0 * s).round() as i32).max(100),
-            height: self.pt.row_h,
-            text: label.into(),
-            style: if bold {
-                TextStyle::UiBodySemibold
-            } else {
-                TextStyle::UiBody
-            },
-            align: TextAlign::Left,
-            color: TOOLBAR_ICON,
-        });
-        self.hits.push(HitItem { id, rect: row_rect });
         if divider_below {
             self.draw_row_divider(row_y, self.pt.row_h);
         }
@@ -164,6 +310,7 @@ impl PageCtx<'_, '_> {
         &mut self,
         row_y: i32,
         label: &str,
+        hint: Option<&'static str>,
         val_label: &str,
         dd_id: DropdownId,
         divider_below: bool,
@@ -178,16 +325,15 @@ impl PageCtx<'_, '_> {
             dd_w as u32,
             self.pt.dropdown_h as u32,
         );
-        self.texts.push(TextRun {
-            x: ix,
-            y: row_y,
-            width: (dd_x - ix - (12.0 * s).round() as i32).max(80),
-            height: self.pt.row_h,
-            text: label.into(),
-            style: TextStyle::UiBody,
-            align: TextAlign::Left,
-            color: TOOLBAR_ICON,
-        });
+        self.draw_label(
+            ix,
+            row_y,
+            self.pt.row_h,
+            label,
+            hint,
+            (dd_x - ix - (12.0 * s).round() as i32).max(80),
+            self.pt.text_primary,
+        );
         let is_open = self.open_dropdown.is_some_and(|(id, _)| id == dd_id);
         let is_hov = self.hovered == Some(ControlId::Dropdown(dd_id));
         draw_modern_dropdown(
@@ -208,12 +354,97 @@ impl PageCtx<'_, '_> {
         }
     }
 
+    /// 左侧名称 + 右侧分段切换（如明暗模式三选一）。
+    pub fn segmented_row(
+        &mut self,
+        row_y: i32,
+        label: &str,
+        hint: Option<&'static str>,
+        options: &[(&str, bool)],
+        ids: &[ControlId],
+        divider_below: bool,
+    ) {
+        let s = self.scale();
+        let ix = self.inner_x();
+        let item_w = (86.0 * s).round() as i32;
+        // 对齐 CC Switch 的 sm 分段控件：高 28dp、内衬 3dp、外圆角 8dp、内圆角 5dp。
+        let pad = (3.0 * s).round() as i32;
+        let seg_h = (28.0 * s).round() as i32;
+        let item_h = seg_h - pad * 2;
+        let seg_w = item_w * options.len() as i32 + pad * 2;
+        let seg_x = self.content_x + self.content_w - self.pt.card_pad_x - seg_w;
+        let seg_rect = PhysicalRect::new(
+            seg_x,
+            row_y + (self.pt.row_h - seg_h) / 2,
+            seg_w as u32,
+            seg_h as u32,
+        );
+        self.surface
+            .fill_rounded_rect(seg_rect, 8.0 * s, self.pt.divider);
+        self.draw_label(
+            ix,
+            row_y,
+            self.pt.row_h,
+            label,
+            hint,
+            (seg_x - ix - (12.0 * s).round() as i32).max(80),
+            self.pt.text_primary,
+        );
+        for (i, (text, selected)) in options.iter().enumerate() {
+            let item_rect = PhysicalRect::new(
+                seg_x + pad + i as i32 * item_w,
+                seg_rect.y + pad,
+                item_w as u32,
+                item_h as u32,
+            );
+            let id = ids
+                .get(i)
+                .copied()
+                .unwrap_or(ControlId::ThemeSegment(i as u8));
+            let hovered = self.hovered == Some(id);
+            if *selected {
+                self.surface
+                    .fill_rounded_rect(item_rect, 5.0 * s, self.pt.selected_bg);
+                if !self.pt.dark {
+                    self.surface
+                        .stroke_rounded_rect(item_rect, 5.0 * s, 1.0, self.pt.border);
+                }
+            } else if hovered {
+                self.surface
+                    .fill_rounded_rect(item_rect, 5.0 * s, self.pt.hover_bg);
+            }
+            self.texts.push(TextRun {
+                x: item_rect.x,
+                y: item_rect.y,
+                width: item_rect.width as i32,
+                height: item_rect.height as i32,
+                text: (*text).into(),
+                // CC Switch 的分段控件未选中/选中都是 font-medium，只变文字颜色。
+                style: TextStyle::UiLabel,
+                align: TextAlign::Center,
+                color: if *selected {
+                    self.pt.text_primary
+                } else {
+                    self.pt.text_muted
+                },
+            });
+            self.hits.push(HitItem {
+                id,
+                rect: item_rect,
+            });
+        }
+        if divider_below {
+            self.draw_row_divider(row_y, self.pt.row_h);
+        }
+    }
+
     /// 左侧标签 + 右侧单个操作按钮的标准行。
     #[allow(clippy::too_many_arguments)]
     pub fn action_row(
         &mut self,
         row_y: i32,
         label: &str,
+        hint: Option<&'static str>,
         btn_label: &str,
         btn_width_dp: f32,
         variant: ButtonVariant,
@@ -231,16 +462,15 @@ impl PageCtx<'_, '_> {
             btn_w as u32,
             self.pt.btn_h as u32,
         );
-        self.texts.push(TextRun {
-            x: ix,
-            y: row_y,
-            width: (btn_x - ix - (12.0 * s).round() as i32).max(80),
-            height: self.pt.row_h,
-            text: label.into(),
-            style: TextStyle::UiBody,
-            align: TextAlign::Left,
-            color: TOOLBAR_ICON,
-        });
+        self.draw_label(
+            ix,
+            row_y,
+            self.pt.row_h,
+            label,
+            hint,
+            (btn_x - ix - (12.0 * s).round() as i32).max(80),
+            self.pt.text_primary,
+        );
         draw_modern_button(
             self.surface,
             btn_rc,
@@ -253,7 +483,10 @@ impl PageCtx<'_, '_> {
             self.pt,
             self.texts,
         );
-        if !disabled {
+        if disabled {
+            // 悬停只说明按钮含义（按钮文案），不重复置灰已经表达出的「不能点」。
+            self.disabled_tip(btn_rc, btn_label.to_string());
+        } else {
             self.hits.push(HitItem { id, rect: btn_rc });
         }
         if divider_below {
@@ -261,101 +494,70 @@ impl PageCtx<'_, '_> {
         }
     }
 
-    /// 两行式只读路径预览控件：上排为标签与右侧操作按钮，下排为全宽灰底带图标的只读路径预览槽。
+    /// 单行路径行：左侧名称与问号，中部只读路径槽，尾部图标按钮（选择 / 恢复或清除）。
     #[allow(clippy::too_many_arguments)]
-    pub fn path_preview_row(
+    pub fn path_row(
         &mut self,
         row_y: i32,
         label: &str,
+        hint: Option<&'static str>,
         kind: PathKind,
         value: &str,
         placeholder: &str,
-        actions: &[PathAction],
+        browse: PathAction,
+        secondary: Option<PathAction>,
         divider_below: bool,
-    ) -> i32 {
+    ) {
         let s = self.scale();
         let ix = self.inner_x();
         let iw = self.inner_w();
-        let top_pad = (8.0 * s).round() as i32;
-        let header_h = (32.0 * s).round() as i32;
-        let mid_gap = (8.0 * s).round() as i32;
-        let well_h = (34.0 * s).round() as i32;
-        let total_h = self.path_row_height();
+        let btn_sz = (30.0 * s).round() as i32;
+        let gap = (8.0 * s).round() as i32;
+        let well_h = (32.0 * s).round() as i32;
+        let well_y = row_y + (self.pt.row_h - well_h) / 2;
 
-        let btn_gap = (8.0 * s).round() as i32;
-        let mut total_btns_w = 0i32;
-        for (i, act) in actions.iter().enumerate() {
-            if i > 0 {
-                total_btns_w += btn_gap;
-            }
-            total_btns_w += (act.width_dp * s).round() as i32;
-        }
-        let header_y = row_y + top_pad;
-        let btns_start_x = ix + iw - total_btns_w;
+        let right_edge = ix + iw;
+        let sec_x = right_edge - btn_sz;
+        let pri_x = sec_x - gap - btn_sz;
+        let well_right = pri_x - gap;
+        let label_w = (150.0 * s).round() as i32;
+        let well_x = (ix + label_w).min(well_right - (120.0 * s).round() as i32);
+        let well_w = (well_right - well_x).max(80);
 
-        self.texts.push(TextRun {
-            x: ix,
-            y: header_y,
-            width: (btns_start_x - ix - (12.0 * s).round() as i32).max(80),
-            height: header_h,
-            text: label.into(),
-            style: TextStyle::UiBody,
-            align: TextAlign::Left,
-            color: TOOLBAR_ICON,
-        });
+        self.draw_label(
+            ix,
+            row_y,
+            self.pt.row_h,
+            label,
+            hint,
+            label_w - (6.0 * s).round() as i32,
+            self.pt.text_primary,
+        );
 
-        let mut bx = btns_start_x;
-        for act in actions {
-            let bw = (act.width_dp * s).round() as i32;
-            let brc = PhysicalRect::new(bx, header_y, bw as u32, header_h as u32);
-            draw_modern_button(
-                self.surface,
-                brc,
-                act.label,
-                ButtonStyle {
-                    variant: act.variant,
-                    hovered: self.hovered == Some(act.id),
-                    disabled: act.disabled,
-                },
-                self.pt,
-                self.texts,
-            );
-            if !act.disabled {
-                self.hits.push(HitItem {
-                    id: act.id,
-                    rect: brc,
-                });
-            }
-            bx += bw + btn_gap;
-        }
-
-        // 下排：不可编辑的柔和浅灰底路径预览槽 + 左侧文件夹/文档图标
-        let well_y = header_y + header_h + mid_gap;
-        let well_rc = PhysicalRect::new(ix, well_y, iw as u32, well_h as u32);
+        // 路径槽：底色柔和、单行省略。
+        let well_rc = PhysicalRect::new(well_x, well_y, well_w as u32, well_h as u32);
         self.surface
-            .fill_rounded_rect(well_rc, self.pt.ctrl_radius, PANEL_CANVAS_BG);
+            .fill_rounded_rect(well_rc, self.pt.ctrl_radius, self.pt.control_bg);
         self.surface
-            .stroke_rounded_rect(well_rc, self.pt.ctrl_radius, 1.0, self.pt.border);
-
+            .stroke_rounded_rect(well_rc, self.pt.ctrl_radius, 1.0, self.pt.control_border);
         let trimmed = value.trim();
         let is_empty = trimmed.is_empty();
         let icon_color = if is_empty {
-            TOOLBAR_ICON_DISABLED
+            self.pt.text_disabled
         } else {
-            TEXT_HINT
+            self.pt.text_hint
         };
-        let icon_cx = ix as f32 + 18.0 * s;
-        let icon_cy = well_y as f32 + well_h as f32 * 0.5;
+        let icon_cx = well_rc.x as f32 + 16.0 * s;
+        let icon_cy = well_rc.y as f32 + well_h as f32 * 0.5;
         match kind {
             PathKind::Folder => draw_folder_icon(self.surface, icon_cx, icon_cy, s, icon_color),
             PathKind::File => draw_file_icon(self.surface, icon_cx, icon_cy, s, icon_color),
         }
-
-        let text_x = ix + (34.0 * s).round() as i32;
+        let text_x = well_rc.x + (30.0 * s).round() as i32;
         self.texts.push(TextRun {
             x: text_x,
-            y: well_y,
-            width: (ix + iw - text_x - (12.0 * s).round() as i32).max(60),
+            y: well_rc.y,
+            width: (well_rc.right() - text_x - (10.0 * s).round() as i32).max(40),
             height: well_h,
             text: if is_empty {
                 placeholder.to_string()
@@ -368,13 +570,97 @@ impl PageCtx<'_, '_> {
                 TextStyle::UiRegular
             },
             align: TextAlign::LeftEllipsis,
-            color: if is_empty { TEXT_HINT } else { TEXT_MUTED },
+            color: if is_empty {
+                self.pt.text_hint
+            } else {
+                self.pt.text_muted
+            },
         });
 
-        if divider_below {
-            self.draw_row_divider(row_y, total_h);
+        let btn_y = row_y + (self.pt.row_h - btn_sz) / 2;
+        self.icon_button(
+            PhysicalRect::new(pri_x, btn_y, btn_sz as u32, btn_sz as u32),
+            browse.icon,
+            browse.id,
+            browse.enabled,
+        );
+        if let Some(sec) = secondary {
+            self.icon_button(
+                PhysicalRect::new(sec_x, btn_y, btn_sz as u32, btn_sz as u32),
+                sec.icon,
+                sec.id,
+                sec.enabled,
+            );
         }
-        total_h
+
+        if divider_below {
+            self.draw_row_divider(row_y, self.pt.row_h);
+        }
+    }
+
+    /// 方形图标按钮（路径行尾部等），禁用时图标变浅且不响应；悬停显示对应提示气泡。
+    pub fn icon_button(
+        &mut self,
+        rect: PhysicalRect,
+        icon: PathActionIcon,
+        id: ControlId,
+        enabled: bool,
+    ) {
+        // 提示始终说明按钮含义；禁用态已置灰，再重复「不可点击」没有信息量。
+        let tip = match icon {
+            PathActionIcon::PickFolder => "更改目录",
+            PathActionIcon::PickFile => "选择文件",
+            PathActionIcon::Reset => "恢复默认",
+            PathActionIcon::Clear => "清除",
+        };
+        let s = self.scale();
+        let hovered = enabled && self.hovered == Some(id);
+        self.surface.fill_rounded_rect(
+            rect,
+            7.0 * s,
+            if hovered {
+                self.pt.hover_bg
+            } else {
+                self.pt.control_bg
+            },
+        );
+        let border = if enabled {
+            self.pt.control_border
+        } else {
+            self.pt.divider
+        };
+        self.surface.stroke_rounded_rect(rect, 7.0 * s, 1.0, border);
+        let color = if enabled {
+            self.pt.text_primary
+        } else {
+            self.pt.text_disabled
+        };
+        let cx = rect.x as f32 + rect.width as f32 * 0.5;
+        let cy = rect.y as f32 + rect.height as f32 * 0.5;
+        match icon {
+            PathActionIcon::PickFolder => draw_folder_icon(self.surface, cx, cy, s, color),
+            PathActionIcon::PickFile => draw_file_icon(self.surface, cx, cy, s, color),
+            PathActionIcon::Reset => draw_reset_icon(self.surface, cx, cy, s, color),
+            PathActionIcon::Clear => draw_toolbar_icon_sized(
+                self.surface,
+                ToolbarAction::Cancel,
+                cx,
+                cy,
+                15.0 * s,
+                color,
+            ),
+        }
+        if enabled {
+            self.hits.push(HitItem { id, rect });
+            self.tips.push(TipItem {
+                id,
+                anchor: rect,
+                text: tip.into(),
+            });
+        } else {
+            // 禁用按钮同样能悬停查看含义（只登记悬浮命中，不登记点击命中）。
+            self.disabled_tip(rect, tip);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -382,6 +668,7 @@ impl PageCtx<'_, '_> {
         &mut self,
         row_y: i32,
         label: &str,
+        hint: Option<&'static str>,
         value: &str,
         placeholder: &str,
         masked: bool,
@@ -391,22 +678,21 @@ impl PageCtx<'_, '_> {
     ) {
         let s = self.scale();
         let ix = self.inner_x();
-        let lbl_w = (140.0 * s).round() as i32;
+        let lbl_w = (150.0 * s).round() as i32;
         let (acc_w, gap) = match accessory {
             InputAccessory::None => (0, 0),
             InputAccessory::EyeToggle { .. } => (self.pt.dropdown_h, (8.0 * s).round() as i32),
         };
         let inp_w = (self.inner_w() - lbl_w - acc_w - gap).max(140);
-        self.texts.push(TextRun {
-            x: ix,
-            y: row_y,
-            width: lbl_w,
-            height: self.pt.row_h,
-            text: label.into(),
-            style: TextStyle::UiBody,
-            align: TextAlign::Left,
-            color: TOOLBAR_ICON,
-        });
+        self.draw_label(
+            ix,
+            row_y,
+            self.pt.row_h,
+            label,
+            hint,
+            lbl_w - (6.0 * s).round() as i32,
+            self.pt.text_primary,
+        );
         let inp_rc = PhysicalRect::new(
             ix + lbl_w,
             row_y + (self.pt.row_h - self.pt.dropdown_h) / 2,
@@ -433,7 +719,7 @@ impl PageCtx<'_, '_> {
         );
         if value.is_empty() && !is_foc {
             if let Some(last) = self.texts.last_mut() {
-                last.color = TEXT_HINT;
+                last.color = self.pt.text_hint;
             }
         }
         self.hits.push(HitItem {
@@ -451,7 +737,11 @@ impl PageCtx<'_, '_> {
                     self.pt.dropdown_h as u32,
                 );
                 let is_hov = self.hovered == Some(id);
-                let bg = if is_hov { TOOLBAR_HOVER } else { WHITE };
+                let bg = if is_hov {
+                    self.pt.hover_bg
+                } else {
+                    self.pt.control_bg
+                };
                 let border = if is_hov || visible {
                     self.pt.accent
                 } else {
@@ -469,7 +759,7 @@ impl PageCtx<'_, '_> {
                     if visible || is_hov {
                         self.pt.accent
                     } else {
-                        TOOLBAR_ICON
+                        self.pt.text_primary
                     },
                 );
                 self.hits.push(HitItem { id, rect: erc });
@@ -532,18 +822,83 @@ pub(super) struct OverlaySnapshot<'a> {
     pub content_x: i32,
     pub content_w: i32,
     pub scale: f32,
-    pub tab_label: &'static str,
-    pub scroll_y: i32,
-    pub saved_notice: Option<(NoticeKind, String)>,
+    pub pt: PanelTheme,
+    pub tab: SettingsTab,
+    pub maximized: bool,
     pub scrollbar_track: Option<PhysicalRect>,
     pub scrollbar_thumb: Option<PhysicalRect>,
     pub dragging_sb: bool,
     pub open_dropdown: Option<(DropdownId, PhysicalRect)>,
     pub hovered: Option<ControlId>,
+    pub tips: &'a [TipItem],
     pub config: &'a AppConfig,
 }
 
-/// 第二阶段顶层合成：依次绘制吸顶标题栏、现代半透明滚动条与悬浮下拉菜单。
+/// 把说明文字按像素宽度折行（中文按字符、英文按字符近似，足够覆盖说明气泡）。
+fn wrap_hint_text(text: &str, max_w: i32, scale: f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut line_w = 0.0f32;
+    let space_w = measure_text_width(" ", TextStyle::UiRegular, scale);
+    for ch in text.chars() {
+        let w = if ch == '\n' {
+            lines.push(std::mem::take(&mut line));
+            line_w = 0.0;
+            continue;
+        } else if ch.is_ascii_whitespace() {
+            space_w
+        } else {
+            let mut buf = [0u8; 4];
+            measure_text_width(ch.encode_utf8(&mut buf), TextStyle::UiRegular, scale)
+        };
+        if line_w + w > max_w as f32 && !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+            line_w = 0.0;
+            if ch.is_ascii_whitespace() {
+                continue;
+            }
+        }
+        line.push(ch);
+        line_w += w;
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+/// 说明气泡几何：锚在问号上方，空间不足时翻到下方，并夹在窗口内。
+fn hint_bubble_layout(
+    anchor: PhysicalRect,
+    lines: &[String],
+    scale: f32,
+    view_w: i32,
+    header_h: i32,
+) -> (PhysicalRect, i32) {
+    let pad_x = (10.0 * scale).round() as i32;
+    let pad_y = (8.0 * scale).round() as i32;
+    let line_h = (20.0 * scale).round() as i32;
+    let max_text_w = lines
+        .iter()
+        .map(|l| measure_text_width(l, TextStyle::UiRegular, scale).ceil() as i32)
+        .max()
+        .unwrap_or(0);
+    let w = (max_text_w + pad_x * 2).min((300.0 * scale).round() as i32);
+    let h = lines.len() as i32 * line_h + pad_y * 2;
+    let gap = (6.0 * scale).round() as i32;
+    let x = (anchor.x + anchor.width as i32 / 2 - w / 2).clamp(8, (view_w - 8 - w).max(8));
+    let y = if anchor.y - gap - h >= header_h + 4 {
+        anchor.y - gap - h
+    } else {
+        anchor.bottom() + gap
+    };
+    (PhysicalRect::new(x, y, w as u32, h as u32), line_h)
+}
+
+/// 第二阶段顶层合成：顶部栏（页面图标/名称/窗口按钮）、滚动条、下拉菜单与悬浮提示气泡。
 pub(super) fn draw_overlay_layer(
     snap: &OverlaySnapshot<'_>,
     overlay_surface: &mut Surface<'_>,
@@ -551,68 +906,116 @@ pub(super) fn draw_overlay_layer(
     overlay_hits: &mut Vec<HitItem>,
 ) {
     let s = snap.scale;
-    let pt = PanelTheme {
-        accent: snap.config.theme_accent_rgba(),
-        border: snap.config.theme_border_color_rgba(),
-        ..PanelTheme::for_scale(s)
-    };
+    let pt = snap.pt;
 
-    // 1. 吸顶标题栏（含页面标题、分色自动淡出胶囊、滚动底部分隔线）
+    // 1. 无边框窗口顶部栏：页面图标 + 名称 + 三个窗口按钮
     overlay_surface.fill_rect(
         snap.side_w + 1,
         0,
         (snap.width - snap.side_w - 1).max(0),
         snap.header_h,
-        PANEL_CANVAS_BG,
+        pt.canvas_bg,
     );
-    if snap.scroll_y > 0 {
-        overlay_surface.fill_rect(
-            snap.side_w + 1,
-            snap.header_h - 1,
-            (snap.width - snap.side_w - 1).max(0),
-            1,
-            snap.config.theme_border_color_rgba(),
+    // 顶部栏底部分隔线常驻：内容是否滚动都保持这条分界，避免滚动时整窗跳动。
+    overlay_surface.fill_rect(
+        snap.side_w + 1,
+        snap.header_h - 1,
+        (snap.width - snap.side_w - 1).max(0),
+        1,
+        pt.divider,
+    );
+
+    let btn_w = (46.0 * s).round() as i32;
+    let btn_h = (40.0 * s).round() as i32;
+    // 三个窗口按钮在 52dp 顶部栏内垂直居中；悬停底色是带页边距的圆角小胶囊，
+    // 不再贴满窗口边角（与系统/CC Switch 的标题栏按钮留白一致）。
+    let btn_top = ((snap.header_h - btn_h) / 2).max(0);
+    let pill_pad_x = (6.0 * s).round() as i32;
+    let pill_pad_y = (7.0 * s).round() as i32;
+    let buttons = [
+        (
+            WindowControlIcon::Minimize,
+            ControlId::WindowMinimize,
+            "最小化",
+        ),
+        (
+            if snap.maximized {
+                WindowControlIcon::Restore
+            } else {
+                WindowControlIcon::Maximize
+            },
+            ControlId::WindowMaximize,
+            if snap.maximized {
+                "向下还原"
+            } else {
+                "最大化"
+            },
+        ),
+        (WindowControlIcon::Close, ControlId::WindowClose, "关闭"),
+    ];
+    let mut caption_tip: Option<(PhysicalRect, &'static str)> = None;
+    for (i, (icon, id, tip)) in buttons.into_iter().enumerate() {
+        let rect = PhysicalRect::new(
+            snap.width - (buttons.len() - i) as i32 * btn_w,
+            btn_top,
+            btn_w as u32,
+            btn_h as u32,
         );
-    }
-    let title_h = (34.0 * s).round() as i32;
-    let title_y = (snap.header_h - title_h) / 2;
-    overlay_texts.push(TextRun {
-        x: snap.content_x,
-        y: title_y,
-        width: (snap.content_w / 2).max(120),
-        height: title_h,
-        text: snap.tab_label.into(),
-        style: TextStyle::UiTitle,
-        align: TextAlign::Left,
-        color: TOOLBAR_ICON,
-    });
-    if let Some((kind, notice)) = snap.saved_notice.as_ref() {
-        let nw = (268.0 * s).round().min(snap.content_w as f32 * 0.56) as i32;
-        let nh = (28.0 * s).round() as i32;
-        let nr = PhysicalRect::new(
-            snap.content_x + snap.content_w - nw,
-            (snap.header_h - nh) / 2,
-            nw as u32,
-            nh as u32,
+        let pill = PhysicalRect::new(
+            rect.x + pill_pad_x,
+            rect.y + pill_pad_y,
+            (btn_w - pill_pad_x * 2).max(1) as u32,
+            (btn_h - pill_pad_y * 2).max(1) as u32,
         );
-        let (bg, fg, prefix) = match kind {
-            NoticeKind::Success => (SUCCESS_SOFT, SUCCESS_TEXT, "✓"),
-            NoticeKind::Warning => (DANGER_SOFT, DANGER, "!"),
+        let hovered = snap.hovered == Some(id);
+        if hovered {
+            let bg = if id == ControlId::WindowClose {
+                DANGER_BTN_HOVER
+            } else {
+                pt.hover_bg
+            };
+            overlay_surface.fill_rounded_rect(pill, 6.0 * s, bg);
+            caption_tip = Some((pill, tip));
+        }
+        let color = if hovered && id == ControlId::WindowClose {
+            WHITE
+        } else {
+            pt.text_primary
         };
-        overlay_surface.fill_rounded_rect(nr, nh as f32 * 0.5, bg);
-        overlay_texts.push(TextRun {
-            x: nr.x + (10.0 * s).round() as i32,
-            y: nr.y,
-            width: (nw - (20.0 * s).round() as i32).max(40),
-            height: nh,
-            text: format!("{prefix} {notice}"),
-            style: TextStyle::UiCaption,
-            align: TextAlign::Center,
-            color: fg,
-        });
+        draw_window_control_icon(
+            overlay_surface,
+            icon,
+            rect.x as f32 + btn_w as f32 * 0.5,
+            rect.y as f32 + btn_h as f32 * 0.5,
+            s,
+            color,
+        );
+        overlay_hits.push(HitItem { id, rect });
     }
 
-    // 2. 右侧现代半透明滚动条
+    // 页面图标与标题
+    let title_cx = snap.content_x as f32 + 9.0 * s;
+    let title_cy = snap.header_h as f32 * 0.5;
+    draw_settings_icon(
+        overlay_surface,
+        snap.tab.icon_kind(),
+        title_cx,
+        title_cy,
+        s,
+        pt.text_primary,
+    );
+    overlay_texts.push(TextRun {
+        x: snap.content_x + (22.0 * s).round() as i32,
+        y: 0,
+        width: (snap.content_w - (160.0 * s).round() as i32).max(120),
+        height: snap.header_h,
+        text: snap.tab.label().into(),
+        style: TextStyle::UiHeader,
+        align: TextAlign::Left,
+        color: pt.text_primary,
+    });
+
+    // 2. 右侧现代滚动条
     if let (Some(track), Some(thumb)) = (snap.scrollbar_track, snap.scrollbar_thumb) {
         let active_sb = snap.dragging_sb
             || matches!(
@@ -624,10 +1027,22 @@ pub(super) fn draw_overlay_layer(
             overlay_surface.fill_rounded_rect(
                 tr_vis,
                 thumb.width as f32 * 0.5,
-                Rgba::new(0xCB, 0xD5, 0xE1, 0x60),
+                if pt.dark {
+                    Rgba::new(0x50, 0x50, 0x58, 0x60)
+                } else {
+                    Rgba::new(0xCB, 0xD5, 0xE1, 0x60)
+                },
             );
         }
-        let thumb_col = if snap.dragging_sb {
+        let thumb_col = if pt.dark {
+            if snap.dragging_sb {
+                Rgba::new(0xB8, 0xB8, 0xC2, 0xDC)
+            } else if active_sb {
+                Rgba::new(0x9E, 0x9E, 0xAA, 0xC8)
+            } else {
+                Rgba::new(0x76, 0x76, 0x82, 0x92)
+            }
+        } else if snap.dragging_sb {
             Rgba::new(0x47, 0x55, 0x69, 0xDC)
         } else if active_sb {
             Rgba::new(0x64, 0x74, 0x8B, 0xC8)
@@ -647,9 +1062,64 @@ pub(super) fn draw_overlay_layer(
     }
 
     // 3. 顶层悬浮下拉选项菜单
-    let Some((dd_id, anchor)) = snap.open_dropdown else {
-        return;
-    };
+    if let Some((dd_id, anchor)) = snap.open_dropdown {
+        draw_dropdown_menu(
+            snap,
+            overlay_surface,
+            overlay_texts,
+            overlay_hits,
+            dd_id,
+            anchor,
+        );
+    }
+
+    // 4. 悬浮提示气泡（问号说明与纯图标按钮共用，始终位于最上层）
+    let tip = snap
+        .tips
+        .iter()
+        .find(|t| Some(t.id) == snap.hovered)
+        .map(|t| (t.anchor, t.text.clone()))
+        .or_else(|| caption_tip.map(|(anchor, text)| (anchor, Cow::Borrowed(text))));
+    if let Some((anchor, text)) = tip {
+        let max_w = (280.0 * s).round() as i32;
+        let lines = wrap_hint_text(text.as_ref(), max_w, s);
+        let (bubble, line_h) = hint_bubble_layout(anchor, &lines, s, snap.width, snap.header_h);
+        let shadow = if pt.dark {
+            Rgba::new(0, 0, 0, 56)
+        } else {
+            Rgba::new(0x10, 0x18, 0x28, 12)
+        };
+        // 峰值更淡（浅色约 5% 不透明度）、扩散略大，等效 CC Switch 的 shadow-md 但更轻。
+        overlay_surface.draw_blurred_shadow(bubble, 8.0 * s, 9.0 * s, 3.0 * s, shadow);
+        overlay_surface.fill_rounded_rect(bubble, 8.0 * s, pt.card_bg);
+        overlay_surface.stroke_rounded_rect(bubble, 8.0 * s, 1.0, pt.border);
+        let pad_x = (10.0 * s).round() as i32;
+        let pad_y = (8.0 * s).round() as i32;
+        for (i, line) in lines.iter().enumerate() {
+            overlay_texts.push(TextRun {
+                x: bubble.x + pad_x,
+                y: bubble.y + pad_y + i as i32 * line_h,
+                width: (bubble.width as i32 - pad_x * 2).max(20),
+                height: line_h,
+                text: line.clone(),
+                style: TextStyle::UiRegular,
+                align: TextAlign::Left,
+                color: pt.text_primary,
+            });
+        }
+    }
+}
+
+fn draw_dropdown_menu(
+    snap: &OverlaySnapshot<'_>,
+    overlay_surface: &mut Surface<'_>,
+    overlay_texts: &mut Vec<TextRun>,
+    overlay_hits: &mut Vec<HitItem>,
+    dd_id: DropdownId,
+    anchor: PhysicalRect,
+) {
+    let s = snap.scale;
+    let pt = snap.pt;
     let cfg = snap.config;
     let (labels, selected_idx): (Vec<&str>, usize) = match dd_id {
         DropdownId::HistoryLimit => (
@@ -774,16 +1244,6 @@ pub(super) fn draw_overlay_layer(
                 .position(|(k, _)| *k == cfg.translate_free_priority)
                 .unwrap_or(0),
         ),
-        DropdownId::UpdateSource => (
-            UPDATE_SOURCE_OPTIONS
-                .iter()
-                .map(|(_, label)| *label)
-                .collect(),
-            UPDATE_SOURCE_OPTIONS
-                .iter()
-                .position(|(key, _)| *key == cfg.update_source)
-                .unwrap_or(0),
-        ),
     };
 
     let pad = (6.0 * s).round() as i32;
@@ -797,8 +1257,13 @@ pub(super) fn draw_overlay_layer(
         snap.height,
         snap.header_h,
     );
-    overlay_surface.draw_soft_shadow(pop_rect, 8.0 * s, (3.0 * s).round() as i32);
-    overlay_surface.fill_rounded_rect(pop_rect, 8.0 * s, WHITE);
+    let shadow = if pt.dark {
+        Rgba::new(0, 0, 0, 64)
+    } else {
+        Rgba::new(0x10, 0x18, 0x28, 14)
+    };
+    overlay_surface.draw_blurred_shadow(pop_rect, 8.0 * s, 9.0 * s, 3.0 * s, shadow);
+    overlay_surface.fill_rounded_rect(pop_rect, 8.0 * s, pt.card_bg);
     overlay_surface.stroke_rounded_rect(pop_rect, 8.0 * s, 1.0, pt.border);
 
     let inner_w = pop_rect.width as i32 - pad * 2;
@@ -816,9 +1281,9 @@ pub(super) fn draw_overlay_layer(
         let is_sel = i == selected_idx;
         let is_hov = snap.hovered == Some(id);
         if is_sel {
-            overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, snap.config.theme_accent_rgba());
+            overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, pt.accent);
         } else if is_hov {
-            overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, TOOLBAR_HOVER);
+            overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, pt.hover_bg);
         }
         overlay_texts.push(TextRun {
             x: opt_rect.x + (10.0 * s).round() as i32,
@@ -832,7 +1297,7 @@ pub(super) fn draw_overlay_layer(
                 TextStyle::UiBody
             },
             align: TextAlign::LeftEllipsis,
-            color: if is_sel { WHITE } else { TOOLBAR_ICON },
+            color: if is_sel { WHITE } else { pt.text_primary },
         });
         overlay_hits.push(HitItem { id, rect: opt_rect });
     }
@@ -862,6 +1327,9 @@ pub(super) fn draw_mini_checkerboard(surface: &mut Surface<'_>, rect: PhysicalRe
 
 #[cfg(test)]
 mod tests {
+    use pureshot_core::PhysicalPoint;
+
+    use super::super::hit::hit_control;
     use super::*;
 
     fn overlaps(a: PhysicalRect, b: PhysicalRect) -> bool {
@@ -870,43 +1338,42 @@ mod tests {
 
     #[test]
     fn seventeen_language_options_use_two_columns_inside_default_window() {
-        // 设置窗口默认客户区 650×611，吸顶头 64；下拉锚点在页面中部。
+        // 设置窗口默认客户区 900×650，顶部栏 44；下拉锚点在页面中部。
         let anchor = PhysicalRect::new(300, 500, 180, 30);
-        let (pop, cols, rows) = dropdown_layout(anchor, 17, 1.0, 650, 611, 64);
+        let (pop, cols, rows) = dropdown_layout(anchor, 17, 1.0, 900, 650, 44);
         assert_eq!(cols, 2);
         assert_eq!(rows, 9);
         assert_eq!(pop.height, 6 * 2 + 9 * 34);
-        assert!(pop.y >= 64 + 4);
-        assert!(pop.bottom() <= 611 - 8);
+        assert!(pop.y >= 44 + 4);
+        assert!(pop.bottom() <= 650 - 8);
         assert!(pop.x >= 8);
-        assert!(pop.right() <= 650 - 8);
+        assert!(pop.right() <= 900 - 8);
     }
 
     #[test]
     fn dropdown_near_bottom_is_clamped_without_clipping_last_options() {
-        // 锚点上方也放不下时夹到吸顶头下方，最后一行仍不得超出窗口。
         let anchor = PhysicalRect::new(300, 300, 180, 30);
-        let (pop, cols, rows) = dropdown_layout(anchor, 17, 1.0, 650, 611, 64);
+        let (pop, cols, rows) = dropdown_layout(anchor, 17, 1.0, 900, 650, 44);
         assert_eq!(cols, 2);
         assert_eq!(rows, 9);
-        assert_eq!(pop.y, 64 + 4);
-        assert!(pop.bottom() <= 611 - 8);
+        assert_eq!(pop.y, 44 + 4);
+        assert!(pop.bottom() <= 650 - 8);
     }
 
     #[test]
     fn short_dropdown_keeps_single_column() {
         let anchor = PhysicalRect::new(300, 300, 180, 30);
-        let (pop, cols, rows) = dropdown_layout(anchor, 12, 1.0, 650, 611, 64);
+        let (pop, cols, rows) = dropdown_layout(anchor, 12, 1.0, 900, 650, 44);
         assert_eq!(cols, 1);
         assert_eq!(rows, 12);
         assert_eq!(pop.width, 180);
-        assert!(pop.bottom() <= 611 - 8);
+        assert!(pop.bottom() <= 650 - 8);
     }
 
     #[test]
     fn two_column_option_rects_stay_inside_popover_and_do_not_overlap() {
         let anchor = PhysicalRect::new(180, 420, 180, 30);
-        let (pop, cols, rows) = dropdown_layout(anchor, 17, 1.0, 650, 611, 64);
+        let (pop, cols, rows) = dropdown_layout(anchor, 17, 1.0, 900, 650, 44);
         let pad = 6;
         let gap = 8;
         let inner_w = pop.width as i32 - pad * 2;
@@ -929,5 +1396,297 @@ mod tests {
             rects.push(rect);
         }
         assert_eq!(rects.len(), 17);
+    }
+
+    #[test]
+    fn hint_bubble_flips_below_when_there_is_no_room_above() {
+        let anchor = PhysicalRect::new(300, 50, 16, 16);
+        let lines = vec!["说明".to_string(), "第二行".to_string()];
+        let (bubble, line_h) = hint_bubble_layout(anchor, &lines, 1.0, 900, 44);
+        assert_eq!(line_h, 20);
+        assert!(bubble.y >= anchor.bottom(), "应翻到问号下方");
+        assert!(bubble.x >= 8 && bubble.right() <= 900 - 8);
+        assert_eq!(bubble.height, 2 * 20 + 16);
+    }
+
+    #[test]
+    fn hint_bubble_stays_above_when_it_fits_and_centers_on_anchor() {
+        let anchor = PhysicalRect::new(450, 400, 16, 16);
+        let lines = vec!["说明文字".to_string()];
+        let (bubble, _) = hint_bubble_layout(anchor, &lines, 1.0, 900, 44);
+        assert!(bubble.bottom() <= anchor.y);
+        let anchor_cx = anchor.x + anchor.width as i32 / 2;
+        let bubble_cx = bubble.x + bubble.width as i32 / 2;
+        assert!((anchor_cx - bubble_cx).abs() <= 2);
+    }
+
+    #[test]
+    fn wrapped_hint_text_never_exceeds_max_width() {
+        let text =
+            "这是一个较长的配置项说明，用来验证按像素宽度自动折行后每行都不会超出气泡可用宽度。";
+        let lines = wrap_hint_text(text, 200, 1.0);
+        assert!(lines.len() >= 2);
+        for line in &lines {
+            assert!(
+                measure_text_width(line, TextStyle::UiRegular, 1.0) <= 200.5,
+                "行宽超出: {line}"
+            );
+        }
+        assert_eq!(lines.concat(), text);
+    }
+
+    /// 气泡阴影必须很淡：气泡边缘外的投影通道值不超过 12/255（约 5% 不透明度），
+    /// 且确实存在（> 0），防止后续调参又变成一圈明显的灰晕。
+    #[test]
+    fn hint_bubble_shadow_stays_subtle() {
+        let (w, h) = (400usize, 300usize);
+        let mut bgra = vec![0u8; w * h * 4];
+        let pt = PanelTheme::for_scale(1.0);
+        // 气泡画在锚点上方，这里把锚点放低，确保气泡下方仍有采样空间。
+        let tips = [TipItem {
+            id: ControlId::Hint(0),
+            anchor: PhysicalRect::new(180, 200, 16, 16),
+            text: "说明文字".into(),
+        }];
+        let config = AppConfig::default();
+        let snap = OverlaySnapshot {
+            width: w as i32,
+            height: h as i32,
+            side_w: 60,
+            header_h: 44,
+            content_x: 70,
+            content_w: 300,
+            scale: 1.0,
+            pt,
+            tab: SettingsTab::System,
+            maximized: false,
+            scrollbar_track: None,
+            scrollbar_thumb: None,
+            dragging_sb: false,
+            open_dropdown: None,
+            hovered: Some(ControlId::Hint(0)),
+            tips: &tips,
+            config: &config,
+        };
+        let mut surface = Surface::new(w, h, &mut bgra);
+        let mut texts = Vec::new();
+        let mut hits = Vec::new();
+        draw_overlay_layer(&snap, &mut surface, &mut texts, &mut hits);
+
+        // 气泡几何：单行 36dp 高，锚点上方留 6dp。
+        let bubble_bottom = 200 - 6;
+        let probe_row = (bubble_bottom + 3) as usize;
+        let mut peak = 0u8;
+        for px in 150..250usize {
+            let idx = (probe_row * w + px) * 4;
+            peak = peak.max(bgra[idx + 2]).max(bgra[idx + 1]).max(bgra[idx]);
+        }
+        assert!(peak > 0, "气泡下方应仍有一层极淡的投影");
+        assert!(peak <= 12, "气泡投影过重：峰值 {peak} > 12");
+    }
+
+    /// 顶部栏窗口按钮悬停时，胶囊底色必须与窗口边缘留出页边距，而不是贴满窗口边角。
+    #[test]
+    fn caption_button_hover_pill_keeps_page_margins() {
+        let (w, h) = (900usize, 300usize);
+        let mut bgra = vec![0u8; w * h * 4];
+        let pt = PanelTheme::for_scale(1.0);
+        let tips: [TipItem; 0] = [];
+        let config = AppConfig::default();
+        let snap = OverlaySnapshot {
+            width: w as i32,
+            height: h as i32,
+            side_w: 60,
+            header_h: 52,
+            content_x: 70,
+            content_w: 300,
+            scale: 1.0,
+            pt,
+            tab: SettingsTab::System,
+            maximized: false,
+            scrollbar_track: None,
+            scrollbar_thumb: None,
+            dragging_sb: false,
+            open_dropdown: None,
+            hovered: Some(ControlId::WindowMaximize),
+            tips: &tips,
+            config: &config,
+        };
+        let mut surface = Surface::new(w, h, &mut bgra);
+        let mut texts = Vec::new();
+        let mut hits = Vec::new();
+        draw_overlay_layer(&snap, &mut surface, &mut texts, &mut hits);
+
+        let sample = |x: usize, y: usize| {
+            let idx = (y * w + x) * 4;
+            Rgba::new(bgra[idx + 2], bgra[idx + 1], bgra[idx], bgra[idx + 3])
+        };
+        // 三个按钮各 46dp，中间那个是最大化；其按钮矩形左边界为 width - 2*46。
+        let btn_left = w as i32 - 2 * 46;
+        let pill_top = (52 - 40) / 2 + 7;
+        // 按钮矩形内、胶囊外的左上角区域应保持顶部栏底色。
+        assert_eq!(
+            sample((btn_left + 2) as usize, (pill_top - 2) as usize),
+            pt.canvas_bg,
+            "胶囊上方应保留页边距"
+        );
+        assert_eq!(
+            sample((btn_left + 2) as usize, (pill_top + 10) as usize),
+            pt.canvas_bg,
+            "胶囊左侧应保留页边距"
+        );
+        // 胶囊内部（按钮中心）应为悬停底色。
+        assert_eq!(
+            sample((btn_left + 23) as usize, (pill_top + 13) as usize),
+            pt.hover_bg,
+            "胶囊内部应为悬停底色"
+        );
+    }
+
+    /// 开关行的整行命中不能覆盖问号命中，否则点击问号会切换开关并触发自动保存。
+    #[test]
+    fn switch_row_hint_hit_takes_priority_over_the_row_hit() {
+        let (w, h) = (400usize, 300usize);
+        let mut bgra = vec![0u8; w * h * 4];
+        let mut surface = Surface::new(w, h, &mut bgra);
+        let mut texts = Vec::new();
+        let mut hits = Vec::new();
+        let mut tips = Vec::new();
+        let mut ctx = PageCtx {
+            surface: &mut surface,
+            texts: &mut texts,
+            hits: &mut hits,
+            tips: &mut tips,
+            pt: PanelTheme::for_scale(1.0),
+            content_x: 0,
+            content_w: 400,
+            hovered: None,
+            open_dropdown: None,
+            focused_input: None,
+        };
+        ctx.switch_row(
+            10,
+            "测试项",
+            Some("测试说明"),
+            false,
+            ControlId::CheckAutoStart,
+            false,
+        );
+
+        let hint_idx = hits
+            .iter()
+            .rposition(|h| matches!(h.id, ControlId::Hint(_)))
+            .expect("问号命中");
+        let row_idx = hits
+            .iter()
+            .rposition(|h| h.id == ControlId::CheckAutoStart)
+            .expect("整行命中");
+        assert!(hint_idx > row_idx, "问号命中必须比整行命中更晚入栈");
+
+        let rect = hits[hint_idx].rect;
+        let point = PhysicalPoint::new(rect.x + 2, rect.y + 2);
+        assert!(
+            matches!(hit_control(&hits, point), Some(ControlId::Hint(_))),
+            "点击问号必须命中问号而不是整行"
+        );
+    }
+
+    /// 禁用图标按钮仍要登记悬浮说明，但不能登记可点击的动作命中。
+    #[test]
+    fn disabled_icon_button_registers_tip_without_action_hit() {
+        let (w, h) = (400usize, 300usize);
+        let mut bgra = vec![0u8; w * h * 4];
+        let mut surface = Surface::new(w, h, &mut bgra);
+        let mut texts = Vec::new();
+        let mut hits = Vec::new();
+        let mut tips = Vec::new();
+        let mut ctx = PageCtx {
+            surface: &mut surface,
+            texts: &mut texts,
+            hits: &mut hits,
+            tips: &mut tips,
+            pt: PanelTheme::for_scale(1.0),
+            content_x: 0,
+            content_w: 400,
+            hovered: None,
+            open_dropdown: None,
+            focused_input: None,
+        };
+        let rect = PhysicalRect::new(20, 20, 30, 30);
+        ctx.icon_button(rect, PathActionIcon::Reset, ControlId::ResetDataDir, false);
+
+        assert!(
+            !hits.iter().any(|h| h.id == ControlId::ResetDataDir),
+            "禁用按钮不应产生可点击命中"
+        );
+        assert!(
+            hits.iter().any(|h| matches!(h.id, ControlId::Tip(_))),
+            "禁用按钮应产生悬浮命中"
+        );
+        assert!(
+            tips.iter().any(|t| t.text == "恢复默认"),
+            "禁用按钮的悬浮说明应说明按钮含义"
+        );
+    }
+
+    /// 悬停问号时 overlay 必须在锚点上方画出一块卡片色气泡（不依赖真实窗口与鼠标）。
+    #[test]
+    fn hovered_hint_draws_bubble_above_the_question_mark() {
+        let (w, h) = (400usize, 300usize);
+        let mut bgra = vec![0u8; w * h * 4];
+        let pt = PanelTheme::for_scale(1.0);
+        let tips = [TipItem {
+            id: ControlId::Hint(0),
+            anchor: PhysicalRect::new(180, 150, 16, 16),
+            text: "说明文字".into(),
+        }];
+        let config = AppConfig::default();
+        let snap = OverlaySnapshot {
+            width: w as i32,
+            height: h as i32,
+            side_w: 60,
+            header_h: 44,
+            content_x: 70,
+            content_w: 300,
+            scale: 1.0,
+            pt,
+            tab: SettingsTab::System,
+            maximized: false,
+            scrollbar_track: None,
+            scrollbar_thumb: None,
+            dragging_sb: false,
+            open_dropdown: None,
+            hovered: Some(ControlId::Hint(0)),
+            tips: &tips,
+            config: &config,
+        };
+        let mut surface = Surface::new(w, h, &mut bgra);
+        let mut texts = Vec::new();
+        let mut hits = Vec::new();
+        draw_overlay_layer(&snap, &mut surface, &mut texts, &mut hits);
+
+        // 单行说明的气泡高度 = 20 + 8*2 = 36，锚点上方留 6px 间距。
+        let bubble_y = 150 - 6 - 36;
+        let px = 188usize;
+        let py = (bubble_y + 18) as usize;
+        let idx = (py * w + px) * 4;
+        let got = Rgba::new(bgra[idx + 2], bgra[idx + 1], bgra[idx], bgra[idx + 3]);
+        assert_eq!(got, pt.card_bg, "气泡内部应为卡片底色");
+        assert!(
+            texts.iter().any(|t| t.text == "说明文字"),
+            "说明文字应进入文本队列"
+        );
+
+        // 未悬停时不绘制气泡，锚点上方保持初始背景。
+        let mut bgra2 = vec![0u8; w * h * 4];
+        let snap2 = OverlaySnapshot {
+            hovered: None,
+            ..snap
+        };
+        let mut surface2 = Surface::new(w, h, &mut bgra2);
+        let mut texts2 = Vec::new();
+        draw_overlay_layer(&snap2, &mut surface2, &mut texts2, &mut hits);
+        let idx2 = (py * w + px) * 4;
+        assert_eq!(bgra2[idx2..idx2 + 4], [0, 0, 0, 0]);
     }
 }

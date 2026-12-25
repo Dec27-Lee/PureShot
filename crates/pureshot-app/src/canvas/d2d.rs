@@ -38,8 +38,8 @@ use crate::text::{
 use super::draw::{draw_annotation, draw_mosaic_annotation, draw_text_label, draw_watermark_tile};
 use super::{
     canvas_text_is_clipped, label_geometry, text_edit_is_clipped, text_label_halo_color,
-    Annotation, AnnotationCanvas, ArrowStyle, LineStyle, ShapeKind, StrokeMode, LABEL_BOX_COLOR,
-    LABEL_BOX_RADIUS, LABEL_DOT_RADIUS, WHITE,
+    Annotation, AnnotationCanvas, ArrowStyle, LineStyle, ShapeKind, StrokeMode, LABEL_BOX_RADIUS,
+    LABEL_DOT_RADIUS, WHITE,
 };
 
 // 保留导入防止未来渐变扩展或编译校验告警
@@ -537,6 +537,7 @@ pub(super) fn render_canvas_d2d(
                             edit.dot,
                             &display,
                             edit.color,
+                            edit.box_color,
                             edit.font_px,
                             sub_origin,
                         );
@@ -816,6 +817,7 @@ unsafe fn draw_vector_item_d2d(
             dot,
             text,
             color,
+            box_color,
             font_px,
         } => {
             draw_label_d2d(
@@ -827,6 +829,7 @@ unsafe fn draw_vector_item_d2d(
                 *dot,
                 text,
                 *color,
+                *box_color,
                 *font_px,
                 origin,
             );
@@ -1374,6 +1377,7 @@ unsafe fn draw_label_d2d(
     dot: PhysicalPoint,
     text: &str,
     color: Rgba,
+    box_color: Rgba,
     font_px: u32,
     origin: PhysicalPoint,
 ) {
@@ -1391,7 +1395,7 @@ unsafe fn draw_label_d2d(
         right: (geometry.box_rect.right() - origin.x) as f32,
         bottom: (geometry.box_rect.bottom() - origin.y) as f32,
     };
-    brush.SetColor(&rgba_to_d2d(LABEL_BOX_COLOR));
+    brush.SetColor(&rgba_to_d2d(box_color));
     dc_rt.FillRoundedRectangle(
         &D2D1_ROUNDED_RECT {
             rect: box_rect,

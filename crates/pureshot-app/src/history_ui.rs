@@ -25,8 +25,8 @@ use crate::pin;
 use crate::render::Surface;
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
 use crate::theme::{
-    PanelTheme, ACCENT, PANEL_CANVAS_BG, SUCCESS_SOFT, SUCCESS_TEXT, TEXT_HINT, TOOLBAR_ACTIVE,
-    TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE,
+    PanelTheme, ACCENT, PANEL_CANVAS_BG, TEXT_HINT, TOOLBAR_ACTIVE, TOOLBAR_BORDER, TOOLBAR_HOVER,
+    TOOLBAR_ICON, WHITE,
 };
 
 const HISTORY_CLASS: windows::core::PCWSTR = w!("PureShot.HistoryWindow");
@@ -68,7 +68,6 @@ struct HistoryWinState {
     scroll_y: i32,
     max_scroll: i32,
     tracking: bool,
-    toast: Option<&'static str>,
     hits: Vec<HistoryHit>,
 }
 
@@ -88,7 +87,6 @@ pub fn refresh_if_open() {
         let st = guard.as_mut()?;
         st.store = HistoryStore::open_default();
         reload_store_and_thumbs(st);
-        st.toast = None;
         Some(st.hwnd)
     });
     if let Some(hwnd) = hwnd_opt {
@@ -149,7 +147,6 @@ pub fn open_history_window() -> Result<(), PlatformError> {
         HISTORY_WIN.with(|slot| {
             if let Some(st) = slot.borrow_mut().as_mut() {
                 reload_store_and_thumbs(st);
-                st.toast = None;
             }
         });
         unsafe {
@@ -220,7 +217,6 @@ pub fn open_history_window() -> Result<(), PlatformError> {
         scroll_y: 0,
         max_scroll: 0,
         tracking: false,
-        toast: None,
         hits: Vec::with_capacity(32),
     };
     reload_store_and_thumbs(&mut state);
@@ -479,28 +475,6 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
             align: TextAlign::Center,
             color: TEXT_HINT,
         });
-
-        if let Some(toast) = st.toast {
-            let tw = (138.0 * s).round() as i32;
-            let th = (24.0 * s).round() as i32;
-            let tr = PhysicalRect::new(
-                cnt_rc.right() + (12.0 * s).round() as i32,
-                (header_h - th) / 2,
-                tw as u32,
-                th as u32,
-            );
-            surface.fill_rounded_rect(tr, th as f32 * 0.5, SUCCESS_SOFT);
-            texts.push(TextRun {
-                x: tr.x,
-                y: tr.y,
-                width: tw,
-                height: th,
-                text: format!("✓ {toast}"),
-                style: TextStyle::UiCaption,
-                align: TextAlign::Center,
-                color: SUCCESS_TEXT,
-            });
-        }
 
         let clear_w = (96.0 * s).round() as i32;
         let ref_w = (76.0 * s).round() as i32;
@@ -796,6 +770,7 @@ unsafe extern "system" fn history_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             let pt = mouse_point(lparam);
+            let mut toast_msg: Option<&'static str> = None;
             let action = HISTORY_WIN.with(|slot| {
                 let mut borrow = slot.borrow_mut();
                 let st = borrow.as_mut()?;
@@ -803,13 +778,12 @@ unsafe extern "system" fn history_wnd_proc(
                 match hit {
                     HistoryControl::Card(i) => {
                         st.selected = Some(i);
-                        st.toast = None;
                         let _ = InvalidateRect(hwnd, None, false);
                         None
                     }
                     HistoryControl::Refresh => {
                         reload_store_and_thumbs(st);
-                        st.toast = Some("已刷新历史列表");
+                        toast_msg = Some("已刷新历史列表");
                         let _ = InvalidateRect(hwnd, None, false);
                         None
                     }
@@ -817,7 +791,7 @@ unsafe extern "system" fn history_wnd_proc(
                         st.store.clear();
                         st.thumbs.clear();
                         st.selected = None;
-                        st.toast = Some("已清空历史记录");
+                        toast_msg = Some("已清空历史记录");
                         let _ = InvalidateRect(hwnd, None, false);
                         None
                     }
@@ -833,7 +807,7 @@ unsafe extern "system" fn history_wnd_proc(
                                 } else {
                                     st.selected = Some(idx.min(st.store.entries().len() - 1));
                                 }
-                                st.toast = Some("已删除选中记录");
+                                toast_msg = Some("已删除选中记录");
                                 let _ = InvalidateRect(hwnd, None, false);
                             }
                         }
@@ -856,12 +830,11 @@ unsafe extern "system" fn history_wnd_proc(
                         if let Err(err) = write_image_to_clipboard(&frame) {
                             error!("failed to copy history image: {err}");
                         } else {
-                            HISTORY_WIN.with(|slot| {
-                                if let Some(st) = slot.borrow_mut().as_mut() {
-                                    st.toast = Some("已复制到剪贴板");
-                                    let _ = InvalidateRect(hwnd, None, false);
-                                }
-                            });
+                            crate::toast::show_message_for_window(
+                                hwnd,
+                                "已复制到剪贴板".into(),
+                                crate::toast::ToastTone::Success,
+                            );
                         }
                     }
                     HistoryControl::Save => {
@@ -871,6 +844,13 @@ unsafe extern "system" fn history_wnd_proc(
                     }
                     _ => {}
                 }
+            }
+            if let Some(msg) = toast_msg {
+                crate::toast::show_message_for_window(
+                    hwnd,
+                    msg.into(),
+                    crate::toast::ToastTone::Success,
+                );
             }
             LRESULT(0)
         }

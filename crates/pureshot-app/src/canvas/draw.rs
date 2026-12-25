@@ -20,7 +20,7 @@ use crate::text::{measure_canvas_text_metrics_px, rasterize_text_mask};
 
 use super::{
     label_geometry, text_label_halo_color, Annotation, ArrowStyle, LineStyle, ShapeKind,
-    LABEL_BOX_COLOR, LABEL_BOX_RADIUS, LABEL_DOT_RADIUS, WHITE,
+    LABEL_BOX_RADIUS, LABEL_DOT_RADIUS, WHITE,
 };
 pub(super) fn draw_annotation(
     item: &Annotation,
@@ -163,10 +163,11 @@ pub(super) fn draw_annotation(
             dot,
             text,
             color,
+            box_color,
             font_px,
         } => {
             draw_label_annotation(
-                *dot, text, *color, *font_px, bgra, width, height, origin, clip,
+                *dot, text, *color, *box_color, *font_px, bgra, width, height, origin, clip,
             );
         }
         Annotation::Step {
@@ -1122,12 +1123,13 @@ pub(super) fn draw_text_label(
     );
 }
 
-/// 标签：圆点（跟随标注色）＋三角尾巴＋固定深色圆角框＋居中正文（跟随标注色）。
+/// 标签：圆点（跟随标注色）＋三角尾巴＋圆角框（独立底色）＋居中正文（跟随标注色）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_label_annotation(
     dot: PhysicalPoint,
     text: &str,
     color: Rgba,
+    box_color: Rgba,
     font_px: u32,
     bgra: &mut [u8],
     width: usize,
@@ -1144,7 +1146,7 @@ pub(super) fn draw_label_annotation(
     let geometry = label_geometry(dot, text, font_px, &measure);
     draw_shape_rect(
         geometry.box_rect,
-        LABEL_BOX_COLOR,
+        box_color,
         0.0,
         LineStyle::Solid,
         true,
@@ -1155,15 +1157,7 @@ pub(super) fn draw_label_annotation(
         origin,
         clip,
     );
-    fill_triangle_aa(
-        &geometry.tail,
-        LABEL_BOX_COLOR,
-        bgra,
-        width,
-        height,
-        origin,
-        clip,
-    );
+    fill_triangle_aa(&geometry.tail, box_color, bgra, width, height, origin, clip);
     fill_circle_clipped(
         bgra,
         width,
@@ -1589,47 +1583,4 @@ fn draw_ellipse(
         );
         prev = next;
     }
-}
-
-pub(super) fn to_roman(mut n: u32) -> String {
-    const TABLE: &[(u32, &str)] = &[
-        (50, "L"),
-        (40, "XL"),
-        (10, "X"),
-        (9, "IX"),
-        (5, "V"),
-        (4, "IV"),
-        (1, "I"),
-    ];
-    let mut out = String::new();
-    for &(v, sym) in TABLE {
-        while n >= v {
-            out.push_str(sym);
-            n -= v;
-        }
-    }
-    out
-}
-
-pub(super) fn to_alpha(n: u32, base: u8) -> String {
-    let idx = (n - 1) % 26;
-    ((base + idx as u8) as char).to_string()
-}
-
-pub(super) fn to_chinese(n: u32) -> String {
-    const DIGITS: &[&str] = &["", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
-    if n < 10 {
-        return DIGITS[n as usize].into();
-    }
-    if n < 20 {
-        return format!("十{}", DIGITS[(n - 10) as usize]);
-    }
-    if n < 100 {
-        return format!(
-            "{}十{}",
-            DIGITS[(n / 10) as usize],
-            DIGITS[(n % 10) as usize]
-        );
-    }
-    n.to_string()
 }

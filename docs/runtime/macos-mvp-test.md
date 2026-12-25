@@ -1,14 +1,14 @@
 # macOS MVP 测试指引（待真机验证）
 
 > 这是第一版 macOS 壳层的**测试指引**，不是"已支持 macOS"的发布说明。
-> 本机（Windows）只完成了 `aarch64-apple-darwin` 类型检查；真实编译、链接、运行、权限与交互全部未验证。
+> 真实编译、链接、自检与 `.app` 打包已在 GitHub Actions 的 macOS runner 上通过；真实 Mac 上的运行、权限与交互仍未验证。
 > 请按本文步骤执行，并把结果和问题反馈回来。
 
 ## 0. 这一版有什么
 
 - 菜单栏常驻（无 Dock 图标），点状态栏 **PS** 菜单 → **截图**；
 - 截取**主显示器**整屏，覆盖窗内拖拽矩形选区；
-- **Enter / ⌘C 等价**：复制选区为 PNG 到剪贴板；
+- **Enter / Return**：复制选区为 PNG 到剪贴板；
 - **S**：打开保存面板，保存 PNG；
 - **Esc**：取消；
 - 屏幕录制权限检测与引导（首次使用会请求授权）。
@@ -35,7 +35,7 @@ bash crates/pureshot-app-macos/packaging/macos-package.sh \
 产物：`target/macos/PureShot.app`（ad-hoc 签名，未公证）与 `target/macos/PureShot-macos.zip`。
 
 也可以直接用 CI 产物：仓库 Actions → `CI & Release Build` → `macOS app (MVP screenshot)` → 下载 `pureshot-macos-mvp`。
-触发方式：Actions 页面选择该工作流 → Run workflow（分支选择临时开发分支），或推送带动画的提交到 main/dev。
+触发方式：Actions 页面选择该工作流 → Run workflow（分支选择临时开发分支），或向 `main` / `dev` 推送触发该工作流的提交。
 
 ## 2.1 无界面自检（不需要屏幕录制权限）
 
@@ -46,7 +46,7 @@ bash crates/pureshot-app-macos/packaging/macos-package.sh \
 ```
 
 期望输出包含 `[selftest] png encode ... signature_ok=true`，最后一行 `[selftest] PASS`，退出码 0。
-CI 的 `macos-app` Job 也会自动执行该自检。屏幕录制权限在自检中只打印状态（CI 上通常为 false），不影响结果。
+CI 的 `macos-app` Job 也会自动执行该自检。屏幕录制权限在自检中只打印状态（以实际输出为准，CI 上曾返回 true），不影响结果。
 
 ## 3. 首次运行与授权
 
@@ -67,7 +67,7 @@ CI 的 `macos-app` Job 也会自动执行该自检。屏幕录制权限在自检
 | 2 | 首次点截图且未授权 | 出现权限提示，可跳转到系统设置页 |
 | 3 | 授权并重启后点截图 | 出现全屏截图覆盖层，画面压暗，鼠标可拖拽 |
 | 4 | 拖拽选区 | 选区内恢复原亮度，有白色边框 |
-| 5 | 按 Enter 或 ⌘C（本版任意键码 36/76） | 覆盖层关闭；在 Preview/微信/文档中粘贴得到选区 PNG |
+| 5 | 按 Enter / Return（键码 36/76） | 覆盖层关闭；在 Preview/微信/文档中粘贴得到选区 PNG |
 | 6 | 拖拽后按 S | 弹出保存面板，保存 `.png` 后覆盖层关闭 |
 | 7 | 保存面板点取消 | 覆盖层保持，可重新选区或保存 |
 | 8 | 按 Esc | 覆盖层关闭，剪贴板不变 |

@@ -24,3 +24,6 @@ desktop.ini
 # 任务台账：只提交规则说明，INDEX 与具体任务文档仅本地保留
 docs/tasks/*
 !docs/tasks/README.md
+
+# 参考与交接：同类工具调研、竞品对比与交接提示词仅本地保留
+docs/reference/

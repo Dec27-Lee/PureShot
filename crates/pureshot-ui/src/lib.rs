@@ -5,6 +5,7 @@
 
 pub mod canvas;
 pub mod color_picker;
+pub mod config;
 pub mod layout;
 pub mod render;
 pub mod size_editor;

@@ -16,6 +16,7 @@
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` 通过
 - [ ] `cargo test --workspace` 通过
 - [ ] 已完成 Windows 真机实测（Bug 修复请简述复现 → 修复验证；涉及 UI 请附截图或 GIF）
+- [ ] macOS 相关改动：`macos-pure-crates` / `macos-app` CI 已通过（不涉及可标 N/A）
 
 <!-- 如存在未运行的检查、新增依赖/体积变化或 config.toml 兼容性影响，请补充说明： -->
 

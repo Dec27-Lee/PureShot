@@ -3,11 +3,12 @@ use std::collections::HashMap;
 use std::mem::size_of;
 use std::ptr::null_mut;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use pureshot_core::{PhysicalRect, Rgba};
 use pureshot_ui::text::{caret_offset_from_mask, FontWeight, TextEngine};
 pub(crate) use pureshot_ui::text::{TextAlign, TextRun, TextStyle};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
@@ -21,9 +22,10 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteRenderingParams, IDWriteTextFormat,
-    IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
-    DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    IDWriteTextFormat3, IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_AXIS_TAG_WEIGHT,
+    DWRITE_FONT_AXIS_VALUE, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_PIXEL_GEOMETRY_RGB,
     DWRITE_RENDERING_MODE_DEFAULT, DWRITE_RENDERING_MODE_NATURAL,
@@ -37,7 +39,7 @@ use windows::Win32::Graphics::Gdi::{
     GetCurrentObject, GetObjectW, SelectObject, SetBkMode, SetTextColor, BACKGROUND_MODE, BITMAP,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
     DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOCLIP, DT_SINGLELINE,
-    DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HDC, HFONT, OBJ_BITMAP,
+    DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HDC, HFONT, OBJ_BITMAP,
     OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 
@@ -60,9 +62,58 @@ pub(crate) struct CanvasTextMetrics {
 fn dwrite_font_weight(weight: FontWeight) -> DWRITE_FONT_WEIGHT {
     match weight {
         FontWeight::Normal => DWRITE_FONT_WEIGHT_NORMAL,
+        FontWeight::Medium => DWRITE_FONT_WEIGHT_MEDIUM,
         FontWeight::Semibold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
         FontWeight::Bold => DWRITE_FONT_WEIGHT_BOLD,
     }
+}
+
+/// 与 CC Switch 一致的 Windows 系统字体栈（按顺序取第一个已安装的字体）。
+///
+/// CSS 里是 `"Segoe UI Variable Text" → "Segoe UI" → "Microsoft YaHei UI" → "Microsoft YaHei"`：
+/// 拉丁字符与数字落在 Segoe UI Variable（可变字体，Medium 500 为真实字重），
+/// 中文缺字形时由 DirectWrite 的默认回退交给微软雅黑（雅黑只有 Light/Regular/Bold）。
+const FONT_STACK: [&str; 4] = [
+    "Segoe UI Variable Text",
+    "Segoe UI",
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+];
+
+/// 当前系统实际可用的首个字体族（进程内缓存；DirectWrite 初始化失败时回退雅黑）。
+///
+/// 这里刻意使用独立的一次性 `IDWriteFactory`，不复用线程内的绘制引擎：
+/// 该函数会在 `DwriteEngine` 的闭包内被调用，复用会导致 `RefCell` 嵌套借用 panic。
+fn ui_font_family() -> &'static str {
+    static FAMILY: OnceLock<&'static str> = OnceLock::new();
+    FAMILY.get_or_init(|| unsafe {
+        let Ok(factory) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) else {
+            return FONT_UI_FAMILY;
+        };
+        let mut collection = None;
+        if factory
+            .GetSystemFontCollection(&mut collection, false)
+            .is_err()
+        {
+            return FONT_UI_FAMILY;
+        }
+        let Some(collection) = collection else {
+            return FONT_UI_FAMILY;
+        };
+        FONT_STACK
+            .iter()
+            .copied()
+            .find(|family| {
+                let wide: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
+                let mut index = 0u32;
+                let mut exists = windows::Win32::Foundation::BOOL(0);
+                collection
+                    .FindFamilyName(PCWSTR(wide.as_ptr()), &mut index, &mut exists)
+                    .is_ok()
+                    && exists.as_bool()
+            })
+            .unwrap_or(FONT_UI_FAMILY)
+    })
 }
 
 struct DwriteEngine {
@@ -238,6 +289,17 @@ impl DwriteEngine {
         align: TextAlign,
         multiline: bool,
     ) -> Option<IDWriteTextFormat> {
+        // Segoe UI Variable 是可变字体，系统字体集合只暴露 300/350/400/600/700 五个
+        // 静态实例；请求 Medium(500) 时 DirectWrite 会向上匹配成 600 Semibold，
+        // 观感明显过重（与 CC Switch 在 Chromium 里插值出的真 500 不一致）。
+        // 这里改用 400 作基础实例、再通过 IDWriteTextFormat3 把 wght 轴设为 500
+        // 得到真正的 Medium；若运行时/Variable 数据不支持轴值，则安全保留 400
+        // （宁轻勿重，绝不回落到 600）。
+        let (base_weight, axis_weight) = if weight == DWRITE_FONT_WEIGHT_MEDIUM {
+            (DWRITE_FONT_WEIGHT_NORMAL, Some(500.0f32))
+        } else {
+            (weight, None)
+        };
         let wide_family: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             let fmt = self
@@ -245,7 +307,7 @@ impl DwriteEngine {
                 .CreateTextFormat(
                     PCWSTR(wide_family.as_ptr()),
                     None,
-                    weight,
+                    base_weight,
                     if italic {
                         DWRITE_FONT_STYLE_ITALIC
                     } else {
@@ -256,6 +318,15 @@ impl DwriteEngine {
                     w!("zh-CN"),
                 )
                 .ok()?;
+            if let Some(axis_weight) = axis_weight {
+                if let Ok(fmt3) = fmt.cast::<IDWriteTextFormat3>() {
+                    let axis = [DWRITE_FONT_AXIS_VALUE {
+                        axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT,
+                        value: axis_weight,
+                    }];
+                    let _ = fmt3.SetFontAxisValues(&axis);
+                }
+            }
             let _ = fmt.SetWordWrapping(if multiline {
                 DWRITE_WORD_WRAPPING_WRAP
             } else {
@@ -299,7 +370,7 @@ impl DwriteEngine {
         } else {
             let spec = style.spec(scale);
             let Some(created) = self.create_format(
-                spec.family,
+                ui_family_or(spec.family),
                 spec.size_px,
                 dwrite_font_weight(spec.weight),
                 false,
@@ -1047,6 +1118,15 @@ pub struct FontSet {
     gdi_fallback: Option<[HFONT; TextStyle::COUNT]>,
 }
 
+/// UI 样式统一走 CC Switch 的字体栈；画布/导出文本继续使用固定字体族，避免改变截图字形。
+fn ui_family_or(spec_family: &'static str) -> &'static str {
+    if spec_family == FONT_UI_FAMILY {
+        ui_font_family()
+    } else {
+        spec_family
+    }
+}
+
 impl FontSet {
     pub fn new(scale: f32) -> Self {
         let s = scale.clamp(1.0, 3.0);
@@ -1055,16 +1135,11 @@ impl FontSet {
             for style in TextStyle::ALL {
                 let spec = style.spec(s);
                 let weight = dwrite_font_weight(spec.weight);
-                let f_left = eng.create_format(
-                    spec.family,
-                    spec.size_px,
-                    weight,
-                    false,
-                    TextAlign::Left,
-                    false,
-                )?;
+                let family = ui_family_or(spec.family);
+                let f_left =
+                    eng.create_format(family, spec.size_px, weight, false, TextAlign::Left, false)?;
                 let f_ellip = eng.create_format(
-                    spec.family,
+                    family,
                     spec.size_px,
                     weight,
                     false,
@@ -1072,7 +1147,7 @@ impl FontSet {
                     false,
                 )?;
                 let f_center = eng.create_format(
-                    spec.family,
+                    family,
                     spec.size_px,
                     weight,
                     false,
@@ -1090,6 +1165,7 @@ impl FontSet {
                 let spec = TextStyle::ALL[i].spec(s);
                 let gdi_weight = match spec.weight {
                     FontWeight::Normal => FW_NORMAL.0 as i32,
+                    FontWeight::Medium => FW_MEDIUM.0 as i32,
                     FontWeight::Semibold => FW_SEMIBOLD.0 as i32,
                     FontWeight::Bold => FW_BOLD.0 as i32,
                 };
@@ -1353,5 +1429,105 @@ mod tests {
             (2, 2)
         );
         assert_eq!(caret_offset_with_fallback(None, 20), (2, 14));
+    }
+
+    /// Medium 必须比 Semibold 明显更轻，且不高于 Regular 的字面（可变字体 400 实例
+    /// + `wght=500` 轴；不支持轴值时回退 400）。
+    #[test]
+    fn medium_weight_is_lighter_than_semibold_in_real_rendering() {
+        unsafe fn render_ink(weight: DWRITE_FONT_WEIGHT) -> u64 {
+            const W: i32 = 320;
+            const H: i32 = 56;
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: W,
+                    biHeight: -H,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let dc = CreateCompatibleDC(HDC::default());
+            let mut bits = null_mut();
+            let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let prev = SelectObject(dc, bmp);
+            let slice = std::slice::from_raw_parts_mut(bits as *mut u8, (W * H * 4) as usize);
+            for px in slice.as_chunks_mut::<4>().0 {
+                *px = [0, 0, 0, 255];
+            }
+            let ink = with_dwrite(|eng| {
+                let family = ui_font_family();
+                let fmt = eng.create_format(
+                    family,
+                    (crate::theme::FONT_SIZE_UI_LABEL * 1.5).round(),
+                    weight,
+                    false,
+                    TextAlign::Left,
+                    false,
+                )?;
+                let wide: Vec<u16> = "PureShot 0.5.6".encode_utf16().collect();
+                let subrect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: W,
+                    bottom: H,
+                };
+                eng.dc_rt.BindDC(dc, &subrect).ok()?;
+                eng.apply_ui_text_mode();
+                eng.dc_rt.BeginDraw();
+                eng.brush.SetColor(&D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                });
+                let layout_rect = D2D_RECT_F {
+                    left: 4.0,
+                    top: 4.0,
+                    right: (W - 4) as f32,
+                    bottom: (H - 4) as f32,
+                };
+                eng.dc_rt.DrawText(
+                    &wide,
+                    &fmt,
+                    &layout_rect,
+                    &eng.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                let _ = eng.dc_rt.EndDraw(None, None);
+                Some(
+                    slice
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&[b, g, r, _]| (r as u64 + g as u64 * 2 + b as u64) >> 2)
+                        .sum::<u64>(),
+                )
+            })
+            .flatten()
+            .unwrap_or(0);
+            SelectObject(dc, prev);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(dc);
+            ink
+        }
+
+        let regular = unsafe { render_ink(DWRITE_FONT_WEIGHT_NORMAL) };
+        let medium = unsafe { render_ink(DWRITE_FONT_WEIGHT_MEDIUM) };
+        let semibold = unsafe { render_ink(DWRITE_FONT_WEIGHT_SEMI_BOLD) };
+        println!("ink regular={regular} medium={medium} semibold={semibold}");
+        assert!(regular > 0 && medium > 0 && semibold > 0);
+        assert!(
+            medium * 100 < semibold * 97,
+            "Medium must render clearly lighter than Semibold: medium={medium} semibold={semibold}"
+        );
+        assert!(
+            medium >= regular,
+            "Medium must not render lighter than Regular: regular={regular} medium={medium}"
+        );
     }
 }

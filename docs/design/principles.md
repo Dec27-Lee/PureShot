@@ -6,7 +6,7 @@
 ## 1. 单文件轻量
 
 当前 Windows 发布物是**一个 `pureshot.exe`**：无安装器、无运行时、无外部资源目录。
-目标 macOS 形态是后续阶段验证的 `.app` 打包与分发，不代表 `.app`、安装包或发布链路已经存在。
+macOS 实验版以 `.app` 形式打包（打包脚本已实现并在 CI 验证）；签名、公证与正式分发链路尚未实施，不代表可对外分发。
 不得引入 GUI 框架（Skia / egui / iced / tauri / slint）、WebView、脚本运行时，不设计通用跨平台 GUI 框架，也不复制一份 `pureshot-app`。
 
 **违反后果**：安装/部署成本回归，体积失控，启动变慢，维护面失控。
@@ -41,7 +41,7 @@
 禁止在启动路径做网络请求、OCR 初始化、字体枚举、大文件 IO；重资源一律在首次使用时懒加载，
 并在进入托盘空闲态时回收（见 `runtime-behaviors.md`）。
 
-目标 Windows/macOS 双壳都必须遵守同一 invariant；目标 macOS 壳层尚未实现，其启动流程和性能尚未验证，不能据此推断已经达标。
+目标 Windows/macOS 双壳都必须遵守同一 invariant；macOS 实验版壳层已建立，但其启动流程与真实性能尚未验收，不能据此推断已经达标。
 
 **违反后果**：冷启动从「瞬间」退化为「几秒」，托盘或菜单栏常驻体验崩坏。
 
@@ -54,14 +54,14 @@
 改回 `panic = "abort"`。
 
 目标双平台改动必须检查 Windows exe 体积与启动路径是否回退，并保证 macOS 依赖不会被链接进 Windows 产物。
-macOS `.app` 的体积统计口径和正式阈值留待阶段 2 构建链验证后确定，不把调研中的警告线或性能数字直接当作已批准门禁。
+macOS `.app` 的体积统计口径和正式阈值仍待确定，不把调研中的警告线或性能数字直接当作已批准门禁。
 
 **违反后果**：「轻量」定位失效，下载与更新成本上升。
 
 ## 5. 平台事实与渲染证据可追溯
 
 当前 Win32、DPI、媒体、OCR 的行为以 [`../platform/win32-facts.md`](../platform/win32-facts.md) 的记录为准。
-目标 macOS 事实使用 [`../platform/macos-facts.md`](../platform/macos-facts.md)，并明确区分：
+macOS 事实使用 [`../platform/macos-facts.md`](../platform/macos-facts.md)，并明确区分：
 
 - **待 spike／spike 证据**：只能证明该次探针实际覆盖的行为，Apple 文档或调研不能冒充本机实测。
 - **待 CI／CI 证据**：只能证明 macOS runner 实际执行过的编译、链接、非交互测试和打包，不能替代交互与真机验收。

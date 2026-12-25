@@ -35,13 +35,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::icons::draw_checkmark_icon;
 use crate::render::{draw_chevron, draw_toolbar_grip, Surface};
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
 use crate::theme::{
-    PanelTheme, ToolbarTheme, ACCENT, CONTROL_BORDER, DANGER_BTN_BG, DANGER_BTN_HOVER, TEXT_HINT,
-    TOOLBAR_ACTIVE, TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, TOOLBAR_ICON_DISABLED,
-    TOOLTIP_KEY_BG, WHITE,
+    PanelTheme, ToolbarTheme, ACCENT, DANGER_BTN_BG, DANGER_BTN_HOVER, TEXT_HINT, TOOLBAR_ACTIVE,
+    TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, TOOLBAR_ICON_DISABLED, TOOLTIP_KEY_BG,
+    WHITE,
 };
 
 pub(crate) const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -341,52 +340,63 @@ pub(crate) fn apply_window_app_icon(hwnd: HWND) {
     }
 }
 
-/// 把持久化配置中的按钮与边框颜色合并到面板主题。
-pub(crate) fn panel_theme_for_config(scale: f32, config: &crate::config::AppConfig) -> PanelTheme {
-    PanelTheme {
-        accent: config.theme_accent_rgba(),
-        accent_hover: config.theme_accent_hover_rgba(),
-        border: config.theme_border_color_rgba(),
-        control_border: config.theme_control_border_color_rgba(),
-        ..PanelTheme::for_scale(scale)
+/// 设置中心专用的面板主题：`dark` 时整体换成深色令牌，悬停色随强调色提亮。
+pub(crate) fn panel_theme_for_mode(
+    scale: f32,
+    config: &crate::config::AppConfig,
+    dark: bool,
+) -> PanelTheme {
+    let accent = config.theme_accent_rgba();
+    if dark {
+        PanelTheme {
+            accent,
+            accent_hover: crate::ui_theme::lighten(accent, 0.18),
+            ..PanelTheme::dark_for_scale(scale)
+        }
+    } else {
+        PanelTheme {
+            accent,
+            accent_hover: config.theme_accent_hover_rgba(),
+            border: config.theme_border_color_rgba(),
+            control_border: config.theme_control_border_color_rgba(),
+            ..PanelTheme::for_scale(scale)
+        }
     }
 }
-/// 绘制统一风格的面板白色圆角卡片容器。
+
+/// 绘制统一风格的面板圆角卡片容器。
 pub(crate) fn draw_panel_card(surface: &mut Surface<'_>, rect: PhysicalRect, pt: PanelTheme) {
-    surface.fill_rounded_rect(rect, pt.card_radius, WHITE);
+    surface.fill_rounded_rect(rect, pt.card_radius, pt.card_bg);
     surface.stroke_rounded_rect(rect, pt.card_radius, 1.0, pt.border);
 }
 
-/// 绘制圆角复选框（选中时使用主题色和白色对勾）。
-pub(crate) fn draw_modern_checkbox(
+/// 绘制 iOS 风格开关：开态主题色轨道 + 白点靠右，关态灰色轨道 + 白点靠左。
+pub(crate) fn draw_modern_switch(
     surface: &mut Surface<'_>,
-    x: i32,
-    cy: i32,
+    rect: PhysicalRect,
     checked: bool,
     hovered: bool,
     pt: PanelTheme,
 ) {
-    let sz = pt.checkbox_sz;
-    let r = PhysicalRect::new(x, cy - sz / 2, sz as u32, sz as u32);
-    let radius = 4.5 * pt.scale;
-    if checked {
-        surface.fill_rounded_rect(r, radius, if hovered { pt.accent_hover } else { pt.accent });
-        let cx = r.x as f32 + sz as f32 * 0.5;
-        let cyf = r.y as f32 + sz as f32 * 0.5;
-        draw_checkmark_icon(surface, cx, cyf, sz as f32 * 0.85, WHITE);
+    let radius = rect.height as f32 * 0.5;
+    let track = if checked {
+        if hovered {
+            pt.accent_hover
+        } else {
+            pt.accent
+        }
+    } else if hovered {
+        crate::ui_theme::darken(pt.switch_off, 0.08)
     } else {
-        surface.fill_rounded_rect(r, radius, WHITE);
-        surface.stroke_rounded_rect(
-            r,
-            radius,
-            (1.2 * pt.scale).max(1.0),
-            if hovered {
-                pt.accent
-            } else {
-                pt.control_border
-            },
-        );
-    }
+        pt.switch_off
+    };
+    surface.fill_rounded_rect(rect, radius, track);
+
+    let dot_r = (rect.height as f32 - 4.0 * pt.scale) * 0.5;
+    let travel = rect.width as f32 - rect.height as f32;
+    let cx = rect.x as f32 + 2.0 * pt.scale + dot_r + if checked { travel } else { 0.0 };
+    let cy = rect.y as f32 + rect.height as f32 * 0.5;
+    surface.fill_circle(cx, cy, dot_r, WHITE);
 }
 
 /// 绘制现代化圆角下拉选择框。
@@ -399,11 +409,11 @@ pub(crate) fn draw_modern_dropdown(
     pt: PanelTheme,
     texts: &mut Vec<TextRun>,
 ) {
-    surface.fill_rounded_rect(rect, pt.ctrl_radius, WHITE);
+    surface.fill_rounded_rect(rect, pt.ctrl_radius, pt.control_bg);
     let border = if open || hovered {
-        ACCENT
+        pt.accent
     } else {
-        CONTROL_BORDER
+        pt.control_border
     };
     surface.stroke_rounded_rect(rect, pt.ctrl_radius, if open { 1.4 } else { 1.0 }, border);
     let pad = (12.0 * pt.scale).round() as i32;
@@ -413,9 +423,9 @@ pub(crate) fn draw_modern_dropdown(
         width: (rect.width as i32 - pad - (28.0 * pt.scale).round() as i32).max(20),
         height: rect.height as i32,
         text: label.into(),
-        style: TextStyle::UiBody,
+        style: TextStyle::UiLabel,
         align: TextAlign::LeftEllipsis,
-        color: TOOLBAR_ICON,
+        color: pt.text_primary,
     });
     draw_chevron(
         surface,
@@ -440,7 +450,7 @@ pub(crate) struct ButtonStyle {
     pub disabled: bool,
 }
 
-/// 绘制现代化圆角按钮（主强调蓝 / 次级白底 / 危险珊瑚红）。
+/// 绘制现代化圆角按钮（主强调蓝 / 次级面板底 / 危险珊瑚红）。
 pub(crate) fn draw_modern_button(
     surface: &mut Surface<'_>,
     rect: PhysicalRect,
@@ -452,7 +462,7 @@ pub(crate) fn draw_modern_button(
     let (bg, border, fg) = match style.variant {
         ButtonVariant::Primary => {
             if style.disabled {
-                (TOOLBAR_HOVER, None, TOOLBAR_ICON_DISABLED)
+                (pt.hover_bg, None, pt.text_disabled)
             } else if style.hovered {
                 (pt.accent_hover, None, WHITE)
             } else {
@@ -461,16 +471,16 @@ pub(crate) fn draw_modern_button(
         }
         ButtonVariant::Secondary => {
             if style.disabled {
-                (TOOLBAR_HOVER, Some(pt.border), TOOLBAR_ICON_DISABLED)
+                (pt.hover_bg, Some(pt.border), pt.text_disabled)
             } else if style.hovered {
-                (TOOLBAR_HOVER, Some(pt.control_border), TOOLBAR_ICON)
+                (pt.hover_bg, Some(pt.control_border), pt.text_primary)
             } else {
-                (WHITE, Some(pt.control_border), TOOLBAR_ICON)
+                (pt.control_bg, Some(pt.control_border), pt.text_primary)
             }
         }
         ButtonVariant::Danger => {
             if style.disabled {
-                (TOOLBAR_HOVER, None, TOOLBAR_ICON_DISABLED)
+                (pt.hover_bg, None, pt.text_disabled)
             } else if style.hovered {
                 (DANGER_BTN_HOVER, None, WHITE)
             } else {
@@ -489,7 +499,7 @@ pub(crate) fn draw_modern_button(
         width: rect.width as i32,
         height: rect.height as i32,
         text: label.into(),
-        style: TextStyle::UiBodySemibold,
+        style: TextStyle::UiLabel,
         align: TextAlign::Center,
         color: fg,
     });
@@ -505,13 +515,13 @@ pub(crate) fn draw_modern_input(
     pt: PanelTheme,
     texts: &mut Vec<TextRun>,
 ) {
-    surface.fill_rounded_rect(rect, pt.ctrl_radius, WHITE);
+    surface.fill_rounded_rect(rect, pt.ctrl_radius, pt.control_bg);
     let border = if focused {
-        ACCENT
+        pt.accent
     } else if hovered {
-        TEXT_HINT
+        pt.text_hint
     } else {
-        CONTROL_BORDER
+        pt.control_border
     };
     surface.stroke_rounded_rect(
         rect,
@@ -527,9 +537,9 @@ pub(crate) fn draw_modern_input(
             width: (rect.width as i32 - pad * 2).max(20),
             height: rect.height as i32,
             text: value.to_string(),
-            style: TextStyle::UiBody,
+            style: TextStyle::UiLabel,
             align: TextAlign::LeftEllipsis,
-            color: TOOLBAR_ICON,
+            color: pt.text_primary,
         });
     }
 }

@@ -20,8 +20,8 @@
 **文档分工**：`README.md` 给使用者，`CLAUDE.md` / `AGENTS.md` 给维护者（规范与约束，两者必须同步），
 [`../README.md`](../README.md) 是文档索引；设计正文在 [`../design/`](../design/README.md)、
 运行行为在 [`../runtime/`](../runtime/README.md)、平台事实在 [`../platform/`](../platform/README.md)
-（当前 Win32 见 [`win32-facts.md`](../platform/win32-facts.md)，目标 macOS 见待验证模板
-[`macos-facts.md`](../platform/macos-facts.md)）、参考与交接在 [`../reference/`](../reference/README.md)；
+（当前 Win32 见 [`win32-facts.md`](../platform/win32-facts.md)，macOS 见
+[`macos-facts.md`](../platform/macos-facts.md)）、参考与交接在本地 `docs/reference/`（整个目录不提交）；
 `CHANGELOG.md` 是版本日志。**任务过程写进本目录**，不要污染上面这几份长期文档。
 
 ---
@@ -135,7 +135,7 @@ docs/tasks/202612/20261218-dec27lee-D7MSAHQ7-品牌独立迁移.md
 | [`../README.md`](../README.md) | `docs/` 各文档分别写什么 |
 | [`../design/principles.md`](../design/principles.md) | 五条原则与违反后果，含目标共享层及证据边界 |
 | [`../design/architecture.md`](../design/architecture.md) | 当前 Windows 与目标双平台分层、渲染管线、标注模型及契约 |
-| [`../runtime/build-and-verify.md`](../runtime/build-and-verify.md) | Windows 当前构建门禁，以及 macOS 阶段 2 计划与证据状态 |
+| [`../runtime/build-and-verify.md`](../runtime/build-and-verify.md) | Windows 当前构建门禁，以及 macOS CI 实际结果与证据状态 |
 | [`../platform/win32-facts.md`](../platform/win32-facts.md) | 当前 Win32 事实 |
 | [`../platform/macos-facts.md`](../platform/macos-facts.md) | macOS 待验证项及 spike/CI/真实 Mac 证据状态，模板不构成实测 |
 | [`../../CHANGELOG.md`](../../CHANGELOG.md) | 版本日志，写用户视角的变化 |

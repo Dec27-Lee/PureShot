@@ -286,7 +286,36 @@ pub(super) fn draw_color_picker(
         color: TOOLBAR_ICON,
     });
 
-    // 7. 底部分隔线 + 「确认」「取消」按钮
+    // 7. 常用色行：左侧「常用色」标签 + 6 个快捷色块（点击只取色，不改写色板）
+    let caption_r = to_local(layout.swatch_caption_rect, mb);
+    texts.push(TextRun {
+        x: caption_r.x,
+        y: caption_r.y,
+        width: caption_r.width as i32,
+        height: caption_r.height as i32,
+        text: "常用色".into(),
+        style: TextStyle::UiCaption,
+        align: TextAlign::Left,
+        color: TEXT_HINT,
+    });
+    let current = picker.current_rgba();
+    for (i, swatch_g) in layout.swatch_rects.iter().enumerate() {
+        let sw = to_local(*swatch_g, mb);
+        let color = picker.swatches[i];
+        let radius = (5.0 * s).round().max(2.0);
+        if color.a < 255 {
+            draw_swatch_checkerboard(surface, sw, radius, s);
+        }
+        surface.fill_rounded_rect(sw, radius, color);
+        surface.stroke_rounded_rect(sw, radius, 1.0, CONTROL_BORDER);
+        if color == current {
+            surface.stroke_rounded_rect(sw, radius, (1.8 * s).max(1.5), ACCENT);
+        } else if picker.hovered == Some(PickerHit::PaletteSwatch(i)) {
+            surface.stroke_rounded_rect(sw, radius, (1.2 * s).max(1.0), TOOLBAR_ICON);
+        }
+    }
+
+    // 8. 底部分隔线 + 「确认」「取消」按钮
     let bottom_y = layout.bottom_divider_y - mb.y;
     surface.fill_rect(
         panel.x + 1,
@@ -331,7 +360,7 @@ pub(super) fn draw_color_picker(
         color: TOOLBAR_ICON,
     });
 
-    // 8. 展开的色彩格式下拉浮层（最顶层）
+    // 9. 展开的色彩格式下拉浮层（最顶层）
     if let Some(menu_g) = layout.format_menu_rect {
         let menu = to_local(menu_g, mb);
         let menu_r = 8.0 * s;

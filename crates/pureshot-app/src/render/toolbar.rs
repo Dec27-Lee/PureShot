@@ -1587,6 +1587,39 @@ pub(super) fn draw_style_bar(
                     color: DANGER,
                 });
             }
+            StyleWidget::LabelBoxSwatch => {
+                // 标签底色色块：填当前底色，内嵌一个白色「A」表示这是框底而非线条色。
+                let box_color = session.canvas.label_box_color;
+                if is_hovered {
+                    surface.fill_rounded_rect(local, swatch_r, TOOLBAR_HOVER);
+                }
+                let pad = (3.0 * scale).round() as i32;
+                let inner = PhysicalRect::new(
+                    local.x + pad,
+                    local.y + pad,
+                    (local.width as i32 - pad * 2).max(4) as u32,
+                    (local.height as i32 - pad * 2).max(4) as u32,
+                );
+                let inner_r = (swatch_r - 1.5 * scale).max(2.0);
+                surface.fill_rounded_rect(inner, inner_r, box_color);
+                surface.stroke_rounded_rect(inner, inner_r, 1.0, TOOLBAR_BORDER);
+                let letter_color =
+                    if box_color.r as u32 + box_color.g as u32 + box_color.b as u32 > 380 {
+                        TOOLBAR_ICON
+                    } else {
+                        WHITE
+                    };
+                texts.push(TextRun {
+                    x: inner.x,
+                    y: inner.y,
+                    width: inner.width as i32,
+                    height: inner.height as i32,
+                    text: "A".into(),
+                    style: TextStyle::UiCaption,
+                    align: TextAlign::Center,
+                    color: letter_color,
+                });
+            }
             StyleWidget::ActiveSwatch => {
                 let active_color = session.canvas.active_display_color();
                 let pad = (3.0 * scale).round() as i32;

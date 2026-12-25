@@ -17,6 +17,48 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  repo-boundary:
+    name: Repository boundary (local-only docs)
+    # 只在正式分支、发版 Tag 与 PR 上执行。temp/* 交接分支按负责人授权允许强制跟踪任务文档，
+    # 手动触发时跳过本 Job；但一旦从 temp 提 PR 到 dev，检查会按合并结果执行并拦截。
+    if: >-
+      github.event_name == 'pull_request' ||
+      github.ref == 'refs/heads/main' ||
+      github.ref == 'refs/heads/dev' ||
+      startsWith(github.ref, 'refs/heads/release/') ||
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Reject local-only docs tracked in git
+        run: |
+          set -euo pipefail
+          status=0
+
+          tasks=$(git ls-files 'docs/tasks' | grep -v '^docs/tasks/README.md$' || true)
+          if [ -n "$tasks" ]; then
+            echo "::error::docs/tasks 下只允许提交 README.md；以下文件必须移出版本库："
+            printf '%s\n' "$tasks" | sed 's/^/  /'
+            status=1
+          fi
+
+          reference=$(git ls-files 'docs/reference' || true)
+          if [ -n "$reference" ]; then
+            echo "::error::docs/reference 为本地参考资料，整个目录不得提交；以下文件必须移出版本库："
+            printf '%s\n' "$reference" | sed 's/^/  /'
+            status=1
+          fi
+
+          if [ "$status" -ne 0 ]; then
+            echo "修复：git rm -r --cached <文件>，并保持 .gitignore 的 docs/tasks/* 与 docs/reference/ 规则"
+            exit 1
+          fi
+          echo "本地文档边界检查通过：docs/tasks 仅 README.md，docs/reference 未入库。"
+
   macos-pure-crates:
     name: macOS pure crates (core / stitch / ui)
     runs-on: macos-15
@@ -77,6 +119,17 @@ jobs:
 
       - name: Run macOS runtime self-test
         run: ./target/release/pureshot-macos --self-test
+
+      - name: Run macOS GUI smoke (offscreen render + window capture)
+        run: PURESHOT_SMOKE_OUT=gui-smoke ./target/release/pureshot-macos --self-test-gui
+
+      - name: Upload GUI smoke screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-gui-smoke
+          path: gui-smoke
+          if-no-files-found: warn
 
       - name: Package PureShot.app
         run: |

@@ -1,8 +1,10 @@
 //! 共享标注模型与纯内存像素处理。
 
 pub mod geometry;
+pub mod model;
 mod mosaic;
 
+pub use model::*;
 pub use mosaic::draw_mosaic_annotation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

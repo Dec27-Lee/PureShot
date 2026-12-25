@@ -12,6 +12,7 @@ pub use d2d::release_d2d_cache;
 pub use draw::{
     dist_to_quad_bezier, quad_bezier_midpoint, quad_control_from_midpoint, snap_45_degrees,
 };
+pub use pureshot_ui::canvas::model::*;
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -22,7 +23,6 @@ use crate::text::CanvasTextMetrics;
 
 use self::draw::{
     dist_to_segment, draw_annotation, draw_styled_segment, draw_text_label, quad_bezier_bounds,
-    to_alpha, to_chinese, to_roman,
 };
 const DEFAULT_COLOR: Rgba = Rgba::new(0xD9, 0x4B, 0x38, 0xFF);
 const DEFAULT_WATERMARK_COLOR: Rgba = Rgba::new(0x88, 0x90, 0x9E, 0xFF);
@@ -40,194 +40,11 @@ pub(super) const LABEL_BOX_RADIUS: f32 = 6.0;
 pub(super) const LABEL_SELECTION_MARGIN: i32 = 14;
 pub(super) const LABEL_SELECTION_STROKE: f32 = 2.0;
 pub(super) const LABEL_SELECTION_RADIUS: f32 = 10.0;
-pub(super) const LABEL_BOX_COLOR: Rgba = Rgba::new(0x34, 0x30, 0x44, 0xFF);
+/// 默认标签文字框底色：纯黑，文字用主颜色形成高对比。
+pub(super) const LABEL_BOX_COLOR: Rgba = Rgba::new(0x00, 0x00, 0x00, 0xFF);
 pub(super) const LABEL_SELECTION_COLOR: Rgba = Rgba::new(0x5D, 0x92, 0xF0, 0xFF);
-/// 12pt 在 96 DPI 下对应 16 物理像素；按点击所在显示器缩放换算，上限对应 48pt@300%。
-pub const LABEL_DEFAULT_FONT_PT: u32 = 12;
-
-/// pt → 物理像素。范围与配置、滑块保持一致（8–48pt，10–192px）。
-pub(crate) fn label_pt_to_px(pt: u32, scale: f32) -> u32 {
-    ((pt.clamp(8, 48) as f32) * 4.0 / 3.0 * scale.clamp(1.0, 3.0))
-        .round()
-        .clamp(10.0, 192.0) as u32
-}
-
-pub(crate) fn label_px_to_pt(px: u32, scale: f32) -> u32 {
-    (px as f32 * 3.0 / 4.0 / scale.clamp(1.0, 3.0))
-        .round()
-        .clamp(8.0, 48.0) as u32
-}
-
-pub const COLOR_PALETTE: [Rgba; 6] = [
-    Rgba::new(0xD9, 0x4B, 0x38, 0xFF),
-    Rgba::new(0xE5, 0xC1, 0x58, 0xFF),
-    Rgba::new(0x68, 0xAD, 0x64, 0xFF),
-    Rgba::new(0x5D, 0x92, 0xE8, 0xFF),
-    Rgba::new(0x1F, 0x23, 0x29, 0xFF),
-    Rgba::new(0xFF, 0xFF, 0xFF, 0xFF),
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolKind {
-    Shape,
-    Pen,
-    Arrow,
-    /// 直线：拖拽两个端点即提交，不进入连续折线态。
-    Line,
-    /// 折线：拖拽即直线，原地单击可连续点选折角。
-    Polyline,
-    Text,
-    Label,
-    Watermark,
-    Step,
-    Mosaic,
-    Eraser,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShapeKind {
-    Rect,
-    Ellipse,
-}
 
 pub use pureshot_ui::canvas::{MosaicEffect, StrokeMode};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LineStyle {
-    Solid,
-    Dash,
-    Dot,
-    DashDot,
-    DashDotDot,
-}
-
-impl LineStyle {
-    pub const ALL: [Self; 5] = [
-        Self::Solid,
-        Self::Dash,
-        Self::Dot,
-        Self::DashDot,
-        Self::DashDotDot,
-    ];
-
-    /// 返回按线宽归一化的虚线周期模式（偶数位实、奇数位空）。
-    pub fn pattern(self) -> &'static [f32] {
-        match self {
-            Self::Solid => &[],
-            Self::Dash => &[3.6, 2.2],
-            Self::Dot => &[1.1, 1.9],
-            Self::DashDot => &[3.6, 1.8, 1.1, 1.8],
-            Self::DashDotDot => &[3.6, 1.6, 1.1, 1.6, 1.1, 1.6],
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArrowStyle {
-    OpenSingle,
-    OpenDouble,
-    FilledSingle,
-    FilledDouble,
-    Tapered,
-    Dimension,
-    DimensionArrow,
-}
-
-impl ArrowStyle {
-    pub const ALL: [Self; 7] = [
-        Self::OpenSingle,
-        Self::OpenDouble,
-        Self::FilledSingle,
-        Self::FilledDouble,
-        Self::Tapered,
-        Self::Dimension,
-        Self::DimensionArrow,
-    ];
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StepFormat {
-    Arabic,
-    Roman,
-    LowerAlpha,
-    UpperAlpha,
-    Chinese,
-}
-
-impl StepFormat {
-    pub const ALL: [Self; 5] = [
-        Self::Arabic,
-        Self::Roman,
-        Self::LowerAlpha,
-        Self::UpperAlpha,
-        Self::Chinese,
-    ];
-
-    pub const fn preview_label(self) -> &'static str {
-        match self {
-            Self::Arabic => "1.2.3",
-            Self::Roman => "I.II.III",
-            Self::LowerAlpha => "a.b.c",
-            Self::UpperAlpha => "A.B.C",
-            Self::Chinese => "一.二.",
-        }
-    }
-
-    pub fn format_value(self, n: u32) -> String {
-        let n = n.max(1);
-        match self {
-            Self::Arabic => n.to_string(),
-            Self::Roman => to_roman(n),
-            Self::LowerAlpha => to_alpha(n, b'a'),
-            Self::UpperAlpha => to_alpha(n, b'A'),
-            Self::Chinese => to_chinese(n),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct TextEdit {
-    anchor: PhysicalPoint,
-    pos: PhysicalPoint,
-    text: String,
-    color: Rgba,
-    font_size: u32,
-    bold: bool,
-    italic: bool,
-    outline: bool,
-}
-
-impl TextEdit {
-    /// 壳层只读取 IME 定位所需字段；文本和样式只能经 `AnnotationCanvas` 方法修改，避免绕过 mask 上限守卫。
-    pub(crate) fn pos(&self) -> PhysicalPoint {
-        self.pos
-    }
-
-    pub(crate) fn font_size(&self) -> u32 {
-        self.font_size
-    }
-}
-
-/// 标签文字编辑态：圆点位置即点击处，方框与尾巴由共享几何推导。
-#[derive(Debug, Clone)]
-pub struct LabelEdit {
-    dot: PhysicalPoint,
-    text: String,
-    color: Rgba,
-    font_px: u32,
-    /// 双击已有标签时记录原 Z 序位置；新建标签为 `None`。
-    editing_index: Option<usize>,
-}
-
-impl LabelEdit {
-    pub(crate) fn dot(&self) -> PhysicalPoint {
-        self.dot
-    }
-
-    pub(crate) fn font_px(&self) -> u32 {
-        self.font_px
-    }
-}
 
 fn compute_text_edit_pos(
     anchor: PhysicalPoint,
@@ -237,93 +54,6 @@ fn compute_text_edit_pos(
 ) -> PhysicalPoint {
     let (ox, oy) = crate::text::measure_text_caret_offset(font_size as i32, bold, italic);
     PhysicalPoint::new(anchor.x - ox, anchor.y - oy)
-}
-
-#[derive(Debug, Clone)]
-pub struct PolylineDraft {
-    pub points: Vec<PhysicalPoint>,
-    pub preview: PhysicalPoint,
-    pub color: Rgba,
-    pub thickness: f32,
-    pub line_style: LineStyle,
-    pub dragging_segment: bool,
-    pub drag_start: PhysicalPoint,
-}
-
-#[derive(Debug, Clone)]
-pub enum Annotation {
-    Shape {
-        kind: ShapeKind,
-        rect: PhysicalRect,
-        color: Rgba,
-        thickness: f32,
-        line_style: LineStyle,
-        filled: bool,
-        corner_radius: f32,
-    },
-    Arrow {
-        start: PhysicalPoint,
-        end: PhysicalPoint,
-        control: Option<PhysicalPoint>,
-        color: Rgba,
-        thickness: f32,
-        style: ArrowStyle,
-    },
-    Polyline {
-        points: Vec<PhysicalPoint>,
-        /// 与每条相邻线段一一对应的二次贝塞尔控制点（`None` 表示笔直直线，`Some` 表示拖拽弯曲后的平滑曲线）。
-        controls: Vec<Option<PhysicalPoint>>,
-        color: Rgba,
-        thickness: f32,
-        line_style: LineStyle,
-    },
-    Pen {
-        points: Vec<PhysicalPoint>,
-        color: Rgba,
-        thickness: f32,
-        line_style: LineStyle,
-    },
-    Text {
-        pos: PhysicalPoint,
-        text: String,
-        color: Rgba,
-        font_size: u32,
-        bold: bool,
-        italic: bool,
-        outline: bool,
-    },
-    /// 圆点＋三角尾巴＋圆角文字框的标签；`dot` 为圆点中心。
-    Label {
-        dot: PhysicalPoint,
-        text: String,
-        color: Rgba,
-        font_px: u32,
-    },
-    Step {
-        center: PhysicalPoint,
-        number: u32,
-        format: StepFormat,
-        color: Rgba,
-        size: u32,
-    },
-    Mosaic {
-        mode: StrokeMode,
-        rect: PhysicalRect,
-        points: Vec<PhysicalPoint>,
-        brush_radius: f32,
-        effect: MosaicEffect,
-        strength: u32,
-    },
-    Watermark {
-        text: String,
-        color: Rgba,
-        font_size: u32,
-        opacity: u8,
-        angle_deg: i32,
-        spacing: u32,
-        offset_x: i32,
-        offset_y: i32,
-    },
 }
 
 /// 标签几何：圆点、三角尾巴、圆角文字框与选中框全部由圆点位置和文字测量推导。
@@ -413,152 +143,152 @@ pub(super) fn text_label_halo_color(color: Rgba, dark_alpha: u8, light_alpha: u8
     }
 }
 
-impl Annotation {
-    fn hit_test(&self, pt: PhysicalPoint, radius: f32) -> bool {
-        let pad = radius.round().max(8.0) as i32;
-        match self {
-            Self::Shape { rect, .. } => {
+/// 判断点是否命中标注；文字与标签按可测量正文范围判定，其余图元按几何距离判定。
+fn annotation_hit_test(item: &Annotation, pt: PhysicalPoint, radius: f32) -> bool {
+    let pad = radius.round().max(8.0) as i32;
+    match item {
+        Annotation::Shape { rect, .. } => {
+            pt.x >= rect.x - pad
+                && pt.x <= rect.right() + pad
+                && pt.y >= rect.y - pad
+                && pt.y <= rect.bottom() + pad
+        }
+        Annotation::Mosaic {
+            mode,
+            rect,
+            points,
+            brush_radius,
+            ..
+        } => match mode {
+            StrokeMode::Rect => {
                 pt.x >= rect.x - pad
                     && pt.x <= rect.right() + pad
                     && pt.y >= rect.y - pad
                     && pt.y <= rect.bottom() + pad
             }
-            Self::Mosaic {
-                mode,
-                rect,
-                points,
-                brush_radius,
-                ..
-            } => match mode {
-                StrokeMode::Rect => {
-                    pt.x >= rect.x - pad
-                        && pt.x <= rect.right() + pad
-                        && pt.y >= rect.y - pad
-                        && pt.y <= rect.bottom() + pad
-                }
-                StrokeMode::Brush => points.iter().any(|p| {
-                    let dx = (pt.x - p.x) as f32;
-                    let dy = (pt.y - p.y) as f32;
-                    let lim = brush_radius + radius;
-                    dx * dx + dy * dy <= lim * lim
-                }),
-            },
-            Self::Arrow {
-                start,
-                end,
-                control,
-                ..
-            } => dist_to_quad_bezier(pt, *start, *control, *end) <= radius.max(10.0),
-            Self::Polyline {
-                points, controls, ..
-            } => points.windows(2).enumerate().any(|(idx, w)| {
-                let ctrl = controls.get(idx).copied().flatten();
-                dist_to_quad_bezier(pt, w[0], ctrl, w[1]) <= radius.max(10.0)
+            StrokeMode::Brush => points.iter().any(|p| {
+                let dx = (pt.x - p.x) as f32;
+                let dy = (pt.y - p.y) as f32;
+                let lim = brush_radius + radius;
+                dx * dx + dy * dy <= lim * lim
             }),
-            Self::Pen { points, .. } => points
-                .windows(2)
-                .any(|w| dist_to_segment(pt, w[0], w[1]) <= radius.max(10.0)),
-            Self::Text {
-                pos,
-                text,
-                font_size,
-                bold,
-                italic,
-                ..
-            } => {
-                let measure = |text: &str, px: i32, bold: bool, italic: bool| {
-                    crate::text::measure_canvas_text_metrics_px(text, px, bold, italic)
-                };
-                let geometry = text_geometry(*pos, text, *font_size, *bold, *italic, &measure);
-                let rect = geometry;
-                pt.x >= rect.x - pad
-                    && pt.x <= rect.right() + pad
-                    && pt.y >= rect.y - pad
-                    && pt.y <= rect.bottom() + pad
-            }
-            Self::Label {
-                dot, text, font_px, ..
-            } => {
-                let measure = |text: &str, px: i32, bold: bool, italic: bool| {
-                    crate::text::measure_canvas_text_metrics_px(text, px, bold, italic)
-                };
-                let geometry = label_geometry(*dot, text, *font_px, &measure);
-                pt.x >= geometry.content.x - pad
-                    && pt.x <= geometry.content.right() + pad
-                    && pt.y >= geometry.content.y - pad
-                    && pt.y <= geometry.content.bottom() + pad
-            }
-            Self::Step { center, size, .. } => {
-                let r = *size as f32 * 0.5 + radius.max(6.0);
-                let dx = (pt.x - center.x) as f32;
-                let dy = (pt.y - center.y) as f32;
-                dx * dx + dy * dy <= r * r
-            }
-            Self::Watermark { .. } => false,
+        },
+        Annotation::Arrow {
+            start,
+            end,
+            control,
+            ..
+        } => dist_to_quad_bezier(pt, *start, *control, *end) <= radius.max(10.0),
+        Annotation::Polyline {
+            points, controls, ..
+        } => points.windows(2).enumerate().any(|(idx, w)| {
+            let ctrl = controls.get(idx).copied().flatten();
+            dist_to_quad_bezier(pt, w[0], ctrl, w[1]) <= radius.max(10.0)
+        }),
+        Annotation::Pen { points, .. } => points
+            .windows(2)
+            .any(|w| dist_to_segment(pt, w[0], w[1]) <= radius.max(10.0)),
+        Annotation::Text {
+            pos,
+            text,
+            font_size,
+            bold,
+            italic,
+            ..
+        } => {
+            let measure = |text: &str, px: i32, bold: bool, italic: bool| {
+                crate::text::measure_canvas_text_metrics_px(text, px, bold, italic)
+            };
+            let geometry = text_geometry(*pos, text, *font_size, *bold, *italic, &measure);
+            let rect = geometry;
+            pt.x >= rect.x - pad
+                && pt.x <= rect.right() + pad
+                && pt.y >= rect.y - pad
+                && pt.y <= rect.bottom() + pad
         }
+        Annotation::Label {
+            dot, text, font_px, ..
+        } => {
+            let measure = |text: &str, px: i32, bold: bool, italic: bool| {
+                crate::text::measure_canvas_text_metrics_px(text, px, bold, italic)
+            };
+            let geometry = label_geometry(*dot, text, *font_px, &measure);
+            pt.x >= geometry.content.x - pad
+                && pt.x <= geometry.content.right() + pad
+                && pt.y >= geometry.content.y - pad
+                && pt.y <= geometry.content.bottom() + pad
+        }
+        Annotation::Step { center, size, .. } => {
+            let r = *size as f32 * 0.5 + radius.max(6.0);
+            let dx = (pt.x - center.x) as f32;
+            let dy = (pt.y - center.y) as f32;
+            dx * dx + dy * dy <= r * r
+        }
+        Annotation::Watermark { .. } => false,
     }
+}
 
-    fn intersects_rect(&self, area: PhysicalRect) -> bool {
-        match self {
-            Self::Shape { rect, .. } => rect.intersect(&area).is_some(),
-            Self::Mosaic {
-                mode, rect, points, ..
-            } => match mode {
-                StrokeMode::Rect => rect.intersect(&area).is_some(),
-                StrokeMode::Brush => points.iter().any(|&p| area.contains(p)),
-            },
-            Self::Arrow {
-                start,
-                end,
-                control,
-                ..
-            } => quad_bezier_bounds(*start, *control, *end)
-                .intersect(&area)
-                .is_some(),
-            Self::Polyline {
-                points, controls, ..
-            } => {
-                points.windows(2).enumerate().any(|(idx, w)| {
-                    let ctrl = controls.get(idx).copied().flatten();
-                    quad_bezier_bounds(w[0], ctrl, w[1])
-                        .intersect(&area)
-                        .is_some()
-                }) || points.iter().any(|&p| area.contains(p))
-            }
-            Self::Pen { points, .. } => points.iter().any(|&p| area.contains(p)),
-            Self::Text {
-                pos,
-                text,
-                font_size,
-                bold,
-                italic,
-                ..
-            } => {
-                let measure = |text: &str, px: i32, bold: bool, italic: bool| {
-                    crate::text::measure_canvas_text_metrics_px(text, px, bold, italic)
-                };
-                let rect = text_geometry(*pos, text, *font_size, *bold, *italic, &measure);
-                rect.intersect(&area).is_some()
-            }
-            Self::Label {
-                dot, text, font_px, ..
-            } => {
-                let measure = |text: &str, px: i32, bold: bool, italic: bool| {
-                    crate::text::measure_canvas_text_metrics_px(text, px, bold, italic)
-                };
-                label_geometry(*dot, text, *font_px, &measure)
-                    .content
+/// 判断标注是否与矩形区域相交；文字与标签按可测量正文范围判定。
+fn annotation_intersects_rect(item: &Annotation, area: PhysicalRect) -> bool {
+    match item {
+        Annotation::Shape { rect, .. } => rect.intersect(&area).is_some(),
+        Annotation::Mosaic {
+            mode, rect, points, ..
+        } => match mode {
+            StrokeMode::Rect => rect.intersect(&area).is_some(),
+            StrokeMode::Brush => points.iter().any(|&p| area.contains(p)),
+        },
+        Annotation::Arrow {
+            start,
+            end,
+            control,
+            ..
+        } => quad_bezier_bounds(*start, *control, *end)
+            .intersect(&area)
+            .is_some(),
+        Annotation::Polyline {
+            points, controls, ..
+        } => {
+            points.windows(2).enumerate().any(|(idx, w)| {
+                let ctrl = controls.get(idx).copied().flatten();
+                quad_bezier_bounds(w[0], ctrl, w[1])
                     .intersect(&area)
                     .is_some()
-            }
-            Self::Step { center, size, .. } => {
-                let r = (*size / 2) as i32;
-                PhysicalRect::new(center.x - r, center.y - r, *size, *size)
-                    .intersect(&area)
-                    .is_some()
-            }
-            Self::Watermark { .. } => false,
+            }) || points.iter().any(|&p| area.contains(p))
         }
+        Annotation::Pen { points, .. } => points.iter().any(|&p| area.contains(p)),
+        Annotation::Text {
+            pos,
+            text,
+            font_size,
+            bold,
+            italic,
+            ..
+        } => {
+            let measure = |text: &str, px: i32, bold: bool, italic: bool| {
+                crate::text::measure_canvas_text_metrics_px(text, px, bold, italic)
+            };
+            let rect = text_geometry(*pos, text, *font_size, *bold, *italic, &measure);
+            rect.intersect(&area).is_some()
+        }
+        Annotation::Label {
+            dot, text, font_px, ..
+        } => {
+            let measure = |text: &str, px: i32, bold: bool, italic: bool| {
+                crate::text::measure_canvas_text_metrics_px(text, px, bold, italic)
+            };
+            label_geometry(*dot, text, *font_px, &measure)
+                .content
+                .intersect(&area)
+                .is_some()
+        }
+        Annotation::Step { center, size, .. } => {
+            let r = (*size / 2) as i32;
+            PhysicalRect::new(center.x - r, center.y - r, *size, *size)
+                .intersect(&area)
+                .is_some()
+        }
+        Annotation::Watermark { .. } => false,
     }
 }
 
@@ -588,6 +318,8 @@ pub struct AnnotationCanvas {
     pub text_outline: bool,
     /// 标签字号以 pt 为源，按 `label_scale`（点击/选中所在显示器缩放）换算成物理像素。
     pub label_font_pt: u32,
+    /// 标签文字框底色，独立于主颜色记忆。
+    pub label_box_color: Rgba,
     pub label_scale: f32,
     pub watermark_text: String,
     pub watermark_color: Rgba,
@@ -636,6 +368,7 @@ impl Default for AnnotationCanvas {
             text_italic: false,
             text_outline: true,
             label_font_pt: LABEL_DEFAULT_FONT_PT,
+            label_box_color: LABEL_BOX_COLOR,
             label_scale: 1.0,
             watermark_text: "仅供内部使用".into(),
             watermark_color: DEFAULT_WATERMARK_COLOR,
@@ -1526,12 +1259,17 @@ impl AnnotationCanvas {
         if let Some(edit) = self.label_edit.as_mut() {
             edit.font_px = font_px;
             edit.color = self.color;
+            edit.box_color = self.label_box_color;
         } else if let Some(Annotation::Label {
-            font_px: f, color, ..
+            font_px: f,
+            color,
+            box_color: bc,
+            ..
         }) = self.last_drawn_index.and_then(|i| self.items.get_mut(i))
         {
             *f = font_px;
             *color = self.color;
+            *bc = self.label_box_color;
         }
     }
 
@@ -1558,6 +1296,16 @@ impl AnnotationCanvas {
             return false;
         }
         self.label_font_pt = pt;
+        self.sync_active_label();
+        true
+    }
+
+    /// 设置标签文字框底色，并实时同步到正在编辑或最近绘制的标签。
+    pub fn set_label_box_color(&mut self, color: Rgba) -> bool {
+        if self.label_box_color == color {
+            return false;
+        }
+        self.label_box_color = color;
         self.sync_active_label();
         true
     }
@@ -1960,6 +1708,7 @@ impl AnnotationCanvas {
             dot,
             text: String::new(),
             color: self.color,
+            box_color: self.label_box_color,
             font_px: self.label_font_px(),
             editing_index: None,
         });
@@ -1992,8 +1741,15 @@ impl AnnotationCanvas {
     pub fn select_label_at(&mut self, pt: PhysicalPoint, scale: f32) -> Option<usize> {
         let idx = self.label_hit_index_at(pt)?;
         self.label_scale = scale.clamp(1.0, 3.0);
-        if let Annotation::Label { color, font_px, .. } = &self.items[idx] {
+        if let Annotation::Label {
+            color,
+            box_color,
+            font_px,
+            ..
+        } = &self.items[idx]
+        {
             self.color = *color;
+            self.label_box_color = *box_color;
             self.label_font_pt = label_px_to_pt(*font_px, self.label_scale);
         }
         self.set_last_drawn_index(Some(idx));
@@ -2014,6 +1770,7 @@ impl AnnotationCanvas {
             dot,
             text,
             color,
+            box_color,
             font_px,
         }) = self.items.get(idx).cloned()
         else {
@@ -2021,12 +1778,14 @@ impl AnnotationCanvas {
         };
         self.label_scale = scale.clamp(1.0, 3.0);
         self.color = color;
+        self.label_box_color = box_color;
         self.label_font_pt = label_px_to_pt(font_px, self.label_scale);
         self.set_last_drawn_index(None);
         self.label_edit = Some(LabelEdit {
             dot,
             text,
             color,
+            box_color,
             font_px,
             editing_index: Some(idx),
         });
@@ -2137,6 +1896,7 @@ impl AnnotationCanvas {
             dot: edit.dot,
             text: edit.text,
             color: edit.color,
+            box_color: edit.box_color,
             font_px: edit.font_px,
         };
         match edit.editing_index {
@@ -2307,7 +2067,8 @@ impl AnnotationCanvas {
         self.draft_pen_highlight = false;
         if let Some(area) = self.eraser_rect.take() {
             if area.width >= 4 && area.height >= 4 {
-                self.items.retain(|item| !item.intersects_rect(area));
+                self.items
+                    .retain(|item| !annotation_intersects_rect(item, area));
                 self.set_last_drawn_index(None);
             }
             return;
@@ -2348,7 +2109,11 @@ impl AnnotationCanvas {
 
     fn erase_at(&mut self, pt: PhysicalPoint) {
         let r = self.eraser_size as f32 * 0.5;
-        if let Some(idx) = self.items.iter().rposition(|item| item.hit_test(pt, r)) {
+        if let Some(idx) = self
+            .items
+            .iter()
+            .rposition(|item| annotation_hit_test(item, pt, r))
+        {
             let removed = self.items.remove(idx);
             self.redo_stack.push(removed);
             self.set_last_drawn_index(None);
@@ -2397,6 +2162,7 @@ impl AnnotationCanvas {
         if let Some(e) = &self.label_edit {
             (e.dot.x, e.dot.y, e.font_px).hash(&mut h);
             (e.color.r, e.color.g, e.color.b, e.color.a).hash(&mut h);
+            (e.box_color.r, e.box_color.g, e.box_color.b, e.box_color.a).hash(&mut h);
             e.text.hash(&mut h);
         }
         if let Some(r) = self.eraser_rect {
@@ -2560,6 +2326,7 @@ impl AnnotationCanvas {
                 edit.dot,
                 &display,
                 edit.color,
+                edit.box_color,
                 edit.font_px,
                 bgra,
                 width,
@@ -2791,11 +2558,13 @@ fn hash_annotation(item: &Annotation, h: &mut DefaultHasher) {
             dot,
             text,
             color,
+            box_color,
             font_px,
         } => {
             8u8.hash(h);
             (dot.x, dot.y, font_px).hash(h);
             (color.r, color.g, color.b, color.a).hash(h);
+            (box_color.r, box_color.g, box_color.b, box_color.a).hash(h);
             text.hash(h);
         }
         Annotation::Step {
@@ -3353,7 +3122,11 @@ mod tests {
             outline: false,
         };
 
-        assert!(!annotation.hit_test(PhysicalPoint::new(250, 20), 0.0));
+        assert!(!annotation_hit_test(
+            &annotation,
+            PhysicalPoint::new(250, 20),
+            0.0
+        ));
     }
 
     fn fixed_label_measure() -> impl Fn(&str, i32, bool, bool) -> CanvasTextMetrics {
@@ -3382,6 +3155,7 @@ mod tests {
             dot,
             text: text.into(),
             color,
+            box_color: LABEL_BOX_COLOR,
             font_px,
         }
     }
@@ -3408,7 +3182,7 @@ mod tests {
             "content must exclude the selection margin"
         );
         assert!(!geometry.clipped);
-        assert_eq!(LABEL_BOX_COLOR, Rgba::new(0x34, 0x30, 0x44, 0xFF));
+        assert_eq!(LABEL_BOX_COLOR, Rgba::new(0, 0, 0, 0xFF));
         assert_eq!(LABEL_SELECTION_COLOR, Rgba::new(0x5D, 0x92, 0xF0, 0xFF));
     }
 
@@ -3458,11 +3232,13 @@ mod tests {
                 dot: d,
                 text,
                 color,
+                box_color,
                 font_px,
             } => {
                 assert_eq!(*d, dot);
                 assert_eq!(text, "标签");
                 assert_eq!(*color, Rgba::new(0xFF, 0, 0, 0xFF));
+                assert_eq!(*box_color, LABEL_BOX_COLOR);
                 assert_eq!(*font_px, 20);
             }
             _ => panic!("expected committed label"),
@@ -3487,6 +3263,32 @@ mod tests {
         canvas.push_text_char('\r');
         assert_eq!(canvas.selected_label_index(), Some(0));
         assert!(canvas.active_label_geometry().is_some());
+    }
+
+    #[test]
+    fn label_box_color_is_independent_and_syncs_with_selection() {
+        let mut canvas = label_canvas();
+        canvas.select_tool(ToolKind::Label);
+        let main = Rgba::new(0xFF, 0, 0, 0xFF);
+        let white_bg = Rgba::new(0xFF, 0xFF, 0xFF, 0xFF);
+        canvas.set_color(main);
+        assert!(canvas.set_label_box_color(white_bg));
+        // 底色与主颜色互不影响，避免「红字落在深底」这种跟随换色后的不可读组合。
+        assert_eq!(canvas.color, main);
+        assert_eq!(canvas.label_box_color, white_bg);
+
+        // 选中已有标签时，样式条回到该标签自己的底色。
+        canvas.items.push(label_annotation(
+            PhysicalPoint::new(60, 60),
+            "A",
+            Rgba::new(0, 0xFF, 0, 0xFF),
+            16,
+        ));
+        assert_eq!(
+            canvas.select_label_at(PhysicalPoint::new(60, 60), 1.0),
+            Some(0)
+        );
+        assert_eq!(canvas.label_box_color, LABEL_BOX_COLOR);
     }
 
     #[test]
@@ -3608,21 +3410,17 @@ mod tests {
         let inside_margin = PhysicalPoint::new(geometry.selection.x + 2, geometry.selection.y + 2);
         assert_eq!(canvas.label_hit_index_at(inside_margin), Some(0));
         // 橡皮擦与框选只认可见内容，不能擦掉选中外扩的不可见区域。
-        assert!(!canvas.items[0].hit_test(inside_margin, 0.0));
-        assert!(!canvas.items[0].intersects_rect(PhysicalRect::new(
-            geometry.selection.x,
-            geometry.selection.y,
-            2,
-            2
-        )));
+        assert!(!annotation_hit_test(&canvas.items[0], inside_margin, 0.0));
+        assert!(!annotation_intersects_rect(
+            &canvas.items[0],
+            PhysicalRect::new(geometry.selection.x, geometry.selection.y, 2, 2)
+        ));
         let inside_content = PhysicalPoint::new(geometry.content.x + 2, geometry.content.y + 2);
-        assert!(canvas.items[0].hit_test(inside_content, 0.0));
-        assert!(canvas.items[0].intersects_rect(PhysicalRect::new(
-            geometry.content.x,
-            geometry.content.y,
-            2,
-            2
-        )));
+        assert!(annotation_hit_test(&canvas.items[0], inside_content, 0.0));
+        assert!(annotation_intersects_rect(
+            &canvas.items[0],
+            PhysicalRect::new(geometry.content.x, geometry.content.y, 2, 2)
+        ));
 
         // 在选中边距内擦除不应删除标签；擦到可见内容才删除。
         canvas.eraser_size = 10;

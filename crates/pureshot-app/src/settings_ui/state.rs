@@ -6,16 +6,17 @@ use pureshot_core::PhysicalRect;
 use tracing::{error, info};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
-use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+use windows::Win32::UI::WindowsAndMessaging::KillTimer;
 
 use crate::config::{apply_auto_start, AppConfig};
 use crate::text::FontSet;
+use crate::toast::{show_message_for_window, ToastTone};
 use crate::updater::{DownloadProgress, UpdateSource};
 
 use super::update::UpdateEvent;
 use super::{
-    ActiveHotkeys, ControlId, DropdownId, HitItem, HotkeyTarget, NoticeKind, SettingsTab,
-    NOTICE_DURATION_MS, TIMER_NOTICE_HIDE, TIMER_RESET_CONFIRM,
+    ActiveHotkeys, ControlId, DropdownId, HitItem, HotkeyTarget, SettingsTab, TipItem,
+    TIMER_RESET_CONFIRM,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +79,12 @@ pub(super) struct SettingsState {
     pub(super) active_hotkeys: ActiveHotkeys,
     pub(super) recording_hotkey: Option<HotkeyTarget>,
     pub(super) tab: SettingsTab,
+    /// 当前是否深色主题（由 `ui_theme` 配置解析，切换外观时重算）。
+    pub(super) dark: bool,
+    /// 侧边栏是否收起（持久化到 `settings_sidebar_collapsed`）。
+    pub(super) sidebar_collapsed: bool,
+    /// 窗口当前是否最大化（顶部栏按钮据此切换还原图标）。
+    pub(super) maximized: bool,
     pub(super) scroll_y: i32,
     pub(super) max_scroll: i32,
     pub(super) scrollbar_track: Option<PhysicalRect>,
@@ -90,7 +97,6 @@ pub(super) struct SettingsState {
     pub(super) confirm_reset: bool,
     pub(super) show_ai_api_key: bool,
     pub(super) show_translate_api_key: bool,
-    pub(super) saved_notice: Option<(NoticeKind, String)>,
     pub(super) ai_testing: bool,
     pub(super) ai_test_status: Option<(bool, String)>,
     pub(super) translate_testing: bool,
@@ -102,23 +108,21 @@ pub(super) struct SettingsState {
     pub(super) download_progress: Option<DownloadProgress>,
     pub(super) update_events: Option<Receiver<UpdateEvent>>,
     pub(super) hits: Vec<HitItem>,
+    /// 本帧绘制的悬浮提示（问号说明与纯图标按钮）。
+    pub(super) tips: Vec<TipItem>,
     pub(super) on_saved: Box<dyn Fn(AppConfig) -> (ActiveHotkeys, Option<String>)>,
 }
 
+/// 设置窗口内的操作反馈统一走标准气泡通知（锚定在设置窗口顶部）。
+///
+/// `_auto_hide` 保留参数位以兼容既有调用点；气泡自身按时长自动消失。
 pub(super) fn set_notice(
     st: &mut SettingsState,
-    kind: NoticeKind,
+    tone: ToastTone,
     msg: impl Into<String>,
-    auto_hide: bool,
+    _auto_hide: bool,
 ) {
-    st.saved_notice = Some((kind, msg.into()));
-    unsafe {
-        if auto_hide {
-            let _ = SetTimer(st.hwnd, TIMER_NOTICE_HIDE, NOTICE_DURATION_MS, None);
-        } else {
-            let _ = KillTimer(st.hwnd, TIMER_NOTICE_HIDE);
-        }
-    }
+    show_message_for_window(st.hwnd, msg.into(), tone);
 }
 
 pub(super) fn clear_reset_confirm(st: &mut SettingsState) {
@@ -133,12 +137,7 @@ pub(super) fn clear_reset_confirm(st: &mut SettingsState) {
 pub(super) fn persist_config(st: &mut SettingsState, notice: &str, sync_autostart: bool) {
     if let Err(err) = st.config.save_merging_record_prefs() {
         error!("failed to save config: {err}");
-        set_notice(
-            st,
-            NoticeKind::Warning,
-            format!("保存配置失败：{err}"),
-            true,
-        );
+        set_notice(st, ToastTone::Error, format!("保存配置失败：{err}"), true);
         return;
     }
     if sync_autostart {
@@ -149,9 +148,9 @@ pub(super) fn persist_config(st: &mut SettingsState, notice: &str, sync_autostar
     let (active, warning) = (st.on_saved)(st.config.clone());
     st.active_hotkeys = active;
     if let Some(warn_msg) = warning {
-        set_notice(st, NoticeKind::Warning, warn_msg, true);
+        set_notice(st, ToastTone::Error, warn_msg, true);
     } else {
-        set_notice(st, NoticeKind::Success, notice, true);
+        set_notice(st, ToastTone::Success, notice, true);
     }
     info!(notice, "settings persisted");
 }

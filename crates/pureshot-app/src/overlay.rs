@@ -310,12 +310,12 @@ impl SharedState {
         warn!("auto mask requested: selection={selection:?}");
         if self.session.quick_copy_mode || self.pin_viewport.is_some() || self.windows.is_empty() {
             self.session.fail_auto_mask();
-            crate::toast::show_pill_toast(auto_mask_toast_text(None));
+            crate::toast::show_message(auto_mask_toast_text(None), crate::toast::ToastTone::Error);
             return;
         }
         let Some(cropped) = self.session.snapshot.crop_global(selection) else {
             self.session.fail_auto_mask();
-            crate::toast::show_pill_toast(auto_mask_toast_text(None));
+            crate::toast::show_message(auto_mask_toast_text(None), crate::toast::ToastTone::Error);
             return;
         };
         // 局部坐标以实际裁剪帧为原点（通常等于选区，越界裁剪时以裁剪结果为准）。
@@ -768,19 +768,29 @@ unsafe extern "system" fn overlay_wnd_proc(
                 .and_then(|mut guard| guard.take());
             if let Some((selection, result)) = ready {
                 if state.session.selection == Some(selection) {
-                    let toast = match result {
+                    let (toast, tone) = match result {
                         Ok(rects) => {
                             let added = state.session.finish_auto_mask(&rects);
                             warn!("auto mask applied: {added} rects");
-                            auto_mask_toast_text(Some(added))
+                            (
+                                auto_mask_toast_text(Some(added)),
+                                if added > 0 {
+                                    crate::toast::ToastTone::Success
+                                } else {
+                                    crate::toast::ToastTone::Info
+                                },
+                            )
                         }
                         Err(reason) => {
                             state.session.fail_auto_mask();
                             warn!("auto mask failed: {reason}");
-                            format!("识别失败：{reason}")
+                            (
+                                format!("识别失败：{reason}"),
+                                crate::toast::ToastTone::Error,
+                            )
                         }
                     };
-                    crate::toast::show_pill_toast(toast);
+                    crate::toast::show_message(toast, tone);
                 } else {
                     // 识别期间选区已改变，局部坐标失效，丢弃结果并恢复按钮状态。
                     warn!("auto mask dropped: selection changed");

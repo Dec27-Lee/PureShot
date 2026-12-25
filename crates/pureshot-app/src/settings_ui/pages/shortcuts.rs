@@ -3,12 +3,12 @@ use pureshot_platform::MAX_EXTRA_CAPTURE_HOTKEYS;
 
 use crate::floating_ui::{draw_modern_button, draw_panel_card, ButtonStyle, ButtonVariant};
 use crate::text::{TextAlign, TextRun, TextStyle};
-use crate::theme::{PANEL_DIVIDER, TEXT_HINT, TOOLBAR_ICON, TOOLTIP_KEY_BG};
 
 use super::super::controls::PageCtx;
 use super::super::{ControlId, HitItem, HotkeyTarget};
 use super::TabView;
 
+/// 「快捷键」页：全局快捷键录制与内置快捷键参考表。
 pub(super) fn render_shortcuts_tab(
     ctx: &mut PageCtx<'_, '_>,
     view: &TabView<'_>,
@@ -18,19 +18,7 @@ pub(super) fn render_shortcuts_tab(
     let s = ctx.scale();
     let cfg = view.config;
     let ix = ctx.inner_x();
-
-    // 1. 全局快捷键自定义录制卡片
-    ctx.texts.push(TextRun {
-        x: ctx.content_x,
-        y: cy,
-        width: ctx.content_w,
-        height: (28.0 * s).round() as i32,
-        text: "全局快捷键（点击按键框录制，支持 ~ / F1~F24 / PrintScreen / 小键盘，或搭配 Ctrl / Alt / Shift 组合）".into(),
-        style: TextStyle::UiBodySemibold,
-        align: TextAlign::Left,
-        color: TOOLBAR_ICON,
-    });
-    cy += (34.0 * s).round() as i32;
+    let gap = (32.0 * s).round() as i32;
 
     enum ShortcutRowKind {
         Hotkey {
@@ -78,7 +66,7 @@ pub(super) fn render_shortcuts_tab(
     }
     hk_rows.push(ShortcutRowKind::Hotkey {
         target: HotkeyTarget::QuickCopy,
-        label: "一键框选复制到剪贴板".into(),
+        label: "一键框选复制".into(),
         display: if cfg.hotkey_quick_copy.is_empty() {
             format!(
                 "默认 ({})",
@@ -117,7 +105,7 @@ pub(super) fn render_shortcuts_tab(
     });
     hk_rows.push(ShortcutRowKind::Hotkey {
         target: HotkeyTarget::Translate,
-        label: "翻译截图（选区后直接翻译）".into(),
+        label: "翻译截图".into(),
         display: if cfg.hotkey_translate.is_empty() {
             format!(
                 "默认 ({})",
@@ -137,7 +125,7 @@ pub(super) fn render_shortcuts_tab(
         target: HotkeyTarget::Record,
         label: "屏幕录制".into(),
         display: if cfg.hotkey_record.is_empty() {
-            // 注册失败时显示「未绑定」，与翻译/贴图行一致，不把失败的默认值显示成已生效。
+            // 注册失败时显示「未绑定」，不把失败的默认值显示成已生效。
             format!(
                 "默认 ({})",
                 view.active_hotkeys.record.as_deref().unwrap_or("未绑定")
@@ -192,16 +180,18 @@ pub(super) fn render_shortcuts_tab(
         action_enabled: !cfg.hotkey_toggle_pins.is_empty(),
     });
 
-    let hk_card_h = pt.card_pad_y * 2 + pt.row_h * hk_rows.len() as i32;
+    // 全局快捷键
+    cy = ctx.group_title(cy, "全局快捷键");
+    let card_h = pt.card_pad_y * 2 + pt.row_h * hk_rows.len() as i32;
     draw_panel_card(
         ctx.surface,
-        PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, hk_card_h as u32),
+        PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card_h as u32),
         pt,
     );
     let mut hky = cy + pt.card_pad_y;
     let reset_w = (68.0 * s).round() as i32;
-    let rec_w = (210.0 * s).round() as i32;
-    let gap = (10.0 * s).round() as i32;
+    let rec_w = (196.0 * s).round() as i32;
+    let btn_gap = (10.0 * s).round() as i32;
 
     for (idx, row) in hk_rows.iter().enumerate() {
         let reset_rc = PhysicalRect::new(
@@ -211,7 +201,7 @@ pub(super) fn render_shortcuts_tab(
             pt.btn_h as u32,
         );
         let rec_rc = PhysicalRect::new(
-            reset_rc.x - gap - rec_w,
+            reset_rc.x - btn_gap - rec_w,
             reset_rc.y,
             rec_w as u32,
             pt.btn_h as u32,
@@ -228,12 +218,12 @@ pub(super) fn render_shortcuts_tab(
                 ctx.texts.push(TextRun {
                     x: ix,
                     y: hky,
-                    width: (rec_rc.x - ix - gap).max(100),
+                    width: (rec_rc.x - ix - btn_gap).max(100),
                     height: pt.row_h,
                     text: label.clone(),
                     style: TextStyle::UiBody,
                     align: TextAlign::Left,
-                    color: TOOLBAR_ICON,
+                    color: pt.text_primary,
                 });
 
                 let is_recording = view.recording_hotkey == Some(*target);
@@ -286,7 +276,7 @@ pub(super) fn render_shortcuts_tab(
                 ctx.texts.push(TextRun {
                     x: ix,
                     y: hky,
-                    width: (rec_rc.x - ix - gap).max(100),
+                    width: (rec_rc.x - ix - btn_gap).max(100),
                     height: pt.row_h,
                     text: format!(
                         "添加自定义截图快捷键（最多 {} 个附加）",
@@ -294,7 +284,7 @@ pub(super) fn render_shortcuts_tab(
                     ),
                     style: TextStyle::UiCaption,
                     align: TextAlign::Left,
-                    color: TEXT_HINT,
+                    color: pt.text_hint,
                 });
                 let is_recording = view.recording_hotkey == Some(HotkeyTarget::NewCaptureExtra);
                 let add_label = if is_recording {
@@ -336,21 +326,10 @@ pub(super) fn render_shortcuts_tab(
         }
         hky += pt.row_h;
     }
-    cy += hk_card_h + (22.0 * s).round() as i32;
+    cy += card_h + gap;
 
-    // 2. 内置快捷键参考表
-    ctx.texts.push(TextRun {
-        x: ctx.content_x,
-        y: cy,
-        width: ctx.content_w,
-        height: (28.0 * s).round() as i32,
-        text: "截图蒙层、矢量标注与贴图内置快捷键".into(),
-        style: TextStyle::UiBodySemibold,
-        align: TextAlign::Left,
-        color: TOOLBAR_ICON,
-    });
-    cy += (34.0 * s).round() as i32;
-
+    // 内置快捷键参考表
+    cy = ctx.group_title(cy, "内置快捷键");
     let items: [(&str, &str); 14] = [
         (
             "W / A / S / D",
@@ -400,10 +379,10 @@ pub(super) fn render_shortcuts_tab(
     );
     let mut ry = cy + pt.card_pad_y;
     let key_w = (146.0 * s).round() as i32;
-    let pill_h = (28.0 * s).round() as i32;
+    let pill_h = (26.0 * s).round() as i32;
     for (idx, &(k, d)) in items.iter().enumerate() {
         let pill = PhysicalRect::new(ix, ry + (row_h - pill_h) / 2, key_w as u32, pill_h as u32);
-        ctx.surface.fill_rounded_rect(pill, 6.0 * s, TOOLTIP_KEY_BG);
+        ctx.surface.fill_rounded_rect(pill, 6.0 * s, pt.pill_bg);
         ctx.texts.push(TextRun {
             x: pill.x,
             y: pill.y,
@@ -412,7 +391,7 @@ pub(super) fn render_shortcuts_tab(
             text: k.into(),
             style: TextStyle::UiSemibold,
             align: TextAlign::Center,
-            color: TOOLBAR_ICON,
+            color: pt.text_primary,
         });
         ctx.texts.push(TextRun {
             x: pill.right() + (16.0 * s).round() as i32,
@@ -422,11 +401,11 @@ pub(super) fn render_shortcuts_tab(
             text: d.into(),
             style: TextStyle::UiBody,
             align: TextAlign::LeftEllipsis,
-            color: TOOLBAR_ICON,
+            color: pt.text_muted,
         });
         if idx + 1 < items.len() {
             ctx.surface
-                .fill_rect(ix, ry + row_h - 1, ctx.inner_w(), 1, PANEL_DIVIDER);
+                .fill_rect(ix, ry + row_h - 1, ctx.inner_w(), 1, pt.divider);
         }
         ry += row_h;
     }

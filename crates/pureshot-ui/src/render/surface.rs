@@ -236,6 +236,48 @@ impl<'a> Surface<'a> {
         }
     }
 
+    /// 逐像素模糊投影：按到圆角矩形边缘的距离做平滑衰减，用于气泡、下拉菜单等小面积浮层。
+    ///
+    /// 投影本体（含内部）整块绘制、由调用方随后用不透明卡片覆盖；不可跳过 `d <= 0` 的内部区域，
+    /// 否则向下偏移的投影会在气泡下方留出一条无投影的缝隙、再突然出现深色带，视觉上变成
+    /// 「双层卡片」。采用 smoothstep 衰减，边缘无折线。
+    pub fn draw_blurred_shadow(
+        &mut self,
+        r: PhysicalRect,
+        radius: f32,
+        blur: f32,
+        offset_y: f32,
+        color: Rgba,
+    ) {
+        if r.width == 0 || r.height == 0 || blur <= 0.0 {
+            return;
+        }
+        let spread = blur.ceil();
+        let cx = r.x as f32 + r.width as f32 * 0.5;
+        let cy = r.y as f32 + offset_y + r.height as f32 * 0.5;
+        let hx = (r.width as f32 * 0.5 - radius).max(0.0);
+        let hy = (r.height as f32 * 0.5 - radius).max(0.0);
+        let x0 = (r.x as f32 - spread).floor().max(0.0) as i32;
+        let y0 = (r.y as f32 + offset_y - spread).floor().max(0.0) as i32;
+        let x1 = ((r.right() as f32 + spread).ceil() as i32).min(self.width as i32);
+        let y1 = ((r.bottom() as f32 + offset_y + spread).ceil() as i32).min(self.height as i32);
+        for py in y0..y1 {
+            let fy = (py as f32 + 0.5 - cy).abs() - hy;
+            for px in x0..x1 {
+                let fx = (px as f32 + 0.5 - cx).abs() - hx;
+                let d = sd_rounded_box(fx, fy, radius);
+                if d >= blur {
+                    continue;
+                }
+                let t = (d / blur).clamp(0.0, 1.0);
+                let falloff = 1.0 - t * t * (3.0 - 2.0 * t);
+                if falloff > 0.0 {
+                    self.blend_pixel(px, py, color, falloff);
+                }
+            }
+        }
+    }
+
     /// 3 层轻量叠加投影，替代逐像素 sqrt 模糊以保持 120fps 流畅度。
     pub fn draw_soft_shadow(&mut self, r: PhysicalRect, radius: f32, offset_y: i32) {
         for (expand, alpha) in [(6, 16u8), (3, 24u8), (1, 34u8)] {

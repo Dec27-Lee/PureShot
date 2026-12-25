@@ -23,15 +23,22 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::process::Command;
 
-use pureshot_core::PhysicalRect;
+use pureshot_core::{PhysicalPoint, PhysicalRect};
 use pureshot_ocr::{detect_local_ocr_paths, AiApiProtocol, AiVisionOcrConfig, AiVisionOcrEngine};
 use pureshot_platform::{PlatformError, MAX_EXTRA_CAPTURE_HOTKEYS};
+use tracing::info;
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
+};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, DeleteObject, EndPaint, GetStockObject, InvalidateRect, SetBkColor,
-    SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    FF_DONTCARE, FW_NORMAL, HDC, OUT_DEFAULT_PRECIS, PAINTSTRUCT, WHITE_BRUSH,
+    BeginPaint, CreateFontW, CreateRoundRectRgn, DeleteObject, EndPaint, GetMonitorInfoW,
+    GetStockObject, InvalidateRect, MonitorFromWindow, ScreenToClient, SetBkColor, SetTextColor,
+    SetWindowRgn, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    FF_DONTCARE, FW_NORMAL, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT, WHITE_BRUSH,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::Ime::ImmGetVirtualKey;
@@ -41,14 +48,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, GetClientRect, GetParent, GetSystemMetrics,
-    GetWindowLongPtrW, KillTimer, MoveWindow, PostMessageW, RegisterClassW, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, EN_CHANGE, EN_KILLFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HTCLIENT,
-    MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
-    WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER, WNDCLASSW, WNDPROC, WS_CHILD,
-    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    GetWindowLongPtrW, GetWindowRect, IsZoomed, KillTimer, MoveWindow, PostMessageW,
+    RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW,
+    ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, EN_KILLFOCUS, ES_AUTOHSCROLL,
+    GWLP_USERDATA, GWLP_WNDPROC, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
+    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, MINMAXINFO, NCCALCSIZE_PARAMS,
+    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER, WNDCLASSW, WNDPROC, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::canvas::COLOR_PALETTE;
@@ -58,6 +68,7 @@ use crate::floating_ui::{
     CursorKind, WM_MOUSELEAVE,
 };
 use crate::text::FontSet;
+use crate::toast::ToastTone;
 use crate::updater::cached_available_update;
 
 use self::dialogs::{run_modal_dialog, ModalDialogAction};
@@ -80,15 +91,11 @@ pub const WM_UPDATE_STATE_CHANGED: u32 = WM_USER + 142;
 const TIMER_UPDATE: usize = 103;
 const EM_SETSEL: u32 = 0x00B1;
 const EM_SETPASSWORDCHAR: u32 = 0x00CC;
-const TIMER_NOTICE_HIDE: usize = 101;
 const TIMER_RESET_CONFIRM: usize = 102;
-const NOTICE_DURATION_MS: u32 = 3500;
 const RESET_CONFIRM_DURATION_MS: u32 = 3500;
 
 pub(super) const UPDATE_INTERVAL_OPTIONS: [(&str, &str); 3] =
     [("daily", "每天"), ("weekly", "每周"), ("manual", "仅手动")];
-
-pub(super) const UPDATE_SOURCE_OPTIONS: [(&str, &str); 1] = [("github", "GitHub")];
 
 pub(super) const AI_PROTOCOL_OPTIONS: [(&str, &str); 3] = [
     ("openai", "OpenAI 兼容协议（/chat/completions）"),
@@ -180,12 +187,6 @@ pub(super) const OCR_OPTIONS: [(&str, &str); 4] = [
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum NoticeKind {
-    Success,
-    Warning,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsTab {
     System,
     Capture,
@@ -213,7 +214,7 @@ impl SettingsTab {
 
     pub(super) const fn label(self) -> &'static str {
         match self {
-            Self::System => "系统",
+            Self::System => "通用",
             Self::Capture => "截图与贴图",
             Self::Annotation => "标注",
             Self::Save => "保存",
@@ -224,12 +225,27 @@ impl SettingsTab {
             Self::About => "关于",
         }
     }
+
+    /// 顶部栏与侧边栏共用的分页图标。
+    pub(super) const fn icon_kind(self) -> crate::icons::SettingsIconKind {
+        use crate::icons::SettingsIconKind;
+        match self {
+            Self::System => SettingsIconKind::System,
+            Self::Capture => SettingsIconKind::Capture,
+            Self::Annotation => SettingsIconKind::Annotation,
+            Self::Save => SettingsIconKind::Save,
+            Self::Ocr => SettingsIconKind::Ocr,
+            Self::Translate => SettingsIconKind::Translate,
+            Self::Shortcuts => SettingsIconKind::Shortcuts,
+            Self::ConfigMigration => SettingsIconKind::ConfigMigration,
+            Self::About => SettingsIconKind::About,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DropdownId {
     UpdateInterval,
-    UpdateSource,
     HistoryLimit,
     SnapMode,
     PinCardStyle,
@@ -273,6 +289,14 @@ pub(super) enum HotkeyTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ControlId {
     Tab(SettingsTab),
+    SidebarToggle,
+    WindowMinimize,
+    WindowMaximize,
+    WindowClose,
+    ThemeSegment(u8),
+    Hint(usize),
+    /// 禁用控件的悬浮说明（只响应悬停，不响应点击）。
+    Tip(usize),
     ResetDefaults,
     CheckAutoStart,
     CheckStartupNotification,
@@ -300,8 +324,6 @@ pub(super) enum ControlId {
     ExportConfig,
     ImportConfig,
     ExportLog,
-    OpenConfigDir,
-    OpenSaveDir,
     OpenRepository,
     OpenIssue,
     AutoDetectLocalOcr,
@@ -315,6 +337,16 @@ pub(super) enum ControlId {
 pub(super) struct HitItem {
     pub id: ControlId,
     pub rect: PhysicalRect,
+}
+
+/// 悬停说明气泡：问号说明、纯图标按钮与禁用控件的悬浮提示。
+#[derive(Clone)]
+pub(super) struct TipItem {
+    /// 触发提示的控件（问号用 `ControlId::Hint`，禁用控件用 `ControlId::Tip`）。
+    pub id: ControlId,
+    /// 图标或问号在窗口内的矩形，气泡优先显示在其上方。
+    pub anchor: PhysicalRect,
+    pub text: std::borrow::Cow<'static, str>,
 }
 thread_local! {
     static SETTINGS_WIN: RefCell<Option<SettingsState>> = const { RefCell::new(None) };
@@ -339,7 +371,9 @@ fn notify_controller_update_state() {
 pub fn refresh_update_badge() {
     let cached = cached_available_update();
     let hwnd_opt = SETTINGS_WIN.with(|slot| {
-        let mut guard = slot.borrow_mut();
+        // 设置窗口过程持有可变借用时（例如保存配置触发的嵌套消息）直接跳过本次同步，
+        // 不能在这里再 borrow_mut，否则 RefCell 会在窗口过程里 panic 并终止进程。
+        let mut guard = slot.try_borrow_mut().ok()?;
         let st = guard.as_mut()?;
         if !st.update_checking && !st.update_installing {
             if st.config.auto_check_update {
@@ -375,7 +409,7 @@ pub fn refresh_update_badge() {
 /// 当用户在托盘菜单中忽略或关闭更新提醒时，若设置窗口已打开则同步刷新配置与红点。
 pub fn sync_external_update_prefs(auto_check_update: bool, ignored_version: &str) {
     let hwnd_opt = SETTINGS_WIN.with(|slot| {
-        let mut guard = slot.borrow_mut();
+        let mut guard = slot.try_borrow_mut().ok()?;
         let st = guard.as_mut()?;
         st.config.auto_check_update = auto_check_update;
         st.config.ignored_update_version = ignored_version.to_string();
@@ -399,7 +433,10 @@ pub fn sync_external_update_prefs(auto_check_update: bool, ignored_version: &str
 /// 由主线程同步后台检查元数据，避免设置页的旧副本覆盖新时间戳。
 pub fn sync_update_metadata(config: &AppConfig) {
     SETTINGS_WIN.with(|slot| {
-        if let Some(st) = slot.borrow_mut().as_mut() {
+        let Ok(mut guard) = slot.try_borrow_mut() else {
+            return;
+        };
+        if let Some(st) = guard.as_mut() {
             if st.config.update_source == config.update_source {
                 st.config.copy_update_metadata(config);
             }
@@ -409,23 +446,36 @@ pub fn sync_update_metadata(config: &AppConfig) {
 
 pub fn update_is_busy() -> bool {
     SETTINGS_WIN.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .is_some_and(|st| st.update_checking || st.update_installing)
+        slot.try_borrow()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .map(|st| st.update_checking || st.update_installing)
+            })
+            .unwrap_or(false)
     })
 }
 
 /// 当前设置中心窗口是否处于打开状态。
+///
+/// 用 `try_borrow`：设置窗口过程正持有可变借用时窗口必然存在，直接视为打开，
+/// 避免主窗口定时器等嵌套消息触发 `RefCell already mutably borrowed`。
 pub fn is_open() -> bool {
-    SETTINGS_WIN.with(|slot| slot.borrow().is_some())
+    SETTINGS_WIN.with(|slot| {
+        slot.try_borrow()
+            .map(|guard| guard.is_some())
+            .unwrap_or(true)
+    })
 }
 
 /// 当前设置中心是否正在录制全局快捷键。
 pub fn is_recording_hotkey() -> bool {
     SETTINGS_WIN.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .is_some_and(|st| st.recording_hotkey.is_some())
+        slot.try_borrow()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|st| st.recording_hotkey.is_some()))
+            .unwrap_or(false)
     })
 }
 
@@ -466,10 +516,12 @@ fn open_settings_window_inner(
         SETTINGS_WIN.with(|s| {
             if let Some(st) = s.borrow_mut().as_mut() {
                 st.config = current.clone();
+                st.dark = crate::ui_theme::resolve_dark(crate::ui_theme::ThemeMode::from_key(
+                    &current.ui_theme,
+                ));
                 st.active_hotkeys = active_hotkeys;
                 st.recording_hotkey = None;
                 st.confirm_reset = false;
-                st.saved_notice = None;
                 if let Some(tab) = initial_tab {
                     st.tab = tab;
                     st.scroll_y = 0;
@@ -491,7 +543,7 @@ fn open_settings_window_inner(
 
     let hinst = unsafe { GetModuleHandleW(None)? };
     let wc = WNDCLASSW {
-        style: CS_HREDRAW | CS_VREDRAW,
+        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
         lpfnWndProc: Some(settings_wnd_proc),
         hInstance: hinst.into(),
         lpszClassName: SETTINGS_CLASS,
@@ -514,7 +566,10 @@ fn open_settings_window_inner(
             Default::default(),
             SETTINGS_CLASS,
             w!("PureShot 配置"),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE,
+            // 去掉 WS_CAPTION 以彻底隐藏系统标题栏，保留 thick frame 以支持边框缩放与 Aero Snap。
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                (WS_OVERLAPPEDWINDOW.0 & !WS_CAPTION.0) | WS_CLIPCHILDREN.0 | WS_VISIBLE.0,
+            ),
             x,
             y,
             win_w,
@@ -526,6 +581,17 @@ fn open_settings_window_inner(
         )?
     };
     apply_window_app_icon(hwnd);
+    apply_settings_window_frame(hwnd, win_w, win_h);
+
+    // 注意：这里不能在运行时再用 SetWindowLongPtrW 剥离 WS_CAPTION。
+    // CreateWindowExW 会为 WS_OVERLAPPEDWINDOW 风格自动补上 WS_CAPTION；保持该位存在、
+    // 由 WM_NCCALCSIZE 把客户区扩到整个窗口即可隐藏系统标题栏。运行时剥离 caption 会让
+    // DWM 转入「有框」状态，之后即使把 DWMWA_BORDER_COLOR 设为 DWMWA_COLOR_NONE 也会
+    // 残留 1px 灰边（已用独立探针窗口验证）。边框只由 apply_settings_window_frame 去掉。
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        info!("settings window created style=0x{style:08X}");
+    }
 
     let scale = window_scale_factor(hwnd);
     let mut rc = RECT::default();
@@ -596,6 +662,11 @@ fn open_settings_window_inner(
             active_hotkeys,
             recording_hotkey: None,
             tab: initial_tab.unwrap_or(SettingsTab::System),
+            dark: crate::ui_theme::resolve_dark(crate::ui_theme::ThemeMode::from_key(
+                &current.ui_theme,
+            )),
+            sidebar_collapsed: current.settings_sidebar_collapsed,
+            maximized: false,
             scroll_y: 0,
             max_scroll: 0,
             scrollbar_track: None,
@@ -608,7 +679,6 @@ fn open_settings_window_inner(
             confirm_reset: false,
             show_ai_api_key: false,
             show_translate_api_key: false,
-            saved_notice: None,
             ai_testing: false,
             ai_test_status: None,
             translate_testing: false,
@@ -620,6 +690,7 @@ fn open_settings_window_inner(
             download_progress: None,
             update_events: None,
             hits: Vec::with_capacity(36),
+            tips: Vec::new(),
             on_saved: Box::new(on_saved),
         });
         if let Some(st) = slot.borrow_mut().as_mut() {
@@ -635,6 +706,85 @@ fn open_settings_window_inner(
     }
     Ok(())
 }
+/// 设置窗口顶部栏三个窗口按钮触发的窗口级动作（在命中测试闭包外执行）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsWindowAction {
+    Minimize,
+    ToggleMaximize,
+    Close,
+}
+
+/// 窗口是否最大化：直接看窗口样式，`WM_NCCALCSIZE` 期间 `IsZoomed` 尚未更新。
+fn window_is_maximized(hwnd: HWND) -> bool {
+    unsafe { (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_MAXIMIZE.0) != 0 }
+}
+
+/// 窗口所在显示器的工作区（屏幕坐标）。
+fn monitor_work_area(hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.0.is_null() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(monitor, &mut info)
+            .as_bool()
+            .then_some(info.rcWork)
+    }
+}
+
+/// 无边框设置窗口的 Win11 圆角与边框：四角使用系统圆角，并去掉 DWM 默认的灰色描边。
+///
+/// 旧系统不支持 DWM 圆角时回退到窗口区域裁剪，并在每次 `WM_SIZE` 时按新尺寸重建区域。
+fn apply_settings_window_frame(hwnd: HWND, width: i32, height: i32) {
+    let scale = SETTINGS_WIN
+        .with(|slot| {
+            slot.try_borrow()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|st| st.scale))
+        })
+        .unwrap_or(1.0);
+    let radius = (10.0 * scale).round() as i32;
+    unsafe {
+        let pref = DWMWCP_ROUND;
+        let dwm_ok = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok();
+        if dwm_ok {
+            let border = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+        } else if width > 0 && height > 0 {
+            let rgn = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
+            if !rgn.is_invalid() {
+                let _ = SetWindowRgn(hwnd, rgn, true);
+            }
+        }
+    }
+}
+
+fn toggle_window_maximize(hwnd: HWND) {
+    let cmd = if unsafe { IsZoomed(hwnd).as_bool() } {
+        SC_RESTORE
+    } else {
+        SC_MAXIMIZE
+    };
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(cmd as usize), LPARAM(0));
+    }
+}
+
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -642,6 +792,84 @@ unsafe extern "system" fn settings_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        // 去掉系统标题栏：wParam≠0 时客户区覆盖整个窗口矩形（rgrc[1] 即当前窗口矩形），
+        // 最大化时对齐显示器工作区；wParam=0 时 lParam 是 RECT*，同样写入窗口矩形。
+        // 两个分支都必须处理：只处理其中一个会让 DefWindowProc 在某些路径把标题栏算回来。
+        WM_NCCALCSIZE => {
+            if wparam.0 != 0 {
+                let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                if window_is_maximized(hwnd) {
+                    if let Some(work) = monitor_work_area(hwnd) {
+                        params.rgrc[0] = work;
+                    }
+                } else {
+                    params.rgrc[0] = params.rgrc[1];
+                }
+            } else {
+                let rect = &mut *(lparam.0 as *mut RECT);
+                let mut wr = RECT::default();
+                if GetWindowRect(hwnd, &mut wr).is_ok() {
+                    *rect = wr;
+                }
+            }
+            LRESULT(0)
+        }
+        // 无边框窗口自己处理四条边与四角的缩放热区；顶部栏空白返回 HTCAPTION，
+        // 拖动、双击最大化与 Aero Snap 全部交给系统，行为与原生窗口一致。
+        WM_NCHITTEST => {
+            if !window_is_maximized(hwnd) {
+                let scale = SETTINGS_WIN
+                    .with(|slot| slot.borrow().as_ref().map(|st| st.scale))
+                    .unwrap_or(1.0);
+                let border = (6.0 * scale).round() as i32;
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut rc = RECT::default();
+                if GetWindowRect(hwnd, &mut rc).is_ok() {
+                    let on_left = x < rc.left + border;
+                    let on_right = x >= rc.right - border;
+                    let on_top = y < rc.top + border;
+                    let on_bottom = y >= rc.bottom - border;
+                    let hit = match (on_top, on_bottom, on_left, on_right) {
+                        (true, _, true, _) => Some(HTTOPLEFT),
+                        (true, _, _, true) => Some(HTTOPRIGHT),
+                        (_, true, true, _) => Some(HTBOTTOMLEFT),
+                        (_, true, _, true) => Some(HTBOTTOMRIGHT),
+                        (true, _, _, _) => Some(HTTOP),
+                        (_, true, _, _) => Some(HTBOTTOM),
+                        (_, _, true, _) => Some(HTLEFT),
+                        (_, _, _, true) => Some(HTRIGHT),
+                        _ => None,
+                    };
+                    if let Some(hit) = hit {
+                        return LRESULT(hit as isize);
+                    }
+                }
+            }
+            // 顶部栏（含侧边栏头部）空白区域作为系统标题栏处理。
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            unsafe {
+                let _ = ScreenToClient(hwnd, &mut pt);
+            }
+            let on_caption = SETTINGS_WIN.with(|slot| {
+                slot.borrow().as_ref().is_some_and(|st| {
+                    let header_h = render::header_height(st.scale);
+                    pt.y >= 0
+                        && pt.y < header_h
+                        && st
+                            .hits
+                            .iter()
+                            .all(|h| !h.rect.contains(PhysicalPoint::new(pt.x, pt.y)))
+                })
+            });
+            if on_caption {
+                return LRESULT(HTCAPTION as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as *mut _);
@@ -691,12 +919,14 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_SIZE => {
             let nw = (lparam.0 & 0xFFFF) as i16 as i32;
             let nh = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            apply_settings_window_frame(hwnd, nw, nh);
             let mut hide_edit: Option<HWND> = None;
             SETTINGS_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
                     if nw > 0 && nh > 0 {
                         st.width = nw;
                         st.height = nh;
+                        st.maximized = IsZoomed(hwnd).as_bool();
                         st.open_dropdown = None;
                         if let Some(inp) = st.focused_input.take() {
                             apply_edit_text(st, inp);
@@ -776,12 +1006,7 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             SETTINGS_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
-                    if timer_id == TIMER_NOTICE_HIDE {
-                        let _ = KillTimer(hwnd, TIMER_NOTICE_HIDE);
-                        if st.recording_hotkey.is_none() && st.saved_notice.take().is_some() {
-                            let _ = InvalidateRect(hwnd, None, false);
-                        }
-                    } else if timer_id == TIMER_RESET_CONFIRM {
+                    if timer_id == TIMER_RESET_CONFIRM {
                         let _ = KillTimer(hwnd, TIMER_RESET_CONFIRM);
                         if st.confirm_reset {
                             st.confirm_reset = false;
@@ -798,6 +1023,22 @@ unsafe extern "system" fn settings_wnd_proc(
                     st.tracking = false;
                     if st.hovered.take().is_some() {
                         let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        // 「跟随系统」时，Windows 应用主题切换后立即重算深浅并重绘。
+        WM_SETTINGCHANGE => {
+            SETTINGS_WIN.with(|slot| {
+                if let Some(st) = slot.borrow_mut().as_mut() {
+                    if st.config.ui_theme == "system" {
+                        let dark =
+                            crate::ui_theme::resolve_dark(crate::ui_theme::ThemeMode::System);
+                        if st.dark != dark {
+                            st.dark = dark;
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                     }
                 }
             });
@@ -856,6 +1097,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 let kind = SETTINGS_WIN.with(|slot| {
                     slot.borrow().as_ref().map(|st| match st.hovered {
                         Some(ControlId::Input(_)) => CursorKind::IBeam,
+                        Some(ControlId::Tip(_)) => CursorKind::Arrow,
                         Some(_) => CursorKind::Hand,
                         None => CursorKind::Arrow,
                     })
@@ -876,6 +1118,8 @@ unsafe extern "system" fn settings_wnd_proc(
                     if st.open_dropdown.is_some() {
                         st.open_dropdown = None;
                     }
+                    // 滚动后问号说明的锚点已经移动，清空悬停状态避免气泡错位。
+                    st.hovered = None;
                     let step = (44.0 * st.scale).round() as i32;
                     let next = (st.scroll_y - delta.signum() * step).clamp(0, st.max_scroll);
                     if next != st.scroll_y {
@@ -898,6 +1142,7 @@ unsafe extern "system" fn settings_wnd_proc(
             let mut open_edit: Option<(HWND, String, PhysicalRect, f32, bool)> = None;
             let mut hide_edit: Option<HWND> = None;
             let mut modal_action: Option<ModalDialogAction> = None;
+            let mut window_action: Option<SettingsWindowAction> = None;
             let mut start_sb_capture = false;
             SETTINGS_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
@@ -917,13 +1162,48 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
 
                     match hit.map(|h| (h.id, h.rect)) {
+                        Some((ControlId::SidebarToggle, _)) => {
+                            st.open_dropdown = None;
+                            st.sidebar_collapsed = !st.sidebar_collapsed;
+                            st.config.settings_sidebar_collapsed = st.sidebar_collapsed;
+                            persist_config(st, "侧边栏布局已保存", false);
+                        }
+                        Some((ControlId::ThemeSegment(idx), _)) => {
+                            st.open_dropdown = None;
+                            let mode = crate::ui_theme::ThemeMode::ALL
+                                .get(idx as usize)
+                                .copied()
+                                .unwrap_or(crate::ui_theme::ThemeMode::System);
+                            if st.config.ui_theme != mode.key() {
+                                st.config.ui_theme = mode.key().to_string();
+                                st.dark = crate::ui_theme::resolve_dark(mode);
+                                persist_config(st, "外观设置已保存", false);
+                            }
+                        }
+                        Some((ControlId::Hint(_) | ControlId::Tip(_), _)) => {
+                            st.open_dropdown = None;
+                        }
+                        Some((ControlId::WindowMinimize, _)) => {
+                            st.open_dropdown = None;
+                            window_action = Some(SettingsWindowAction::Minimize);
+                        }
+                        Some((ControlId::WindowMaximize, _)) => {
+                            st.open_dropdown = None;
+                            window_action = Some(SettingsWindowAction::ToggleMaximize);
+                        }
+                        Some((ControlId::WindowClose, _)) => {
+                            st.open_dropdown = None;
+                            window_action = Some(SettingsWindowAction::Close);
+                        }
                         Some((ControlId::ScrollbarThumb, _)) => {
                             st.open_dropdown = None;
+                            st.hovered = None;
                             st.dragging_scrollbar = Some((pt.y, st.scroll_y));
                             start_sb_capture = true;
                         }
                         Some((ControlId::ScrollbarTrack, _)) => {
                             st.open_dropdown = None;
+                            st.hovered = None;
                             if let (Some(track), Some(thumb)) =
                                 (st.scrollbar_track, st.scrollbar_thumb)
                             {
@@ -1090,12 +1370,11 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.open_dropdown = None;
                             if st.recording_hotkey == Some(target) {
                                 st.recording_hotkey = None;
-                                st.saved_notice = None;
                             } else {
                                 st.recording_hotkey = Some(target);
                                 set_notice(
                                     st,
-                                    NoticeKind::Success,
+                                    ToastTone::Success,
                                     "请按下新的全局快捷键（Esc 取消）",
                                     false,
                                 );
@@ -1105,14 +1384,13 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.open_dropdown = None;
                             if st.recording_hotkey == Some(HotkeyTarget::NewCaptureExtra) {
                                 st.recording_hotkey = None;
-                                st.saved_notice = None;
                             } else if st.config.hotkey_capture_extra.len()
                                 < MAX_EXTRA_CAPTURE_HOTKEYS
                             {
                                 st.recording_hotkey = Some(HotkeyTarget::NewCaptureExtra);
                                 set_notice(
                                     st,
-                                    NoticeKind::Success,
+                                    ToastTone::Success,
                                     "请按下要添加的全局截图快捷键（Esc 取消）",
                                     false,
                                 );
@@ -1197,22 +1475,10 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.open_dropdown = None;
                             start_check_or_install_update(hwnd, st);
                         }
-                        Some((ControlId::OpenConfigDir, _)) => {
-                            st.open_dropdown = None;
-                            let dir = AppConfig::app_data_dir();
-                            let _ = std::fs::create_dir_all(&dir);
-                            let _ = Command::new("explorer").arg(dir).spawn();
-                        }
-                        Some((ControlId::OpenSaveDir, _)) => {
-                            st.open_dropdown = None;
-                            let dir = PathBuf::from(&st.config.save_dir);
-                            let _ = std::fs::create_dir_all(&dir);
-                            let _ = Command::new("explorer").arg(dir).spawn();
-                        }
                         Some((ControlId::OpenIssue, _)) => {
                             st.open_dropdown = None;
                             let _ = Command::new("explorer")
-                                .arg("https://github.com/Dec27-Lee/PureShot/issues")
+                                .arg("https://github.com/Dec27-Lee/PureShot/issues/new/choose")
                                 .spawn();
                         }
                         Some((ControlId::OpenRepository, _)) => {
@@ -1240,7 +1506,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             if found_any {
                                 persist_config(st, "已自动填充检测路径", false);
                             } else {
-                                set_notice(st, NoticeKind::Warning, "未检测到本地组件", true);
+                                set_notice(st, ToastTone::Error, "未检测到本地组件", true);
                             }
                         }
                         Some((ControlId::TestAiOcr, _)) => {
@@ -1299,6 +1565,10 @@ unsafe extern "system" fn settings_wnd_proc(
                             if st.confirm_reset {
                                 clear_reset_confirm(st);
                                 st.config = AppConfig::default();
+                                st.sidebar_collapsed = false;
+                                st.dark = crate::ui_theme::resolve_dark(
+                                    crate::ui_theme::ThemeMode::System,
+                                );
                                 st.ai_test_status = None;
                                 persist_config(st, "已恢复全部默认设置", true);
                             } else {
@@ -1311,8 +1581,8 @@ unsafe extern "system" fn settings_wnd_proc(
                                 );
                                 set_notice(
                                     st,
-                                    NoticeKind::Warning,
-                                    "请再次点击左下角按钮确认恢复默认",
+                                    ToastTone::Error,
+                                    "请再次点击「恢复默认」按钮确认",
                                     true,
                                 );
                             }
@@ -1326,6 +1596,22 @@ unsafe extern "system" fn settings_wnd_proc(
             });
             if start_sb_capture {
                 SetCapture(hwnd);
+            }
+            if let Some(action) = window_action {
+                match action {
+                    SettingsWindowAction::Minimize => unsafe {
+                        let _ = PostMessageW(
+                            hwnd,
+                            WM_SYSCOMMAND,
+                            WPARAM(SC_MINIMIZE as usize),
+                            LPARAM(0),
+                        );
+                    },
+                    SettingsWindowAction::ToggleMaximize => toggle_window_maximize(hwnd),
+                    SettingsWindowAction::Close => unsafe {
+                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    },
+                }
             }
             if let Some(ed) = hide_edit {
                 let _ = ShowWindow(ed, SW_HIDE);
@@ -1363,6 +1649,7 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             LRESULT(0)
         }
+        // 顶部栏的双击最大化由系统经 HTCAPTION 处理，这里不再自行拦截。
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let raw_vk = wparam.0 as u16;
             // 中文输入法激活时按下字母或 ~ 会收到 VK_PROCESSKEY (0xE5)，需还原真实物理虚拟键码。
@@ -1410,7 +1697,6 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_UPDATE);
-            let _ = KillTimer(hwnd, TIMER_NOTICE_HIDE);
             let _ = KillTimer(hwnd, TIMER_RESET_CONFIRM);
             let font =
                 SETTINGS_WIN.with(|slot| slot.borrow_mut().take().map(|st| st.inline_edit_font));

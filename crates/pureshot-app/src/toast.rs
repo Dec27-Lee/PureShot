@@ -12,17 +12,20 @@ use std::time::{Duration, Instant};
 
 use pureshot_core::PhysicalRect;
 use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HDC, PAINTSTRUCT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, HDC, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, KillTimer,
-    PostMessageW, RegisterClassW, SetLayeredWindowAttributes, SetTimer, ShowWindow,
-    SystemParametersInfoW, CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT, LWA_ALPHA, SM_CXSCREEN,
-    SM_CYSCREEN, SPI_GETWORKAREA, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowRect,
+    KillTimer, PostMessageW, RegisterClassW, SetTimer, ShowWindow, SystemParametersInfoW,
+    CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
+    SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_DESTROY, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 
 use crate::floating_ui::{
@@ -32,10 +35,10 @@ use crate::floating_ui::{
 use crate::icons::{draw_checkmark_icon, draw_toolbar_icon_sized};
 use crate::render::Surface;
 use crate::session::ToolbarAction;
-use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
+use crate::text::{measure_text_width, FontSet, TextAlign, TextRun, TextStyle};
 use crate::theme::{
-    ACCENT, ACCENT_ON_DARK, CONTROL_BORDER, FEEDBACK_BG, SUCCESS_GREEN, SUCCESS_SOFT, SUCCESS_TEXT,
-    TEXT_HINT, TEXT_MUTED, TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE,
+    ACCENT, ACCENT_ON_DARK, CONTROL_BORDER, DANGER, FEEDBACK_BG, SUCCESS_GREEN, TEXT_MUTED,
+    TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE,
 };
 
 const TOAST_CLASS: windows::core::PCWSTR = w!("PureShot.FloatingToastWindow");
@@ -48,6 +51,14 @@ enum ToastAction {
     None,
     RevealFile(PathBuf),
     PostMessage { hwnd: isize, msg: u32 },
+}
+
+/// 通知卡片左侧状态图标：成功绿勾、信息蓝 i、失败红叉。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastTone {
+    Success,
+    Info,
+    Error,
 }
 
 impl ToastAction {
@@ -63,19 +74,84 @@ struct ToastState {
     scale: f32,
     title: String,
     subtitle: String,
+    tone: ToastTone,
     action: ToastAction,
     fonts: FontSet,
     bgra: Vec<u8>,
     hovered: bool,
     close_hovered: bool,
     tracking: bool,
+    /// 创建时的明暗主题（深色下使用深色卡片）。
+    dark: bool,
 }
 
-/// 计算通知卡片右上角关闭按钮区域（位于标题行右侧、副标题行上方，互不遮挡）。
-fn close_button_rect(width: i32, scale: f32) -> PhysicalRect {
-    let sz = (22.0 * scale).round() as i32;
-    let margin = (8.0 * scale).round() as i32;
-    PhysicalRect::new((width - sz - margin).max(0), margin, sz as u32, sz as u32)
+/// 通知卡片右侧关闭按钮（垂直居中，与单行文本同一视觉中线）。
+fn close_button_rect(width: i32, height: i32, scale: f32) -> PhysicalRect {
+    let sz = (20.0 * scale).round() as i32;
+    let margin = (10.0 * scale).round() as i32;
+    PhysicalRect::new(
+        (width - sz - margin).max(0),
+        ((height - sz) / 2).max(0),
+        sz as u32,
+        sz as u32,
+    )
+}
+
+/// 通知气泡配色：跟随设置中心的明暗主题，深色下用深色卡片而不是刺眼的白底。
+struct ToastColors {
+    bg: pureshot_core::Rgba,
+    border: pureshot_core::Rgba,
+    text: pureshot_core::Rgba,
+    muted: pureshot_core::Rgba,
+    close_bg: pureshot_core::Rgba,
+    close_border: pureshot_core::Rgba,
+    close_fg: pureshot_core::Rgba,
+}
+
+/// 紧凑气泡宽度：按文字像素宽度自适应，限制在 220–420dp；高度单行 44dp、双行 56dp。
+fn toast_size(scale: f32, title: &str, subtitle: &str) -> (i32, i32) {
+    let title_px = measure_text_width(title, TextStyle::UiLabel, scale);
+    let sub_px = if subtitle.is_empty() {
+        0.0
+    } else {
+        measure_text_width(subtitle, TextStyle::UiCaption, scale)
+    };
+    let content_px = title_px.max(sub_px).ceil() as i32;
+    let chrome_px = (84.0 * scale).round() as i32;
+    let min_w = (220.0 * scale).round() as i32;
+    let max_w = (420.0 * scale).round() as i32;
+    let width = (content_px + chrome_px).clamp(min_w, max_w);
+    let height = ((if subtitle.is_empty() { 44.0 } else { 56.0 }) * scale).round() as i32;
+    (width, height)
+}
+
+fn toast_dark_mode() -> bool {
+    let cfg = crate::config::AppConfig::load();
+    crate::ui_theme::resolve_dark(crate::ui_theme::ThemeMode::from_key(&cfg.ui_theme))
+}
+
+fn toast_colors(dark: bool) -> ToastColors {
+    if dark {
+        ToastColors {
+            bg: pureshot_core::Rgba::new(0x2B, 0x2B, 0x2E, 0xFF),
+            border: pureshot_core::Rgba::new(0xFF, 0xFF, 0xFF, 0x1C),
+            text: pureshot_core::Rgba::new(0xEC, 0xEC, 0xEF, 0xFF),
+            muted: pureshot_core::Rgba::new(0xA6, 0xA6, 0xAE, 0xFF),
+            close_bg: pureshot_core::Rgba::new(0x1B, 0x1B, 0x1F, 0xFF),
+            close_border: pureshot_core::Rgba::new(0xFF, 0xFF, 0xFF, 0x22),
+            close_fg: pureshot_core::Rgba::new(0xDA, 0xDA, 0xDF, 0xFF),
+        }
+    } else {
+        ToastColors {
+            bg: WHITE,
+            border: TOOLBAR_BORDER,
+            text: TOOLBAR_ICON,
+            muted: TEXT_MUTED,
+            close_bg: TOOLBAR_HOVER,
+            close_border: CONTROL_BORDER,
+            close_fg: TEXT_MUTED,
+        }
+    }
 }
 
 thread_local! {
@@ -99,7 +175,7 @@ pub fn show_toast(title: String, subtitle: String, reveal_path: Option<PathBuf>)
         Some(p) => ToastAction::RevealFile(p),
         None => ToastAction::None,
     };
-    show_toast_with_action(title, subtitle, action, DISMISS_MS);
+    show_toast_with_action(title, subtitle, action, DISMISS_MS, ToastTone::Success);
 }
 
 /// 在主屏右下角弹出可点击触发主控制器消息的提示卡片（例如发现新版本，点击直达设置更新页）。
@@ -112,11 +188,49 @@ pub fn show_action_toast(title: String, subtitle: String, target_hwnd: HWND, msg
             msg,
         },
         6500,
+        ToastTone::Info,
     );
 }
 
-fn show_toast_with_action(title: String, subtitle: String, action: ToastAction, dismiss_ms: u32) {
-    show_toast_positioned(title, subtitle, action, dismiss_ms, false);
+/// 弹出单行通知卡片（无副标题）；`tone` 决定左侧状态图标。
+pub fn show_message(text: String, tone: ToastTone) {
+    show_message_ms(text, tone, 3500);
+}
+
+/// 同 [`show_message`]，可指定停留时长。
+pub fn show_message_ms(text: String, tone: ToastTone, ms: u32) {
+    show_toast_positioned(
+        text,
+        String::new(),
+        ToastAction::None,
+        ms,
+        false,
+        None,
+        tone,
+    );
+}
+
+/// 在指定窗口内部（底部居中）弹出通知卡片，用于设置窗口内的操作反馈。
+pub fn show_message_for_window(owner: HWND, text: String, tone: ToastTone) {
+    show_toast_positioned(
+        text,
+        String::new(),
+        ToastAction::None,
+        3500,
+        false,
+        Some(owner),
+        tone,
+    );
+}
+
+fn show_toast_with_action(
+    title: String,
+    subtitle: String,
+    action: ToastAction,
+    dismiss_ms: u32,
+    tone: ToastTone,
+) {
+    show_toast_positioned(title, subtitle, action, dismiss_ms, false, None, tone);
 }
 
 fn show_toast_positioned(
@@ -125,6 +239,8 @@ fn show_toast_positioned(
     action: ToastAction,
     dismiss_ms: u32,
     centered: bool,
+    anchor: Option<HWND>,
+    tone: ToastTone,
 ) {
     close_toast();
 
@@ -144,12 +260,35 @@ fn show_toast_positioned(
         }
     });
 
-    let work = primary_work_area();
-    let scale = window_scale_factor(HWND::default());
-    let width = (340.0 * scale).round() as i32;
-    let height = (68.0 * scale).round() as i32;
+    let scale = anchor
+        .map(window_scale_factor)
+        .unwrap_or_else(|| window_scale_factor(HWND::default()));
+    let work = anchor
+        .map(work_area_for_window)
+        .unwrap_or_else(primary_work_area);
+    let (width, height) = toast_size(scale, &title, &subtitle);
+    let dark = toast_dark_mode();
     let margin = (18.0 * scale).round() as i32;
-    let (x, y) = if centered {
+    let (x, y) = if let Some(owner) = anchor {
+        let mut rc = RECT::default();
+        if unsafe { GetWindowRect(owner, &mut rc) }.is_ok() {
+            let x = rc.left + ((rc.right - rc.left) - width) / 2;
+            // 通知贴在窗口顶部栏（52dp）下方，与设置中心的顶部栏互不遮挡。
+            let y = rc.top + (60.0 * scale).round() as i32;
+            (
+                x.clamp(
+                    work.left + margin,
+                    (work.right - width - margin).max(work.left + margin),
+                ),
+                y.clamp(
+                    work.top + margin,
+                    (work.bottom - height - margin).max(work.top + margin),
+                ),
+            )
+        } else {
+            (work.right - width - margin, work.bottom - height - margin)
+        }
+    } else if centered {
         (
             work.left + ((work.right - work.left) - width) / 2,
             work.top + ((work.bottom - work.top) - height) / 2,
@@ -177,8 +316,18 @@ fn show_toast_positioned(
         return;
     };
 
-    let radius = (11.0 * scale).round() as i32;
+    let radius = (10.0 * scale).round() as i32;
     apply_rounded_window_region(hwnd, width, height, radius);
+    // 参考图的通知没有 DWM 灰色描边，这里统一关掉，边框由卡片自绘。
+    unsafe {
+        let none = windows::Win32::Graphics::Dwm::DWMWA_COLOR_NONE;
+        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWA_BORDER_COLOR,
+            &none as *const _ as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
 
     let state = ToastState {
         hwnd,
@@ -187,12 +336,14 @@ fn show_toast_positioned(
         scale,
         title,
         subtitle,
+        tone,
         action,
         fonts: FontSet::new(scale),
         bgra: vec![0u8; (width as usize) * (height as usize) * 4],
         hovered: false,
         close_hovered: false,
         tracking: false,
+        dark,
     };
     ACTIVE_TOAST.with(|slot| *slot.borrow_mut() = Some(state));
 
@@ -200,6 +351,19 @@ fn show_toast_positioned(
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = InvalidateRect(hwnd, None, false);
         SetTimer(hwnd, TIMER_DISMISS, dismiss_ms, None);
+    }
+}
+
+fn work_area_for_window(hwnd: HWND) -> RECT {
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        info.rcWork
+    } else {
+        primary_work_area()
     }
 }
 
@@ -236,88 +400,129 @@ fn render_toast(st: &mut ToastState, hdc: HDC) {
     let w = st.width;
     let h = st.height;
     let s = st.scale;
-    let radius = 11.0 * s;
+    let colors = toast_colors(st.dark);
+    let radius = 10.0 * s;
     let full = PhysicalRect::new(0, 0, w as u32, h as u32);
     let clickable = st.action.is_clickable();
     let action_hovered = st.hovered && !st.close_hovered && clickable;
     let border_color = if action_hovered {
         ACCENT
     } else {
-        TOOLBAR_BORDER
+        colors.border
     };
-    let close_rect = close_button_rect(w, s);
+    let close_rect = close_button_rect(w, h, s);
 
     {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
-        surface.fill_rect(0, 0, w, h, WHITE);
-        surface.fill_rounded_rect(full, radius, TOOLBAR_BG);
-        surface.stroke_rounded_rect(full, radius, (1.2 * s).max(1.0), border_color);
+        surface.fill_rect(0, 0, w, h, colors.bg);
+        surface.fill_rounded_rect(full, radius, colors.bg);
+        surface.stroke_rounded_rect(full, radius, (1.0 * s).max(1.0), border_color);
 
-        let badge_d = 32.0 * s;
-        let bx = 14.0 * s + badge_d * 0.5;
+        // 20dp 状态徽标，与参考图的紧凑气泡一致。
+        let badge_d = 20.0 * s;
+        let bx = 16.0 * s + badge_d * 0.5;
         let by = h as f32 * 0.5;
         match st.action {
             ToastAction::PostMessage { .. } => {
-                // 新版本提醒：浅蓝底圆 + 向上升级箭头 + 右上小红点
                 surface.fill_circle(
                     bx,
                     by,
                     badge_d * 0.5,
-                    pureshot_core::Rgba::new(0xE8, 0xF3, 0xFF, 0xFF),
+                    pureshot_core::Rgba::new(0x25, 0x89, 0xFF, 0x30),
                 );
-                let aw = 1.8 * s;
-                let top_y = by - 6.0 * s;
-                let bot_y = by + 6.0 * s;
+                let aw = 1.4 * s;
+                let top_y = by - 4.2 * s;
+                let bot_y = by + 4.2 * s;
                 surface.draw_line_aa(bx, bot_y, bx, top_y, aw, ACCENT);
-                surface.draw_line_aa(bx, top_y, bx - 4.8 * s, top_y + 4.8 * s, aw, ACCENT);
-                surface.draw_line_aa(bx, top_y, bx + 4.8 * s, top_y + 4.8 * s, aw, ACCENT);
+                surface.draw_line_aa(bx, top_y, bx - 3.2 * s, top_y + 3.2 * s, aw, ACCENT);
+                surface.draw_line_aa(bx, top_y, bx + 3.2 * s, top_y + 3.2 * s, aw, ACCENT);
                 surface.fill_circle(
                     bx + badge_d * 0.34,
                     by - badge_d * 0.34,
-                    4.2 * s,
+                    2.8 * s,
                     pureshot_core::Rgba::new(0xEF, 0x44, 0x44, 0xFF),
                 );
             }
             _ => {
-                surface.fill_circle(bx, by, badge_d * 0.5, SUCCESS_SOFT);
-                draw_checkmark_icon(&mut surface, bx, by, 14.0 * s, SUCCESS_GREEN);
+                let badge_color = match st.tone {
+                    ToastTone::Success => SUCCESS_GREEN,
+                    ToastTone::Info => ACCENT,
+                    ToastTone::Error => DANGER,
+                };
+                surface.fill_circle(bx, by, badge_d * 0.5, badge_color);
+                match st.tone {
+                    ToastTone::Success => {
+                        draw_checkmark_icon(&mut surface, bx, by, 9.5 * s, WHITE);
+                    }
+                    ToastTone::Error => {
+                        draw_toolbar_icon_sized(
+                            &mut surface,
+                            ToolbarAction::Cancel,
+                            bx,
+                            by,
+                            9.0 * s,
+                            WHITE,
+                        );
+                    }
+                    ToastTone::Info => {
+                        surface.fill_circle(bx, by - 3.0 * s, 1.2 * s, WHITE);
+                        surface.fill_rounded_rect(
+                            PhysicalRect::new(
+                                (bx - 0.8 * s).round() as i32,
+                                (by - 0.4 * s).round() as i32,
+                                (1.6 * s).round().max(1.0) as u32,
+                                (4.0 * s).round().max(1.0) as u32,
+                            ),
+                            0.8 * s,
+                            WHITE,
+                        );
+                    }
+                }
             }
         }
 
-        if st.close_hovered {
-            surface.fill_rounded_rect(close_rect, 6.0 * s, TOOLBAR_HOVER);
-        }
         let close_cx = close_rect.x as f32 + close_rect.width as f32 * 0.5;
         let close_cy = close_rect.y as f32 + close_rect.height as f32 * 0.5;
-        let close_fg = if st.close_hovered {
-            TOOLBAR_ICON
+        let close_r = close_rect.width as f32 * 0.5;
+        let (close_bg, close_border, close_fg) = if st.close_hovered {
+            (ACCENT, ACCENT, WHITE)
         } else {
-            TEXT_HINT
+            (colors.close_bg, colors.close_border, colors.close_fg)
         };
+        surface.fill_circle(close_cx, close_cy, close_r, close_bg);
+        surface.stroke_circle(
+            close_cx,
+            close_cy,
+            (close_r - 0.5 * s).max(1.0),
+            (1.0 * s).max(1.0),
+            close_border,
+        );
         draw_toolbar_icon_sized(
             &mut surface,
             ToolbarAction::Cancel,
             close_cx,
             close_cy,
-            13.5 * s,
+            10.0 * s,
             close_fg,
         );
     }
 
-    let text_x = (56.0 * s).round() as i32;
-    let title_w = (close_rect.x - text_x - (6.0 * s).round() as i32).max(40);
-    let sub_w = (w - text_x - (14.0 * s).round() as i32).max(40);
+    let text_x = (46.0 * s).round() as i32;
+    // 关闭按钮垂直居中，两行文字都必须在它左侧收尾，避免副标题压到按钮上。
+    let text_w = (close_rect.x - text_x - (8.0 * s).round() as i32).max(40);
+    let title_w = text_w;
+    let sub_w = text_w;
     let has_subtitle = !st.subtitle.is_empty();
+    let title_h = (20.0 * s).round() as i32;
     let title_y = if has_subtitle {
-        (11.0 * s).round() as i32
+        (7.0 * s).round() as i32
     } else {
-        ((h as f32 - 22.0 * s) * 0.5).round() as i32
+        ((h - title_h) / 2).max(0)
     };
-    let title_h = (22.0 * s).round() as i32;
-    let sub_y = (35.0 * s).round() as i32;
-    let sub_h = (20.0 * s).round() as i32;
+    let sub_y = (27.0 * s).round() as i32;
+    let sub_h = (17.0 * s).round() as i32;
 
-    let sub_color = if action_hovered { ACCENT } else { TEXT_MUTED };
+    let sub_color = if action_hovered { ACCENT } else { colors.muted };
 
     let mut texts = vec![TextRun {
         x: text_x,
@@ -325,9 +530,9 @@ fn render_toast(st: &mut ToastState, hdc: HDC) {
         width: title_w,
         height: title_h,
         text: st.title.clone(),
-        style: TextStyle::UiBodySemibold,
+        style: TextStyle::UiLabel,
         align: TextAlign::LeftEllipsis,
-        color: TOOLBAR_ICON,
+        color: colors.text,
     }];
     if has_subtitle {
         texts.push(TextRun {
@@ -371,7 +576,7 @@ unsafe extern "system" fn toast_wnd_proc(
                         track_mouse_leave(hwnd);
                         st.tracking = true;
                     }
-                    let over_close = close_button_rect(st.width, st.scale).contains(pt);
+                    let over_close = close_button_rect(st.width, st.height, st.scale).contains(pt);
                     let mut dirty = false;
                     if !st.hovered {
                         st.hovered = true;
@@ -423,7 +628,7 @@ unsafe extern "system" fn toast_wnd_proc(
             let hit_close = ACTIVE_TOAST.with(|slot| {
                 slot.borrow()
                     .as_ref()
-                    .is_some_and(|st| close_button_rect(st.width, st.scale).contains(pt))
+                    .is_some_and(|st| close_button_rect(st.width, st.height, st.scale).contains(pt))
             });
             if hit_close {
                 close_toast();
@@ -459,20 +664,7 @@ unsafe extern "system" fn toast_wnd_proc(
 }
 
 const PILL_CLASS: windows::core::PCWSTR = w!("PureShot.PillToastWindow");
-const PILL_TIMER: usize = 1;
-const PILL_MS: u32 = 2000;
-const COPY_FEEDBACK_MS: u32 = 1000;
 static REGISTER_PILL: Once = Once::new();
-
-#[derive(Clone, Copy)]
-enum PillKind {
-    Text,
-    Copied(Instant),
-    CaptureDelay {
-        deadline: Instant,
-        duration: Duration,
-    },
-}
 
 struct PillState {
     hwnd: HWND,
@@ -482,23 +674,18 @@ struct PillState {
     text: String,
     fonts: FontSet,
     bgra: Vec<u8>,
-    kind: PillKind,
+    deadline: Instant,
+    duration: Duration,
 }
 
 thread_local! {
-    static ACTIVE_PILL: RefCell<Option<PillState>> = const { RefCell::new(None) };
     static CAPTURE_DELAY_PILL: RefCell<Option<PillState>> = const { RefCell::new(None) };
-}
-
-fn close_pill() {
-    close_pill_in(&ACTIVE_PILL);
 }
 
 fn close_pill_in(slot: &'static std::thread::LocalKey<RefCell<Option<PillState>>>) -> bool {
     let old = slot.with(|slot| slot.borrow_mut().take());
     if let Some(st) = old {
         unsafe {
-            let _ = KillTimer(st.hwnd, PILL_TIMER);
             let _ = DestroyWindow(st.hwnd);
         }
         true
@@ -507,65 +694,9 @@ fn close_pill_in(slot: &'static std::thread::LocalKey<RefCell<Option<PillState>>
     }
 }
 
-/// 在屏幕正中弹出单行紧凑胶囊提示：宽度随文字自适应，深色底白字，
-/// 无图标、无关闭按钮，2 秒自动消失。
-pub fn show_pill_toast(text: String) {
-    show_pill_toast_ms(text, PILL_MS);
-}
-
-/// 同 [`show_pill_toast`]，但可指定停留时长（毫秒）。
-/// 用于「正在保存…」这类要等后台完成后才替换的进度提示。
-pub fn show_pill_toast_ms(text: String, ms: u32) {
-    show_pill(text, ms, PillKind::Text);
-}
-
-/// 截图成功后显示短暂的勾选动画，并让鼠标继续操作底下的窗口。
-pub fn show_capture_copied() {
-    show_pill(
-        "已复制到剪贴板".into(),
-        COPY_FEEDBACK_MS,
-        PillKind::Copied(Instant::now()),
-    );
-}
-
-/// 在鼠标所在屏幕的中上方显示延迟截图进度。
+/// 在鼠标所在屏幕上方显示延迟截图倒计时；这是截图流程内的进度提示，不是通用通知。
 pub fn show_capture_delay(deadline: Instant, duration: Duration) {
-    show_pill(
-        "延迟截图".into(),
-        0,
-        PillKind::CaptureDelay { deadline, duration },
-    );
-}
-
-pub fn refresh_capture_delay() {
-    let hwnd = CAPTURE_DELAY_PILL.with(|slot| slot.borrow().as_ref().map(|st| st.hwnd));
-    if let Some(hwnd) = hwnd {
-        unsafe {
-            let _ = InvalidateRect(hwnd, None, false);
-        }
-    }
-}
-
-pub fn hide_capture_feedback() -> bool {
-    let closed_delay = close_pill_in(&CAPTURE_DELAY_PILL);
-    let copied = ACTIVE_PILL.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .is_some_and(|st| matches!(st.kind, PillKind::Copied(_)))
-    });
-    (copied && close_pill_in(&ACTIVE_PILL)) || closed_delay
-}
-
-fn show_pill(text: String, ms: u32, kind: PillKind) {
-    let countdown = matches!(kind, PillKind::CaptureDelay { .. });
-    let copied = matches!(kind, PillKind::Copied(_));
-    let capture_feedback = copied || countdown;
-    let slot = if countdown {
-        &CAPTURE_DELAY_PILL
-    } else {
-        &ACTIVE_PILL
-    };
-    close_pill_in(slot);
+    close_pill_in(&CAPTURE_DELAY_PILL);
     let Ok(hinstance) = (unsafe { GetModuleHandleW(None) }) else {
         return;
     };
@@ -582,30 +713,13 @@ fn show_pill(text: String, ms: u32, kind: PillKind) {
         }
     });
 
-    let (work, scale) = if capture_feedback {
-        capture_feedback_area()
-    } else {
-        (primary_work_area(), window_scale_factor(HWND::default()))
-    };
-    let padding = if copied { 56.0 } else { 44.0 };
-    let width_dp = if countdown {
-        224.0
-    } else {
-        text.chars().count() as f32 * 16.0 + padding
-    };
-    let height_dp = if countdown { 54.0 } else { 40.0 };
-    let width = (width_dp * scale).round() as i32;
-    let height = (height_dp * scale).round() as i32;
+    let (work, scale) = capture_feedback_area();
+    let width = (224.0 * scale).round() as i32;
+    let height = (54.0 * scale).round() as i32;
     let x = work.left + (work.right - work.left - width) / 2;
-    let y = if capture_feedback {
-        work.top + (44.0 * scale).round() as i32
-    } else {
-        work.top + (work.bottom - work.top - height) / 2
-    };
-    let mut styles = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-    if capture_feedback {
-        styles |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
-    }
+    let y = work.top + (44.0 * scale).round() as i32;
+    let styles =
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
 
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(
@@ -633,28 +747,30 @@ fn show_pill(text: String, ms: u32, kind: PillKind) {
         width,
         height,
         scale,
-        text,
+        text: "延迟截图".into(),
         fonts: FontSet::new(scale),
         bgra: vec![0u8; (width as usize) * (height as usize) * 4],
-        kind,
+        deadline,
+        duration,
     };
-    slot.with(|slot| *slot.borrow_mut() = Some(state));
+    CAPTURE_DELAY_PILL.with(|slot| *slot.borrow_mut() = Some(state));
     unsafe {
-        if capture_feedback {
-            let _ = SetLayeredWindowAttributes(
-                hwnd,
-                COLORREF(0),
-                if copied { 80 } else { 255 },
-                LWA_ALPHA,
-            );
-        }
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = InvalidateRect(hwnd, None, false);
-        let interval = if copied { 16 } else { ms.max(200) };
-        if !countdown && SetTimer(hwnd, PILL_TIMER, interval, None) == 0 {
-            close_pill_in(slot);
+    }
+}
+
+pub fn refresh_capture_delay() {
+    let hwnd = CAPTURE_DELAY_PILL.with(|slot| slot.borrow().as_ref().map(|st| st.hwnd));
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
         }
     }
+}
+
+pub fn hide_capture_feedback() -> bool {
+    close_pill_in(&CAPTURE_DELAY_PILL)
 }
 
 fn capture_feedback_area() -> (RECT, f32) {
@@ -684,9 +800,9 @@ fn capture_feedback_area() -> (RECT, f32) {
     (primary_work_area(), window_scale_factor(HWND::default()))
 }
 
-/// 立即关闭胶囊提示（如保存完成、结果窗即将弹出时）。
+/// 立即关闭截图倒计时提示。
 pub fn hide_pill() {
-    close_pill();
+    close_pill_in(&CAPTURE_DELAY_PILL);
 }
 
 fn render_pill(st: &mut PillState, hdc: HDC) {
@@ -696,7 +812,6 @@ fn render_pill(st: &mut PillState, hdc: HDC) {
     if st.bgra.len() < (w as usize) * (h as usize) * 4 {
         st.bgra = vec![0u8; (w as usize) * (h as usize) * 4];
     }
-    let copied = matches!(st.kind, PillKind::Copied(_));
     let mut texts = Vec::with_capacity(2);
     let label_h = (21.0 * s).round() as i32;
     let inset = (16.0 * s).round() as i32;
@@ -705,72 +820,48 @@ fn render_pill(st: &mut PillState, hdc: HDC) {
         let card = PhysicalRect::new(0, 0, w as u32, h as u32);
         surface.fill_rect(0, 0, w, h, FEEDBACK_BG);
         surface.stroke_rounded_rect(card, 12.0 * s, s, CONTROL_BORDER);
-        if copied {
-            surface.fill_circle(24.0 * s, h as f32 / 2.0, 10.0 * s, SUCCESS_SOFT);
-            draw_checkmark_icon(
-                &mut surface,
-                24.0 * s,
-                h as f32 / 2.0,
-                16.0 * s,
-                SUCCESS_TEXT,
-            );
-        }
-        if let PillKind::CaptureDelay { deadline, duration } = st.kind {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let fraction = (remaining.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
-            let bar_y = (35.0 * s).round() as i32;
-            let bar_h = (4.0 * s).round().max(1.0) as u32;
-            let bar_w = (w - inset * 2) as u32;
-            let radius = bar_h as f32 / 2.0;
+        let remaining = st.deadline.saturating_duration_since(Instant::now());
+        let fraction = (remaining.as_secs_f32() / st.duration.as_secs_f32()).clamp(0.0, 1.0);
+        let bar_y = (35.0 * s).round() as i32;
+        let bar_h = (4.0 * s).round().max(1.0) as u32;
+        let bar_w = (w - inset * 2) as u32;
+        let radius = bar_h as f32 / 2.0;
+        surface.fill_rounded_rect(
+            PhysicalRect::new(inset, bar_y, bar_w, bar_h),
+            radius,
+            crate::theme::TOOLBAR_ACTIVE,
+        );
+        let filled = (bar_w as f32 * fraction).round() as u32;
+        if filled > 0 {
             surface.fill_rounded_rect(
-                PhysicalRect::new(inset, bar_y, bar_w, bar_h),
+                PhysicalRect::new(inset, bar_y, filled, bar_h),
                 radius,
-                crate::theme::TOOLBAR_ACTIVE,
+                ACCENT,
             );
-            let filled = (bar_w as f32 * fraction).round() as u32;
-            if filled > 0 {
-                surface.fill_rounded_rect(
-                    PhysicalRect::new(inset, bar_y, filled, bar_h),
-                    radius,
-                    ACCENT,
-                );
-            }
-            let seconds_w = (42.0 * s).round() as i32;
-            let seconds_x = w - inset - seconds_w;
-            let label_y = (7.0 * s).round() as i32;
-            texts.push(TextRun {
-                x: inset,
-                y: label_y,
-                width: seconds_x - inset,
-                height: label_h,
-                text: st.text.clone(),
-                style: TextStyle::UiBodySemibold,
-                align: TextAlign::Left,
-                color: WHITE,
-            });
-            texts.push(TextRun {
-                x: seconds_x,
-                y: label_y,
-                width: seconds_w,
-                height: label_h,
-                text: format!("{} 秒", remaining.as_secs_f32().ceil() as u32),
-                style: TextStyle::UiBodySemibold,
-                align: TextAlign::Center,
-                color: ACCENT_ON_DARK,
-            });
-        } else {
-            let text_inset = if copied { (40.0 * s).round() as i32 } else { 0 };
-            texts.push(TextRun {
-                x: text_inset,
-                y: (h - label_h) / 2,
-                width: w - text_inset,
-                height: label_h,
-                text: st.text.clone(),
-                style: TextStyle::UiBodySemibold,
-                align: TextAlign::Center,
-                color: WHITE,
-            });
         }
+        let seconds_w = (42.0 * s).round() as i32;
+        let seconds_x = w - inset - seconds_w;
+        let label_y = (7.0 * s).round() as i32;
+        texts.push(TextRun {
+            x: inset,
+            y: label_y,
+            width: seconds_x - inset,
+            height: label_h,
+            text: st.text.clone(),
+            style: TextStyle::UiBodySemibold,
+            align: TextAlign::Left,
+            color: WHITE,
+        });
+        texts.push(TextRun {
+            x: seconds_x,
+            y: label_y,
+            width: seconds_w,
+            height: label_h,
+            text: format!("{} 秒", remaining.as_secs_f32().ceil() as u32),
+            style: TextStyle::UiBodySemibold,
+            align: TextAlign::Center,
+            color: ACCENT_ON_DARK,
+        });
     }
     blit_surface_with_texts(hdc, w, h, &st.bgra, &st.fonts, &texts);
 }
@@ -782,59 +873,17 @@ unsafe extern "system" fn pill_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_NCHITTEST
-            if [&ACTIVE_PILL, &CAPTURE_DELAY_PILL].into_iter().any(|slot| {
-                slot.with(|slot| {
-                    slot.borrow()
-                        .as_ref()
-                        .is_some_and(|st| st.hwnd == hwnd && !matches!(st.kind, PillKind::Text))
-                })
-            }) =>
-        {
-            LRESULT(HTTRANSPARENT as isize)
-        }
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            for slot in [&ACTIVE_PILL, &CAPTURE_DELAY_PILL] {
-                slot.with(|slot| {
-                    if let Some(st) = slot.borrow_mut().as_mut().filter(|st| st.hwnd == hwnd) {
-                        render_pill(st, hdc);
-                    }
-                });
-            }
-            let _ = EndPaint(hwnd, &ps);
-            LRESULT(0)
-        }
-        WM_TIMER if wparam.0 == PILL_TIMER => {
-            let elapsed = ACTIVE_PILL.with(|slot| {
-                slot.borrow()
-                    .as_ref()
-                    .filter(|st| st.hwnd == hwnd)
-                    .map(|st| match st.kind {
-                        PillKind::Copied(start) => Some(start.elapsed()),
-                        _ => None,
-                    })
-            });
-            match elapsed {
-                Some(Some(elapsed))
-                    if elapsed < Duration::from_millis(u64::from(COPY_FEEDBACK_MS)) =>
-                {
-                    let ms = elapsed.as_secs_f32() * 1_000.0;
-                    let opacity = (ms / 120.0)
-                        .min((COPY_FEEDBACK_MS as f32 - ms) / 220.0)
-                        .clamp(0.0, 1.0);
-                    let _ = SetLayeredWindowAttributes(
-                        hwnd,
-                        COLORREF(0),
-                        (opacity * 255.0) as u8,
-                        LWA_ALPHA,
-                    );
+            CAPTURE_DELAY_PILL.with(|slot| {
+                if let Some(st) = slot.borrow_mut().as_mut().filter(|st| st.hwnd == hwnd) {
+                    render_pill(st, hdc);
                 }
-                Some(_) => close_pill(),
-                None => {}
-            }
+            });
+            let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_DESTROY => LRESULT(0),
@@ -848,20 +897,64 @@ mod tests {
     use pureshot_core::Rgba;
 
     #[test]
-    fn close_button_fits_top_right_without_overlapping_subtitle() {
+    fn compact_toast_size_follows_text_and_clamps() {
         for scale in [1.0f32, 1.5, 2.0] {
-            let w = (340.0 * scale).round() as i32;
-            let h = (68.0 * scale).round() as i32;
-            let rc = close_button_rect(w, scale);
-            assert!(rc.x > 0 && rc.right() < w);
-            assert!(rc.y > 0 && rc.bottom() < h);
-            let sub_y = (35.0 * scale).round() as i32;
+            let (w_short, h_short) = toast_size(scale, "已保存", "");
+            assert_eq!(w_short, (220.0 * scale).round() as i32, "短文本用最小宽度");
+            assert_eq!(h_short, (44.0 * scale).round() as i32);
+            let (_, h_two) = toast_size(scale, "标题", "副标题");
+            assert_eq!(h_two, (56.0 * scale).round() as i32);
+            let long = "很长".repeat(80);
+            let (w_long, _) = toast_size(scale, &long, "");
+            assert_eq!(w_long, (420.0 * scale).round() as i32, "长文本封顶 420dp");
+        }
+    }
+
+    #[test]
+    fn toast_text_meets_contrast_in_both_themes() {
+        fn channel(v: u8) -> f32 {
+            let c = v as f32 / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn luminance(c: Rgba) -> f32 {
+            0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+        }
+        fn contrast(a: Rgba, b: Rgba) -> f32 {
+            let (la, lb) = (luminance(a), luminance(b));
+            let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+        for dark in [false, true] {
+            let c = toast_colors(dark);
             assert!(
-                rc.bottom() <= sub_y,
-                "close button bottom {} overlaps subtitle y {}",
-                rc.bottom(),
-                sub_y
+                contrast(c.text, c.bg) >= 4.5,
+                "dark={dark} 正文对比度不足: {}",
+                contrast(c.text, c.bg)
             );
+            assert!(
+                contrast(c.muted, c.bg) >= 3.0,
+                "dark={dark} 副标题对比度不足: {}",
+                contrast(c.muted, c.bg)
+            );
+        }
+    }
+
+    #[test]
+    fn close_button_stays_inside_compact_toast_and_clear_of_text() {
+        for scale in [1.0f32, 1.5, 2.0] {
+            let w = (220.0 * scale).round() as i32;
+            for h_dp in [44.0f32, 56.0] {
+                let h = (h_dp * scale).round() as i32;
+                let rc = close_button_rect(w, h, scale);
+                assert!(rc.x > 0 && rc.right() < w, "{scale}x{h_dp}: {rc:?}");
+                assert!(rc.y > 0 && rc.bottom() < h, "{scale}x{h_dp}: {rc:?}");
+                // 文本可用宽度必须为正，且关闭按钮不侵入左侧图标与文字区。
+                assert!(rc.x > (46.0 * scale) as i32);
+            }
         }
     }
 

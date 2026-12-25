@@ -8,8 +8,9 @@
 
 | 顺序 | 文档 | 读完应该能回答 |
 | --- | --- | --- |
-| 1 | [build-and-verify.md](build-and-verify.md) | 当前 Windows 怎么构建、提交前要过哪些门禁？macOS 阶段 2 计划、CI 产物、签名/公证与真机证据分别处于什么状态？ |
+| 1 | [build-and-verify.md](build-and-verify.md) | 当前 Windows 怎么构建、提交前要过哪些门禁？macOS CI 实际跑过什么、产物与签名/公证/真机证据分别处于什么状态？ |
 | 2 | [runtime-behaviors.md](runtime-behaviors.md) | 当前 Windows 启动做了什么？空闲回收怎么触发？OCR/录屏/长截图/更新器怎么跑？哪些目标变化尚未实施？ |
+| 3 | [macos-mvp-test.md](macos-mvp-test.md) | macOS 实验版怎么构建、打包、授权与验收？每项验收的期望结果是什么？ |
 
 ## 什么该写进来
 

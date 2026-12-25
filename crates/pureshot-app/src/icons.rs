@@ -849,6 +849,129 @@ pub(crate) fn draw_chevron_icon(
     });
 }
 
+/// 设置中心：恢复默认 / 重置（开口朝上的圆弧箭头）。
+pub(crate) fn draw_reset_icon(
+    surface: &mut Surface<'_>,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    color: Rgba,
+) {
+    let box_px = ui_icon_box_px(scale);
+    let hs = stroke_half(box_px, SW);
+    rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+        // 顺时针近一整圈圆弧（右上方留缺口），终点接一个 90° 箭头，风格对齐 lucide rotate-cw。
+        let c = Vec2::new(12.0, 12.0);
+        let r = 7.4;
+        let start = 0.55f32;
+        let end = -0.85f32;
+        let sweep = 2.0 * PI - (start - end);
+        let arc = sd_arc(p, c, r, start, sweep);
+        let (se, ce) = end.sin_cos();
+        let tip = Vec2::new(c.x + r * ce, c.y + r * se);
+        // 顺时针方向的切线 (-sin, cos)；箭头两翼由反向切线旋转 ±45° 得到。
+        let tx = -se;
+        let ty = ce;
+        let u = -tx;
+        let v = -ty;
+        let k = FRAC_1_SQRT_2;
+        let wing = 3.6f32;
+        let w1 = Vec2::new(tip.x + (u - v) * k * wing, tip.y + (u + v) * k * wing);
+        let w2 = Vec2::new(tip.x + (u + v) * k * wing, tip.y + (-u + v) * k * wing);
+        let head = sd_segment(p, tip, w1).min(sd_segment(p, tip, w2));
+        arc.min(head) - hs
+    });
+}
+
+/// 设置中心：说明问号（细圆环 + 标准「?」字形，小尺寸下保持清晰）。
+pub(crate) fn draw_help_icon(surface: &mut Surface<'_>, cx: f32, cy: f32, scale: f32, color: Rgba) {
+    let box_px = (16.0 * scale).round().max(11.0);
+    let hs = stroke_half(box_px, SW * 0.78);
+    let glyph = stroke_half(box_px, SW);
+    rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+        // 外环：半径 8.6 的细描边圆。
+        let ring = sd_circle(p, Vec2::new(12.0, 12.0), 8.6).abs() - hs;
+        // 问号上钩：以 (12, 10.0) 为圆心、半径 3.2 的上半圆。
+        let hook = (sd_circle(p, Vec2::new(12.0, 10.0), 3.2) - glyph).max(p.y - 10.0);
+        // 竖笔：从钩子右端斜向下收口到 (12, 14.2)。
+        let stem = sd_segment(p, Vec2::new(15.2, 10.0), Vec2::new(12.0, 14.2)) - glyph;
+        // 句点。
+        let dot = sd_circle(p, Vec2::new(12.0, 17.4), 1.35);
+        ring.min(hook).min(stem).min(dot)
+    });
+}
+
+/// 设置中心：侧边栏收起 / 展开双箭头（`collapse = true` 指向左）。
+pub(crate) fn draw_sidebar_toggle_icon(
+    surface: &mut Surface<'_>,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    collapse: bool,
+    color: Rgba,
+) {
+    let box_px = (14.0 * scale).round().max(9.0);
+    let hs = stroke_half(box_px, SW * 0.95);
+    rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+        let p = if collapse {
+            p
+        } else {
+            Vec2::new(24.0 - p.x, p.y)
+        };
+        let d1 = sd_segment(p, Vec2::new(11.4, 5.8), Vec2::new(5.8, 12.0));
+        let d2 = sd_segment(p, Vec2::new(5.8, 12.0), Vec2::new(11.4, 18.2));
+        let d3 = sd_segment(p, Vec2::new(18.0, 5.8), Vec2::new(12.4, 12.0));
+        let d4 = sd_segment(p, Vec2::new(12.4, 12.0), Vec2::new(18.0, 18.2));
+        d1.min(d2).min(d3).min(d4) - hs
+    });
+}
+
+/// 无边框设置窗口顶部栏的窗口按钮图标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowControlIcon {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+/// 绘制窗口按钮图标（1dp 细线风格，与 Windows 11 原生标题栏按钮体量一致）。
+pub(crate) fn draw_window_control_icon(
+    surface: &mut Surface<'_>,
+    kind: WindowControlIcon,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    color: Rgba,
+) {
+    let box_px = (12.0 * scale).round().max(8.0);
+    let hs = stroke_half(box_px, 1.05);
+    rasterize_sdf(surface, cx, cy, box_px, color, |p| match kind {
+        WindowControlIcon::Minimize => {
+            sd_segment(p, Vec2::new(5.6, 12.0), Vec2::new(18.4, 12.0)) - hs
+        }
+        WindowControlIcon::Maximize => {
+            let dx = (p.x - 12.0).abs() - 6.2;
+            let dy = (p.y - 12.0).abs() - 6.2;
+            dx.max(dy).abs() - hs
+        }
+        WindowControlIcon::Restore => {
+            // 右上后层只保留上边与右边，左下前层完整描边，避免与后层重叠成「田」。
+            let top = sd_segment(p, Vec2::new(8.4, 4.8), Vec2::new(19.0, 4.8));
+            let right = sd_segment(p, Vec2::new(19.0, 4.8), Vec2::new(19.0, 15.4));
+            let dx = (p.x - 9.4).abs() - 5.0;
+            let dy = (p.y - 14.6).abs() - 5.0;
+            let front = dx.max(dy).abs();
+            top.min(right).min(front) - hs
+        }
+        WindowControlIcon::Close => {
+            let d1 = sd_segment(p, Vec2::new(6.4, 6.4), Vec2::new(17.6, 17.6));
+            let d2 = sd_segment(p, Vec2::new(17.6, 6.4), Vec2::new(6.4, 17.6));
+            d1.min(d2) - hs
+        }
+    });
+}
+
 /// 长截图工具栏：纵向双箭头尺寸指示图标。
 pub(crate) fn draw_vertical_resize_icon(
     surface: &mut Surface<'_>,

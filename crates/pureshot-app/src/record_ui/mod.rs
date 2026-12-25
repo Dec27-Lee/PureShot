@@ -1092,7 +1092,11 @@ fn handle_bar_click(hwnd: HWND, pt: pureshot_core::PhysicalPoint) {
             if let Some(worker) = stopping_worker {
                 // 立刻关闭录屏框与工具栏，后台线程无阻塞封装落盘并通过 WM_RECORD_FINISHED 弹完成卡片。
                 close_active_record();
-                crate::toast::show_pill_toast_ms("正在保存…".into(), 15_000);
+                crate::toast::show_message_ms(
+                    "正在保存…".into(),
+                    crate::toast::ToastTone::Info,
+                    15_000,
+                );
                 worker.stop_and_save();
             }
         }

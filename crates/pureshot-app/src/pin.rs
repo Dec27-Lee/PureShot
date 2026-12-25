@@ -811,7 +811,7 @@ fn scan_pin_qr(state: &PinState) {
     let results =
         pureshot_ocr::decode_qr_bgra(&state.frame.bgra, state.frame.width(), state.frame.height());
     if results.is_empty() {
-        crate::toast::show_pill_toast("未检测到二维码".into());
+        crate::toast::show_message("未检测到二维码".into(), crate::toast::ToastTone::Info);
         return;
     }
     let copied = if results.len() == 1 {
@@ -825,7 +825,7 @@ fn scan_pin_qr(state: &PinState) {
     };
     if let Err(err) = write_text_to_clipboard(&copied) {
         error!("failed to copy pin QR text: {err}");
-        crate::toast::show_pill_toast("复制二维码内容失败".into());
+        crate::toast::show_message("复制二维码内容失败".into(), crate::toast::ToastTone::Error);
         return;
     }
     let preview: String = copied

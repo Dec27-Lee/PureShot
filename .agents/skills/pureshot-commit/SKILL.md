@@ -10,6 +10,10 @@ description: >-
 
 生成或审核 PureShot 仓库的 Git Commit 信息时，按本规范执行，统一采用 **Conventional Commits 英文类型前缀 + 中文简明摘要**，确保提交历史清晰且便于自动生成版本更新日志。
 
+> **适用范围**：main / dev 与功能分支的常规提交。`temp/pureshot-dev-20261221` 交接分支使用汇总式提交
+> （如 `同步 PureShot 开发进展（临时分支）`），正文分条列出本次同步的能力与修复，不套用类型前缀；
+> 两类格式不得混用。提交前仍需按仓库 `CLAUDE.md` 追加同版本号 `CHANGELOG.md` 条目。
+
 ## 1. 提交信息格式
 
 使用半角冒号加空格 `:` 分隔类型与摘要：
@@ -35,7 +39,7 @@ description: >-
 | `test` | 新增或修复单元测试 |
 | `ci` | GitHub Actions 与发布流水线变更 |
 | `build` | Cargo 依赖、编译选项、打包脚本调整 |
-| `chore` | 杂项维护、发版升版本号（如 `chore(release): 发布 v0.3.1`） |
+| `chore` | 杂项维护、发版升版本号（如 `chore(release): 发布 vX.Y.Z`） |
 
 > 禁止使用中文类型前缀（如 `新增：`、`修复：`、`优化：`、`发布：`）。体验类改进按实际性质归入 `feat`、`fix`、`perf` 或 `refactor`。
 
@@ -64,9 +68,9 @@ fix(updater): 启用系统自动代理并绕过 GitHub API 403 限流
 
 ### 带正文的多要点提交
 ```text
-feat(updater): 支持更新源切换与应用内一键热更新
+feat(updater): 支持应用内一键热更新
 
-- 设置页新增更新源选项，并持久化至 config.toml
+- 设置页新增检查频率选项，并持久化至 config.toml
 - 内置零依赖 SHA-256 校验，下载安装包并校验通过后原子替换重启
 - CI 发版自动生成并上传 pureshot.exe.sha256
 ```

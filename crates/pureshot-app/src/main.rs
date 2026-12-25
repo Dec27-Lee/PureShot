@@ -23,6 +23,7 @@ mod text;
 mod toast;
 mod translate_layout;
 mod translate_ui;
+mod ui_theme;
 mod update_schedule;
 mod updater;
 
@@ -624,7 +625,11 @@ impl AppController {
                 match write_image_to_clipboard(&cropped) {
                     Ok(()) => {
                         if quick_copy {
-                            toast::show_capture_copied();
+                            toast::show_message_ms(
+                                "已复制到剪贴板".into(),
+                                toast::ToastTone::Success,
+                                1500,
+                            );
                         }
                         info!(
                             width = cropped.width(),
@@ -636,7 +641,7 @@ impl AppController {
                     Err(err) => {
                         error!("clipboard write failed: {err}");
                         if quick_copy {
-                            toast::show_pill_toast("写入剪贴板失败".into());
+                            toast::show_message("写入剪贴板失败".into(), toast::ToastTone::Error);
                         }
                     }
                 }

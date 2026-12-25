@@ -16,6 +16,8 @@ description: >-
 - 语义化版本 `MAJOR.MINOR.PATCH`；预发布使用 `-rc.N` / `-beta.N` 后缀。
 - 版本号单一事实源在根 `Cargo.toml` 的 `[workspace.package].version`，子 crate 通过 `version.workspace = true` 自动继承；升级后运行一次 `cargo check` 同步刷新 `Cargo.lock`。
 - 标签格式固定为 `vX.Y.Z`，推送后触发 `.github/workflows/ci.yml` 构建并发布 `pureshot.exe`。
+- **从未对外发布过（没有 tag／Release）时，首个对外版本定为 `1.0.0`**，`CHANGELOG.md` 只保留该版本的完整能力清单，不保留开发期中间版本号。
+- 递增幅度：修复只递增补丁位（`1.0.0` → `1.0.1`），新增能力递增次版本位。
 
 ## 2. 收集版本变更
 
@@ -30,11 +32,9 @@ description: >-
 
 统一适用于 `CHANGELOG.md` 与 GitHub Release Notes（完整示例见 [changelog-template.md](./references/changelog-template.md)）：
 
-- 版本标题：`## [vX.Y.Z] - YYYY-MM-DD — <一句版本主题>`
-- 标准分组（仅保留有实际条目的分组）：`### ✨ 新增功能`、`### 🚀 优化与性能`、`### 🐛 问题修复`、`### ⚠️ 升级与兼容提示`、`### 🔧 工程与构建`
-- 末尾附下载与校验：
-  - GitHub Releases：`https://github.com/Dec27-Lee/PureShot/releases/tag/vX.Y.Z`
-  - 产物清单：`pureshot.exe`（Windows x64 单文件便携版）与 `pureshot.exe.sha256`
+- 版本标题只写纯版本号：`## X.Y.Z`，**不写日期、主题、emoji 分组、下载链接或产物清单**。
+- 条目标签只有三种，按此顺序：`［新增］`、`［优化］`、`［修复］`；无条目的类别整类省略。
+- 每条写用户视角的能力与结果，不写类名、函数、测试、构建细节或验证结论。
 
 ## 4. 发版检查清单
 

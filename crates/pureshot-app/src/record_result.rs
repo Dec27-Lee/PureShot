@@ -2223,7 +2223,7 @@ fn handle_click(hwnd: HWND, pt: PhysicalPoint) {
     if let Some(path) = copy {
         if copy_file_to_clipboard(hwnd, &path) {
             close_card();
-            crate::toast::show_pill_toast("已复制到剪贴板".into());
+            crate::toast::show_message("已复制到剪贴板".into(), crate::toast::ToastTone::Success);
         } else {
             ACTIVE_CARD.with(|slot| {
                 let mut slot = slot.borrow_mut();

@@ -49,6 +49,8 @@ pub enum PickerHit {
     FormatMenuItem(PickerColorFormat),
     ColorInput,
     AlphaInput,
+    /// 底部常用色块（索引对应打开时复制的色板槽位）。
+    PaletteSwatch(usize),
     ConfirmBtn,
     CancelBtn,
     PanelBody,
@@ -73,16 +75,33 @@ pub struct ColorPickerLayout {
     pub color_input_rect: PhysicalRect,
     pub alpha_input_rect: PhysicalRect,
     pub input_divider_x: i32,
+    pub swatch_caption_rect: PhysicalRect,
+    pub swatch_rects: [PhysicalRect; PICKER_SWATCH_COUNT],
     pub bottom_divider_y: i32,
     pub confirm_rect: PhysicalRect,
     pub cancel_rect: PhysicalRect,
 }
 
+/// 调色板内展示的常用色数量（与标注快捷色板一致）。
+pub const PICKER_SWATCH_COUNT: usize = 6;
+
+/// 调色板作用目标：主颜色，或标签框底色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PickerTarget {
+    #[default]
+    MainColor,
+    LabelBox,
+}
+
 /// 调色板交互状态机。
 #[derive(Debug, Clone)]
 pub struct ColorPickerState {
+    /// 本次调色对应的目标样式项。
+    pub target: PickerTarget,
     /// 打开时若点击的是 6 个快捷色块之一，则记录其索引，确认时同步更新该色块。
     pub target_swatch: Option<usize>,
+    /// 面板底部展示的常用色（打开时从标注快捷色板复制，点击只取色、不改写色板）。
+    pub swatches: [Rgba; PICKER_SWATCH_COUNT],
     /// 打开前的原始颜色，点击「取消」/「×」/ Esc / 右键时恢复。
     pub original_color: Rgba,
     /// 色相 `[0.0, 360.0)`。
@@ -110,10 +129,12 @@ pub struct ColorPickerState {
 }
 
 impl ColorPickerState {
-    /// 按初始颜色、目标色块与触发锚点创建调色板，并自动将其停靠在显示器边界内。
+    /// 按初始颜色、目标样式项与触发锚点创建调色板，并自动将其停靠在显示器边界内。
     pub fn open(
         initial: Rgba,
+        target: PickerTarget,
         target_swatch: Option<usize>,
+        swatches: [Rgba; PICKER_SWATCH_COUNT],
         anchor_rect: PhysicalRect,
         monitor_bounds: PhysicalRect,
         scale: f32,
@@ -142,7 +163,9 @@ impl ColorPickerState {
 
         let (hue, sat, val) = rgba_to_hsv(initial);
         let mut state = Self {
+            target,
             target_swatch,
+            swatches,
             original_color: initial,
             hue,
             sat,
@@ -588,7 +611,29 @@ impl ColorPickerState {
             );
         }
 
-        let bottom_divider_y = input_group_rect.bottom() + (12.0 * s).round() as i32;
+        let swatch_row_y = input_group_rect.bottom() + (12.0 * s).round() as i32;
+        let swatch_sz = (20.0 * s).round() as i32;
+        let caption_w = (40.0 * s).round() as i32;
+        let swatch_caption_rect = PhysicalRect::new(
+            px + pad_x,
+            swatch_row_y + (swatch_sz - (18.0 * s).round() as i32) / 2,
+            caption_w as u32,
+            (18.0 * s).round() as u32,
+        );
+        let swatch_gap = (10.0 * s).round() as i32;
+        let mut swatch_rects = [PhysicalRect::default(); PICKER_SWATCH_COUNT];
+        for (i, rect) in swatch_rects.iter_mut().enumerate() {
+            *rect = PhysicalRect::new(
+                swatch_caption_rect.right()
+                    + (8.0 * s).round() as i32
+                    + i as i32 * (swatch_sz + swatch_gap),
+                swatch_row_y,
+                swatch_sz as u32,
+                swatch_sz as u32,
+            );
+        }
+
+        let bottom_divider_y = swatch_row_y + swatch_sz + (12.0 * s).round() as i32;
         let btn_y = bottom_divider_y + (11.0 * s).round() as i32;
         let btn_h = (32.0 * s).round() as i32;
         let btn_w = (72.0 * s).round() as i32;
@@ -619,6 +664,8 @@ impl ColorPickerState {
             color_input_rect,
             alpha_input_rect,
             input_divider_x,
+            swatch_caption_rect,
+            swatch_rects,
             bottom_divider_y,
             confirm_rect,
             cancel_rect,
@@ -681,6 +728,11 @@ impl ColorPickerState {
         if l.alpha_input_rect.contains(pt) {
             return Some(PickerHit::AlphaInput);
         }
+        for (i, r) in l.swatch_rects.iter().enumerate() {
+            if r.contains(pt) {
+                return Some(PickerHit::PaletteSwatch(i));
+            }
+        }
         if l.confirm_rect.contains(pt) {
             return Some(PickerHit::ConfirmBtn);
         }
@@ -694,7 +746,10 @@ impl ColorPickerState {
 pub fn panel_dimensions(scale: f32) -> (i32, i32) {
     let s = scale.clamp(1.0, 3.0);
     let w = (292.0 * s).round() as i32;
-    let h = (38.0 + 8.0 + 234.0 + 16.0 + 36.0 + 14.0 + 32.0 + 12.0 + 11.0 + 32.0 + 13.0) * s;
+    // 常用色行：输入行下方 12 + 色块 20。
+    let h =
+        (38.0 + 8.0 + 234.0 + 16.0 + 36.0 + 14.0 + 32.0 + 12.0 + 20.0 + 12.0 + 11.0 + 32.0 + 13.0)
+            * s;
     (w, h.round() as i32)
 }
 
@@ -855,7 +910,16 @@ mod tests {
     fn picker_hex_rgb_alpha_editing_and_sliders() {
         let mut picker = ColorPickerState::open(
             Rgba::new(0xD8, 0x4A, 0x2F, 0xFF),
+            PickerTarget::MainColor,
             Some(0),
+            [
+                Rgba::new(0xFF, 0x00, 0x00, 0xFF),
+                Rgba::new(0xFF, 0x99, 0x00, 0xFF),
+                Rgba::new(0x00, 0xB4, 0x5A, 0xFF),
+                Rgba::new(0x00, 0x78, 0xD4, 0xFF),
+                Rgba::new(0x8A, 0x5C, 0xE0, 0xFF),
+                Rgba::new(0xFF, 0xFF, 0xFF, 0xFF),
+            ],
             PhysicalRect::new(400, 500, 30, 30),
             PhysicalRect::new(0, 0, 1920, 1080),
             1.0,

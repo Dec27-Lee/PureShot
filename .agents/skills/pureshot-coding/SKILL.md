@@ -12,19 +12,21 @@ description: >-
 
 ## 1. Workspace 分层与依赖红线
 
-严格维护 7 个 crate 的单向依赖边界，不跨层耦合：
+严格维护 9 个 crate 的单向依赖边界，不跨层耦合（详细规则与任务设计检查清单见 `docs/design/cross-platform.md`）：
 
-- `crates/pureshot-core`：纯几何、颜色、像素缓冲与基础类型；**禁止引入 Win32 依赖**。
-- `crates/pureshot-platform`：Win32 系统集成（托盘、全局热键、剪贴板、单实例锁、内存修剪）。
-- `crates/pureshot-capture`：DXGI / GDI 截屏与 DWM / UIA 窗口探测。
+- `crates/pureshot-core`：纯几何、颜色、像素缓冲与基础类型；**禁止引入 Win32 / AppKit 依赖**。
+- `crates/pureshot-ui`：共享 UI 状态与布局、标注模型、软件渲染、增量脏区；**不得持有 `HWND`、不访问注册表、不产生平台副作用**。
+- `crates/pureshot-platform`：平台 facade（当前 Win32：托盘、全局热键、剪贴板、单实例锁、内存修剪）。
+- `crates/pureshot-capture`：抓屏 facade（当前 DXGI / GDI 与 DWM / UIA 窗口探测）。
 - `crates/pureshot-ocr`：多引擎 OCR（本地直连 / Windows 原生 / PaddleOCR / 多协议 AI 视觉）与翻译抽象。
 - `crates/pureshot-stitch`：长截图拼接算法。
-- `crates/pureshot-recorder`：原生 MP4 / GIF 录屏编码。
-- `crates/pureshot-app`：主事件循环、UI 渲染、标注画布、配置持久化与在线更新。
+- `crates/pureshot-recorder`：原生 MP4 / GIF 录屏编码与预览/剪辑（Media Foundation）。
+- `crates/pureshot-app`：Windows 壳层：主事件循环、UI 渲染、标注画布、配置持久化与在线更新。
+- `crates/pureshot-app-macos`：macOS 实验版壳层（菜单栏、AppKit 覆盖窗、Core Graphics）；macOS 依赖必须写在 `[target.'cfg(target_os = "macos")'.dependencies]`。
 
 ### 轻量单文件约束
 
-- Release 构建开启 `opt-level = "z"`、`lto = "fat"`、`strip = "symbols"`、`panic = "abort"`，目标是保持极小体积便携单文件（~1 MB 级）。
+- Release 构建开启 `opt-level = "z"`、`lto = "fat"`、`strip = "symbols"`、`panic = "unwind"`（窗口过程有 `catch_unwind` 兜底），目标是保持极小体积便携单文件（**2 MB 级，超过 3 MB 需评估**）。
 - **禁止随意引入重型第三方 crate**（如 `serde`、`reqwest`、`tokio`、`clap` 等）。优先复用标准库、`windows` crate 及项目已有轻量模块（例如 `config.rs` 手写 TOML、`updater.rs` 手写顶层 JSON 解析、`sha256.rs` 零依赖哈希）。确需新增依赖时，先评估对二进制体积与编译时间的影响。
 
 ## 2. 格式、模块化与注释规范
@@ -56,5 +58,13 @@ description: >-
 1. 格式检查：`cargo fmt --all -- --check`（如需自动格式化先运行 `cargo fmt --all`）
 2. 静态检查：`cargo clippy --workspace --all-targets -- -D warnings`
 3. 单元测试：`cargo test --workspace`
+
+macOS 相关改动额外执行（本机类型检查，不替代 macOS CI）：
+
+```powershell
+cargo clippy -p pureshot-app-macos --target aarch64-apple-darwin --all-targets -- -D warnings
+```
+
+设计任务方案时，技术设计必须回答 `docs/design/cross-platform.md` 第 4 节的双平台问题（影响面、Windows/macOS 行为、构建不红、依赖与体积、验证层级、文档同步）。
 
 > 若终端提示 `linker 'link.exe' not found`，先通过 VS 2022 `vcvars64.bat` 初始化 MSVC 环境后再执行上述命令。

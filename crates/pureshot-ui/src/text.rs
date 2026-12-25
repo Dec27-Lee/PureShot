@@ -2,13 +2,15 @@ use pureshot_core::Rgba;
 
 use crate::theme::{
     FONT_MONO_FAMILY, FONT_SIZE_MONO_REGULAR, FONT_SIZE_MONO_SEMIBOLD, FONT_SIZE_UI_BODY,
-    FONT_SIZE_UI_CAPTION, FONT_SIZE_UI_REGULAR, FONT_SIZE_UI_SEMIBOLD, FONT_SIZE_UI_TITLE,
-    FONT_SIZE_UI_VALUE, FONT_UI_FAMILY,
+    FONT_SIZE_UI_CAPTION, FONT_SIZE_UI_GROUP, FONT_SIZE_UI_HEADER, FONT_SIZE_UI_LABEL,
+    FONT_SIZE_UI_REGULAR, FONT_SIZE_UI_SEMIBOLD, FONT_SIZE_UI_TITLE, FONT_SIZE_UI_VALUE,
+    FONT_UI_FAMILY,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FontWeight {
     Normal,
+    Medium,
     Semibold,
     Bold,
 }
@@ -23,6 +25,12 @@ pub struct TextStyleSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextStyle {
     UiTitle,
+    /// 设置中心顶部栏页面名。
+    UiHeader,
+    /// 设置中心卡片外的分组标题。
+    UiGroup,
+    /// 设置行名称（13/500，对齐 CC Switch 的 body + font-medium）。
+    UiLabel,
     UiBody,
     UiBodySemibold,
     UiRegular,
@@ -34,9 +42,12 @@ pub enum TextStyle {
 }
 
 impl TextStyle {
-    pub const COUNT: usize = 9;
+    pub const COUNT: usize = 12;
     pub const ALL: [Self; Self::COUNT] = [
         Self::UiTitle,
+        Self::UiHeader,
+        Self::UiGroup,
+        Self::UiLabel,
         Self::UiBody,
         Self::UiBodySemibold,
         Self::UiRegular,
@@ -51,14 +62,17 @@ impl TextStyle {
     pub const fn index(self) -> usize {
         match self {
             Self::UiTitle => 0,
-            Self::UiBody => 1,
-            Self::UiBodySemibold => 2,
-            Self::UiRegular => 3,
-            Self::UiSemibold => 4,
-            Self::UiValue => 5,
-            Self::UiCaption => 6,
-            Self::MonoSemibold => 7,
-            Self::MonoRegular => 8,
+            Self::UiHeader => 1,
+            Self::UiGroup => 2,
+            Self::UiLabel => 3,
+            Self::UiBody => 4,
+            Self::UiBodySemibold => 5,
+            Self::UiRegular => 6,
+            Self::UiSemibold => 7,
+            Self::UiValue => 8,
+            Self::UiCaption => 9,
+            Self::MonoSemibold => 10,
+            Self::MonoRegular => 11,
         }
     }
 
@@ -71,6 +85,24 @@ impl TextStyle {
                 family: FONT_UI_FAMILY,
                 size_px: (FONT_SIZE_UI_TITLE * s).round().max(11.0),
                 weight: FontWeight::Semibold,
+            },
+            Self::UiHeader => TextStyleSpec {
+                family: FONT_UI_FAMILY,
+                size_px: (FONT_SIZE_UI_HEADER * s).round().max(11.0),
+                weight: FontWeight::Semibold,
+            },
+            Self::UiGroup => TextStyleSpec {
+                family: FONT_UI_FAMILY,
+                size_px: (FONT_SIZE_UI_GROUP * s).round().max(11.0),
+                weight: FontWeight::Semibold,
+            },
+            Self::UiLabel => TextStyleSpec {
+                family: FONT_UI_FAMILY,
+                size_px: (FONT_SIZE_UI_LABEL * s).round().max(11.0),
+                // 与 CC Switch 的 font-weight: 500 一致：拉丁与数字落到 Segoe UI Variable
+                // 的可变字重（真实 Medium），中文由 DirectWrite 回退到微软雅黑 Regular
+                // （雅黑没有 Medium 字面，600 会直接变成 Bold，观感过重）。
+                weight: FontWeight::Medium,
             },
             Self::UiBody => TextStyleSpec {
                 family: FONT_UI_FAMILY,
@@ -205,6 +237,27 @@ mod tests {
                 "Microsoft YaHei UI",
                 31.0,
                 FontWeight::Semibold,
+            ),
+            (
+                TextStyle::UiGroup,
+                1.0,
+                "Microsoft YaHei UI",
+                15.0,
+                FontWeight::Semibold,
+            ),
+            (
+                TextStyle::UiLabel,
+                1.0,
+                "Microsoft YaHei UI",
+                13.0,
+                FontWeight::Medium,
+            ),
+            (
+                TextStyle::UiLabel,
+                1.5,
+                "Microsoft YaHei UI",
+                20.0,
+                FontWeight::Medium,
             ),
             (
                 TextStyle::UiBody,

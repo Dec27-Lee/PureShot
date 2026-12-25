@@ -33,7 +33,7 @@ body:
     attributes:
       label: 版本与环境
       description: 填写 PureShot 版本与 Windows 版本；涉及多屏 / 高 DPI / HDR 或特定 OCR 引擎时请一并注明
-      placeholder: "例如：v0.3.0 / Win11 24H2 x64 / 双屏 4K 150% HDR 开"
+      placeholder: "例如：v1.0.0 / Win11 24H2 x64 / 双屏 4K 150% HDR 开"
     validations:
       required: true
 

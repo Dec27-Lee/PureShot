@@ -4,9 +4,10 @@
 
 # PureShot
 
-**一款纯净、轻量的 Windows 截图工具，单文件开箱即用**
+**一款纯净、轻量的桌面截图工具，开箱即用**
 
 [![Windows](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6.svg?logo=windows)](https://github.com/Dec27-Lee/PureShot)
+[![macOS](https://img.shields.io/badge/macOS-14%2B%20实验版-555555.svg?logo=apple)](docs/runtime/macos-mvp-test.md)
 [![Download](https://img.shields.io/badge/Download-GitHub%20Releases-2589FF.svg)](https://github.com/Dec27-Lee/PureShot/releases)
 [![Portable](https://img.shields.io/badge/Release-单文件绿色版-2EA043.svg)](https://github.com/Dec27-Lee/PureShot/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
@@ -21,7 +22,7 @@
 
 ## PureShot 能做什么？
 
-PureShot 是一款面向 Windows 的桌面截图工具。按下快捷键即可截图、标注、复制或保存，也可以把截图固定在屏幕最上层，方便对照资料、整理教程或做演示。
+PureShot 是一款轻量的桌面截图工具。按下快捷键即可截图、标注、复制或保存，也可以把截图固定在屏幕最上层，方便对照资料、整理教程或做演示。
 
 它适合这些场景：
 
@@ -32,7 +33,16 @@ PureShot 是一款面向 Windows 的桌面截图工具。按下快捷键即可�
 - **长网页与长表格**：将纵向网页或横向表格合成为一张长图。
 - **操作演示**：录制指定屏幕区域，导出 MP4 或 GIF，并可在录屏中显示鼠标和键盘按键。
 
-## 下载与安装
+## 平台支持
+
+| 平台 | 状态 | 说明 |
+| --- | --- | --- |
+| Windows 10 / 11 x64 | **正式支持** | 下文介绍的全部截图、标注、贴图、OCR、长截图与录屏功能 |
+| macOS 14+ | **实验版（待真机验收）** | 功能面对齐 Windows：多屏截图与窗口吸附、完整标注、贴图、历史、长截图、OCR 与翻译、录屏与结果剪辑、图片编辑与裁剪、更新检查、设置中心与主题。未签名、未公证，需自行构建或使用 CI 产物 |
+
+macOS 版目前没有可下载的正式安装包。构建、授权与验收步骤见 [macOS MVP 测试指引](docs/runtime/macos-mvp-test.md)；这一版只用于内部测试，不代表 macOS 已获得稳定支持。
+
+## 下载与安装（Windows）
 
 1. 打开 [GitHub Releases](https://github.com/Dec27-Lee/PureShot/releases)。
 2. 选择最新版本，下载 `pureshot.exe` 即可；同一页面还提供 `pureshot.exe.sha256` 校验文件。
@@ -129,7 +139,9 @@ PureShot 是一款面向 Windows 的桌面截图工具。按下快捷键即可�
 
 ## 开发与构建
 
-如果你希望从源码构建，需要 Windows 10 / 11、Rust 工具链和 Visual Studio C++ 桌面开发组件：
+如果你希望从源码构建：
+
+**Windows**（需要 Windows 10 / 11、Rust 工具链和 Visual Studio C++ 桌面开发组件）：
 
 ```powershell
 cargo run -p pureshot-app
@@ -137,18 +149,35 @@ cargo test --workspace
 cargo build --release
 ```
 
-更多开发约定请阅读 [CLAUDE.md](CLAUDE.md)。
+**macOS**（需要 macOS 14+、Xcode Command Line Tools 与 Rust）：
+
+```bash
+cargo build --release -p pureshot-app-macos
+VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+bash crates/pureshot-app-macos/packaging/macos-package.sh \
+  target/release/pureshot-macos target/macos "$VERSION"
+```
+
+更多开发约定请阅读 [CLAUDE.md](CLAUDE.md) 与 [双平台开发与兼容约定](docs/design/cross-platform.md)。
 
 ---
 
 ## 文档
 
-- [docs/README.md](docs/README.md)：文档索引与按任务选择入口
-- [CLAUDE.md](CLAUDE.md)：维护者规范、硬规则、版本与发版流程
-- [CHANGELOG.md](CHANGELOG.md)：版本变化
+| 文档 | 内容 |
+| --- | --- |
+| [docs/README.md](docs/README.md) | 文档索引与按任务选择入口 |
+| [docs/design/cross-platform.md](docs/design/cross-platform.md) | 双平台开发与兼容约定（Windows / macOS） |
+| [docs/runtime/macos-mvp-test.md](docs/runtime/macos-mvp-test.md) | macOS 实验版构建与验收步骤 |
+| [CLAUDE.md](CLAUDE.md) | 维护者规范、硬规则、版本与发版流程 |
+| [CHANGELOG.md](CHANGELOG.md) | 版本变化 |
 
 ---
 
+## 来源与致谢
+
+PureShot 起源于开源项目 [RustPin](https://github.com/just4pepsi/RustPin)（MIT License）的深度改造。原项目提供了 Windows 截图与贴图工具的基础架构；此后本项目重写了渲染、标注、图像编辑、OCR 与翻译、长截图、录屏与剪辑链路，并新增 macOS 壳层，两者在功能与实现上已有较大差异。原项目的版权声明与 MIT 许可保留在 [LICENSE](LICENSE) 中。
+
 ## License
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目基于 [MIT License](LICENSE) 开源，其中保留了上游 RustPin 项目的版权声明。

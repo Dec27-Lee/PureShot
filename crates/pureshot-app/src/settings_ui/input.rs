@@ -12,19 +12,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
 
 use crate::config::AppConfig;
-use crate::updater::set_cached_available_update;
 
 use super::state::{
     clear_reset_confirm, input_field_mut, persist_config, set_notice, InputId, SettingsState,
 };
 use super::{
-    notify_controller_update_state, DropdownId, HotkeyTarget, NoticeKind, AI_PROTOCOL_OPTIONS,
+    notify_controller_update_state, DropdownId, HotkeyTarget, AI_PROTOCOL_OPTIONS,
     ANNO_CORNER_RADIUS_OPTIONS, ANNO_TEXT_SIZE_OPTIONS, ANNO_THICKNESS_OPTIONS,
     HISTORY_LIMIT_OPTIONS, OCR_OPTIONS, PIN_CARD_STYLE_OPTIONS, PIN_DBLCLK_OPTIONS,
     SAVE_NAME_FORMAT_OPTIONS, SETTINGS_WIN, SNAP_MODE_OPTIONS, TRANSLATE_ENGINE_OPTIONS,
     TRANSLATE_FREE_PRIORITY_OPTIONS, TRANSLATE_LANG_OPTIONS, UPDATE_INTERVAL_OPTIONS,
-    UPDATE_SOURCE_OPTIONS, WATERMARK_ANGLE_OPTIONS, WATERMARK_OPACITY_OPTIONS,
+    WATERMARK_ANGLE_OPTIONS, WATERMARK_OPACITY_OPTIONS,
 };
+use crate::toast::ToastTone;
 
 /// 把录制得到的规范化快捷键写入对应配置字段（纯状态变更，便于单测覆盖）。
 fn store_hotkey_choice(cfg: &mut AppConfig, target: HotkeyTarget, formatted: String) {
@@ -57,12 +57,11 @@ pub(super) fn handle_settings_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, sh
                 handled = true;
                 if vk == VK_ESCAPE.0 {
                     st.recording_hotkey = None;
-                    st.saved_notice = None;
                 } else if let Some(formatted) = format_hotkey(ctrl, alt, shift, vk) {
                     if is_hotkey_taken(&st.config, &formatted, target) {
                         set_notice(
                             st,
-                            NoticeKind::Warning,
+                            ToastTone::Error,
                             format!("{formatted} 已被其他全局快捷键使用，请换一个组合"),
                             true,
                         );
@@ -74,7 +73,7 @@ pub(super) fn handle_settings_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, sh
                 } else if !matches!(vk as u32, 0x10 | 0x11 | 0x12 | 0xA0..=0xA5 | 0x5B | 0x5C) {
                     set_notice(
                         st,
-                        NoticeKind::Warning,
+                        ToastTone::Error,
                         "字母/数字键需搭配 Ctrl / Alt / Shift 组合使用（单键支持 ~ / F1~F24 / PrintScreen / 小键盘）",
                         false,
                     );
@@ -205,22 +204,6 @@ pub(super) fn apply_dropdown_choice(st: &mut SettingsState, dd_id: DropdownId, i
             if let Some(&(k, _)) = TRANSLATE_FREE_PRIORITY_OPTIONS.get(idx) {
                 st.config.translate_free_priority = k.to_string();
                 persist_config(st, "免 Key 翻译渠道已保存", false);
-            }
-        }
-        DropdownId::UpdateSource => {
-            if st.update_checking || st.update_installing {
-                return;
-            }
-            if let Some(&(key, _)) = UPDATE_SOURCE_OPTIONS.get(idx) {
-                st.config.update_source = key.to_string();
-                st.config.update_etag.clear();
-                st.config.last_check_time = 0;
-                st.config.update_retry_at = 0;
-                st.config.update_failures = 0;
-                set_cached_available_update(None);
-                st.update_available = None;
-                st.update_status = None;
-                persist_config(st, "更新源已保存", false);
             }
         }
     }

@@ -1382,7 +1382,7 @@ mod tests {
         let ocr = detected.ocr_exe_path.expect("未检测到本地 OCR 组件");
         let dir = detected.runtime_dir.expect("未检测到运行库目录");
         let spec = resolve_native_launch(&ocr, &dir).expect("未满足内置直连条件");
-        let sample = std::env::var("RUSTPIN_OCR_SAMPLE").expect("请设置 RUSTPIN_OCR_SAMPLE");
+        let sample = std::env::var("PURESHOT_OCR_SAMPLE").expect("请设置 PURESHOT_OCR_SAMPLE");
         let res = recognize_image_native(&spec, Path::new(&sample), 1000, 1000)
             .expect("内置直连 OCR 识别失败");
         assert!(!res.lines.is_empty(), "识别结果不应为空");

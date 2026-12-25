@@ -22,7 +22,7 @@ use crate::canvas::{
     AnnotationCanvas, ArrowStyle, LineStyle, MosaicEffect, ShapeKind, StepFormat, StrokeMode,
     ToolKind,
 };
-use crate::color_picker::{ColorPickerState, PickerFocus, PickerHit};
+use crate::color_picker::{ColorPickerState, PickerFocus, PickerHit, PickerTarget};
 use crate::config::AnnotationPrefs;
 use crate::size_editor::{SizeEditorHit, SizeEditorState};
 
@@ -355,6 +355,8 @@ pub enum StyleWidget {
     TextItalic,
     TextOutline,
     LabelSizeBtn,
+    /// 标签文字框底色色块。
+    LabelBoxSwatch,
     FontSizeBtn,
     WatermarkTextPill,
     WatermarkOpacityBtn,
@@ -828,6 +830,7 @@ impl CaptureSession {
         c.text_italic = prefs.text_italic;
         c.text_outline = prefs.text_outline;
         c.label_font_pt = prefs.label_font_pt.clamp(8, 48);
+        c.label_box_color = prefs.label_box_color;
         c.label_scale = label_scale;
         c.step_format = prefs.step_format;
         c.step_size = prefs.step_size.clamp(18, 90);
@@ -874,6 +877,7 @@ impl CaptureSession {
             text_italic: c.text_italic,
             text_outline: c.text_outline,
             label_font_pt: c.label_font_pt,
+            label_box_color: c.label_box_color,
             step_format: c.step_format,
             step_size: c.step_size,
             mosaic_mode: c.mosaic_mode,
@@ -1056,20 +1060,35 @@ impl CaptureSession {
 
     /// 打开 PixPin 风格调色板弹窗（点击已选中色块或左侧彩虹当前色块时触发）。
     pub fn open_color_picker(&mut self, target_swatch: Option<usize>, anchor_rect: PhysicalRect) {
+        self.open_color_picker_for(PickerTarget::MainColor, target_swatch, anchor_rect);
+    }
+
+    /// 打开调色板并指定作用目标（主颜色或标签底色）。
+    pub fn open_color_picker_for(
+        &mut self,
+        target: PickerTarget,
+        target_swatch: Option<usize>,
+        anchor_rect: PhysicalRect,
+    ) {
         let mon = self
             .monitor_for(PhysicalPoint::new(anchor_rect.x, anchor_rect.y))
             .cloned();
         let (mb, scale) = mon
             .map(|m| (m.bounds, m.scale_factor().clamp(1.0, 3.0)))
             .unwrap_or_else(|| (self.desktop_bounds(), 1.0));
-        let initial = self.canvas.active_display_color();
+        let initial = match target {
+            PickerTarget::MainColor => self.canvas.active_display_color(),
+            PickerTarget::LabelBox => self.canvas.label_box_color,
+        };
         self.toolbar_menu = ToolbarMenu::None;
         self.style_popover = StylePopover::None;
         self.hovered_action = None;
         self.hovered_style = None;
         self.color_picker = Some(ColorPickerState::open(
             initial,
+            target,
             target_swatch,
+            self.canvas.palette,
             anchor_rect,
             mb,
             scale,
@@ -1189,7 +1208,12 @@ impl CaptureSession {
     /// 将调色板当前实时选色同步预览到画布及刚绘制的活动标注上。
     pub fn sync_color_picker_preview(&mut self) {
         if let Some(picker) = &self.color_picker {
-            self.canvas.set_color(picker.current_rgba());
+            match picker.target {
+                PickerTarget::MainColor => self.canvas.set_color(picker.current_rgba()),
+                PickerTarget::LabelBox => {
+                    self.canvas.set_label_box_color(picker.current_rgba());
+                }
+            }
         }
     }
 
@@ -1200,19 +1224,31 @@ impl CaptureSession {
         };
         picker.commit_text_inputs();
         let final_color = picker.current_rgba();
-        if let Some(idx) = picker.target_swatch {
-            if let Some(slot) = self.canvas.palette.get_mut(idx) {
-                *slot = final_color;
+        match picker.target {
+            PickerTarget::MainColor => {
+                if let Some(idx) = picker.target_swatch {
+                    if let Some(slot) = self.canvas.palette.get_mut(idx) {
+                        *slot = final_color;
+                    }
+                }
+                self.canvas.set_color(final_color);
+            }
+            PickerTarget::LabelBox => {
+                self.canvas.set_label_box_color(final_color);
             }
         }
-        self.canvas.set_color(final_color);
         self.drag = DragMode::Idle;
     }
 
     /// 取消调色板选色：回滚至打开前的原始颜色并关闭弹窗。
     pub fn cancel_color_picker(&mut self) {
         if let Some(picker) = self.color_picker.take() {
-            self.canvas.set_color(picker.original_color);
+            match picker.target {
+                PickerTarget::MainColor => self.canvas.set_color(picker.original_color),
+                PickerTarget::LabelBox => {
+                    self.canvas.set_label_box_color(picker.original_color);
+                }
+            }
         }
         self.drag = DragMode::Idle;
     }
@@ -1300,6 +1336,22 @@ impl CaptureSession {
             Some(PickerHit::FormatMenuItem(fmt)) => {
                 if let Some(picker) = self.color_picker.as_mut() {
                     picker.set_format(fmt);
+                }
+                false
+            }
+            Some(PickerHit::PaletteSwatch(i)) => {
+                // 常用色只取色，不改写快捷色板槽位。
+                let swatch = self
+                    .color_picker
+                    .as_ref()
+                    .and_then(|p| p.swatches.get(i).copied());
+                if let Some(color) = swatch {
+                    if let Some(picker) = self.color_picker.as_mut() {
+                        picker.blur_inputs();
+                        picker.format_menu_open = false;
+                        picker.set_sampled_rgb(color);
+                    }
+                    self.sync_color_picker_preview();
                 }
                 false
             }
@@ -3684,6 +3736,57 @@ mod tests {
     }
 
     #[test]
+    fn label_box_color_picker_targets_box_only_and_survives_cancel() {
+        let mut s = test_session();
+        s.selection = Some(PhysicalRect::new(100, 100, 500, 350));
+        s.canvas.select_tool(ToolKind::Label);
+        let main_before = s.canvas.color;
+        let box_before = s.canvas.label_box_color;
+
+        let anchor = PhysicalRect::new(160, 160, 28, 28);
+        s.open_color_picker_for(PickerTarget::LabelBox, None, anchor);
+        assert_eq!(
+            s.color_picker.as_ref().unwrap().target,
+            PickerTarget::LabelBox
+        );
+
+        // 预览只改底色，主颜色不动。
+        assert!(s.color_picker.as_mut().unwrap().paste_text("#FFFFFF"));
+        s.sync_color_picker_preview();
+        assert_eq!(s.canvas.label_box_color, Rgba::new(0xFF, 0xFF, 0xFF, 0xFF));
+        assert_eq!(s.canvas.color, main_before);
+
+        // 取消回滚到底色原值，不写入快捷色板。
+        s.cancel_color_picker();
+        assert_eq!(s.canvas.label_box_color, box_before);
+        assert_eq!(s.canvas.color, main_before);
+
+        // 面板内的常用色只取色：底色预览为所选色块，色板槽位保持不变。
+        let swatch0 = s.canvas.palette[0];
+        s.open_color_picker_for(PickerTarget::LabelBox, None, anchor);
+        let swatch_rect = s.color_picker.as_ref().unwrap().layout().swatch_rects[0];
+        let swatch_pt = PhysicalPoint::new(
+            swatch_rect.x + swatch_rect.width as i32 / 2,
+            swatch_rect.y + swatch_rect.height as i32 / 2,
+        );
+        let _ = s.color_picker_left_down(swatch_pt);
+        assert_eq!(s.canvas.label_box_color, swatch0);
+        assert_eq!(s.canvas.palette[0], swatch0);
+
+        // 确认后写入底色并随偏好导出。
+        s.open_color_picker_for(PickerTarget::LabelBox, None, anchor);
+        assert!(s.color_picker.as_mut().unwrap().paste_text("#FFFFFF"));
+        s.sync_color_picker_preview();
+        s.confirm_color_picker();
+        assert_eq!(s.canvas.label_box_color, Rgba::new(0xFF, 0xFF, 0xFF, 0xFF));
+        assert_eq!(
+            s.export_annotation_prefs().label_box_color,
+            Rgba::new(0xFF, 0xFF, 0xFF, 0xFF)
+        );
+        assert!(s.color_picker.is_none());
+    }
+
+    #[test]
     fn label_drag_hover_only_reports_existing_label_under_label_tool() {
         let mut s = test_session();
         s.selection = Some(PhysicalRect::new(100, 100, 500, 350));
@@ -3692,6 +3795,7 @@ mod tests {
             dot,
             text: "A".into(),
             color: pureshot_core::Rgba::new(0xFF, 0, 0, 0xFF),
+            box_color: crate::canvas::LABEL_BOX_COLOR,
             font_px: 20,
         });
         // 圆点本身始终在可点击/可拖拽范围内；远离标签的位置不提示。

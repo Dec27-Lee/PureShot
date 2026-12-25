@@ -21,10 +21,16 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
 
-use crate::canvas::{
-    ArrowStyle, LineStyle, MosaicEffect, ShapeKind, StepFormat, StrokeMode, COLOR_PALETTE,
-};
 use crate::theme;
+
+use pureshot_ui::config::{
+    arrow_style_key, clamp_history_limit, clamp_update_failures, escape_toml, format_hex_rgb,
+    line_style_key, mosaic_effect_key, parse_arrow_style, parse_line_style, parse_mosaic_effect,
+    parse_shape_kind, parse_step_format, parse_stroke_mode, shape_kind_key, step_format_key,
+    stroke_mode_key, unescape_toml, DEFAULT_THEME_BORDER_COLOR, DEFAULT_THEME_BUTTON_COLOR,
+    DEFAULT_THEME_BUTTON_HOVER_COLOR, DEFAULT_THEME_CONTROL_BORDER_COLOR, LABEL_BOX_COLOR,
+};
+pub use pureshot_ui::config::{normalize_theme_color, parse_theme_color, AnnotationPrefs};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
@@ -33,76 +39,6 @@ const DATA_DIR_REG_SUBKEY: PCWSTR = w!("Software\\PureShot");
 const DATA_DIR_REG_VALUE: PCWSTR = w!("DataDir");
 
 static ACTIVE_DATA_DIR: OnceLock<RwLock<PathBuf>> = OnceLock::new();
-
-/// 标注工具样式持久化偏好（粗细、颜色、线型、箭头、圆角、字号、序号、马赛克、水印与子工具记忆）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnnotationPrefs {
-    pub palette: [Rgba; 6],
-    pub color: Rgba,
-    pub thickness: u32,
-    pub shape_kind: ShapeKind,
-    pub shape_filled: bool,
-    pub shape_corner_radius: u32,
-    pub line_style: LineStyle,
-    pub arrow_style: ArrowStyle,
-    pub text_size: u32,
-    pub text_bold: bool,
-    pub text_italic: bool,
-    pub text_outline: bool,
-    pub label_font_pt: u32,
-    pub step_format: StepFormat,
-    pub step_size: u32,
-    pub mosaic_mode: StrokeMode,
-    pub mosaic_effect: MosaicEffect,
-    pub mosaic_strength: u32,
-    pub mosaic_brush_size: u32,
-    pub eraser_mode: StrokeMode,
-    pub eraser_size: u32,
-    pub watermark_text: String,
-    pub watermark_color: Rgba,
-    pub watermark_size: u32,
-    pub watermark_opacity: u8,
-    pub watermark_angle: i32,
-    pub watermark_spacing: u32,
-    pub arrow_group_tool: String,
-    pub text_group_watermark: bool,
-}
-
-impl Default for AnnotationPrefs {
-    fn default() -> Self {
-        Self {
-            palette: COLOR_PALETTE,
-            color: Rgba::new(0xD9, 0x4B, 0x38, 0xFF),
-            thickness: 6,
-            shape_kind: ShapeKind::Rect,
-            shape_filled: false,
-            shape_corner_radius: 0,
-            line_style: LineStyle::Solid,
-            arrow_style: ArrowStyle::OpenSingle,
-            text_size: 50,
-            text_bold: true,
-            text_italic: false,
-            text_outline: true,
-            label_font_pt: 12,
-            step_format: StepFormat::Arabic,
-            step_size: 36,
-            mosaic_mode: StrokeMode::Rect,
-            mosaic_effect: MosaicEffect::Pixelate,
-            mosaic_strength: 14,
-            mosaic_brush_size: 24,
-            eraser_mode: StrokeMode::Brush,
-            eraser_size: 16,
-            watermark_text: "仅供内部使用".into(),
-            watermark_color: Rgba::new(0x88, 0x90, 0x9E, 0xFF),
-            watermark_size: 24,
-            watermark_opacity: 28,
-            watermark_angle: -30,
-            watermark_spacing: 90,
-            arrow_group_tool: "arrow".into(),
-            text_group_watermark: false,
-        }
-    }
-}
 
 /// 应用全局持久化配置（零外部序列化依赖，以标准 TOML 键值落盘至 `%APPDATA%\PureShot\config.toml`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +82,10 @@ pub struct AppConfig {
     pub theme_border_color: String,
     /// 输入框、次级按钮和复选框边界色。
     pub theme_control_border_color: String,
+    /// 设置中心明暗模式：`system` / `light` / `dark`。
+    pub ui_theme: String,
+    /// 设置中心侧边栏是否收起（仅影响设置窗口布局）。
+    pub settings_sidebar_collapsed: bool,
     /// 检查更新源：`cnb` / `github`。
     pub update_source: String,
     /// 启动时自动检查新版本并展示托盘/红点/桌面提醒（关闭后仍可手动检查更新）。
@@ -243,10 +183,12 @@ impl Default for AppConfig {
             translate_free_priority: "bing".into(),
             auto_start: false,
             notify_on_startup: true,
-            theme_button_color: "#2589FF".into(),
-            theme_button_hover_color: "#1976EB".into(),
-            theme_border_color: "#E2E6ED".into(),
-            theme_control_border_color: "#D8DEE8".into(),
+            theme_button_color: DEFAULT_THEME_BUTTON_COLOR.into(),
+            theme_button_hover_color: DEFAULT_THEME_BUTTON_HOVER_COLOR.into(),
+            theme_border_color: DEFAULT_THEME_BORDER_COLOR.into(),
+            theme_control_border_color: DEFAULT_THEME_CONTROL_BORDER_COLOR.into(),
+            ui_theme: "system".into(),
+            settings_sidebar_collapsed: false,
             update_source: "github".into(),
             auto_check_update: true,
             ignored_update_version: String::new(),
@@ -695,6 +637,11 @@ impl AppConfig {
             "theme_control_border_color = \"{}\"\n",
             escape_toml(&self.theme_control_border_color)
         ));
+        out.push_str(&format!("ui_theme = \"{}\"\n", escape_toml(&self.ui_theme)));
+        out.push_str(&format!(
+            "settings_sidebar_collapsed = {}\n",
+            self.settings_sidebar_collapsed
+        ));
         out.push_str(&format!(
             "update_source = \"{}\"\n",
             escape_toml(&self.update_source)
@@ -844,6 +791,10 @@ impl AppConfig {
         out.push_str(&format!("anno_text_outline = {}\n", a.text_outline));
         out.push_str(&format!("anno_label_font_pt = {}\n", a.label_font_pt));
         out.push_str(&format!(
+            "anno_label_box_color = \"{}\"\n",
+            format_hex_rgb(a.label_box_color)
+        ));
+        out.push_str(&format!(
             "anno_step_format = \"{}\"\n",
             step_format_key(a.step_format)
         ));
@@ -936,7 +887,7 @@ impl AppConfig {
                 }
                 "history_limit" => {
                     if let Ok(n) = val.parse::<usize>() {
-                        cfg.history_limit = n.clamp(5, 500);
+                        cfg.history_limit = clamp_history_limit(n);
                     }
                 }
                 "record_format" => {
@@ -1041,16 +992,29 @@ impl AppConfig {
                     }
                 }
                 "theme_button_color" => {
-                    cfg.theme_button_color = normalize_theme_color(val, "#2589FF")
+                    cfg.theme_button_color = normalize_theme_color(val, DEFAULT_THEME_BUTTON_COLOR)
                 }
                 "theme_button_hover_color" => {
-                    cfg.theme_button_hover_color = normalize_theme_color(val, "#1976EB")
+                    cfg.theme_button_hover_color =
+                        normalize_theme_color(val, DEFAULT_THEME_BUTTON_HOVER_COLOR)
                 }
                 "theme_border_color" => {
-                    cfg.theme_border_color = normalize_theme_color(val, "#E2E6ED")
+                    cfg.theme_border_color = normalize_theme_color(val, DEFAULT_THEME_BORDER_COLOR)
                 }
                 "theme_control_border_color" => {
-                    cfg.theme_control_border_color = normalize_theme_color(val, "#D8DEE8")
+                    cfg.theme_control_border_color =
+                        normalize_theme_color(val, DEFAULT_THEME_CONTROL_BORDER_COLOR)
+                }
+                "ui_theme" => {
+                    let s = unescape_toml(val);
+                    if matches!(s.as_str(), "system" | "light" | "dark") {
+                        cfg.ui_theme = s;
+                    }
+                }
+                "settings_sidebar_collapsed" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.settings_sidebar_collapsed = b;
+                    }
                 }
                 "update_source" => {
                     let s = unescape_toml(val);
@@ -1080,7 +1044,9 @@ impl AppConfig {
                 "skipped_version" => cfg.skipped_version = unescape_toml(val),
                 "update_etag" => cfg.update_etag = unescape_toml(val),
                 "update_retry_at" => cfg.update_retry_at = val.parse().unwrap_or(0),
-                "update_failures" => cfg.update_failures = val.parse::<u8>().unwrap_or(0).min(3),
+                "update_failures" => {
+                    cfg.update_failures = clamp_update_failures(val.parse::<u8>().unwrap_or(0))
+                }
                 "ai_ocr_endpoint" => cfg.ai_ocr_endpoint = unescape_toml(val),
                 "ai_ocr_model" => cfg.ai_ocr_model = unescape_toml(val),
                 "ai_ocr_api_key" => cfg.ai_ocr_api_key = unescape_toml(val),
@@ -1172,7 +1138,7 @@ impl AppConfig {
                 }
                 "anno_thickness" => {
                     if let Ok(n) = val.parse::<u32>() {
-                        cfg.annotation.thickness = n.clamp(1, 100);
+                        cfg.annotation.thickness = n;
                     }
                 }
                 "anno_shape_kind" => {
@@ -1185,7 +1151,7 @@ impl AppConfig {
                 }
                 "anno_shape_corner_radius" => {
                     if let Ok(n) = val.parse::<u32>() {
-                        cfg.annotation.shape_corner_radius = n.min(200);
+                        cfg.annotation.shape_corner_radius = n;
                     }
                 }
                 "anno_line_style" => {
@@ -1196,7 +1162,7 @@ impl AppConfig {
                 }
                 "anno_text_size" => {
                     if let Ok(n) = val.parse::<u32>() {
-                        cfg.annotation.text_size = n.clamp(12, 80);
+                        cfg.annotation.text_size = n;
                     }
                 }
                 "anno_text_bold" => {
@@ -1216,7 +1182,17 @@ impl AppConfig {
                 }
                 "anno_label_font_pt" => {
                     if let Ok(n) = val.parse::<u32>() {
-                        cfg.annotation.label_font_pt = n.clamp(8, 48);
+                        cfg.annotation.label_font_pt = n;
+                    }
+                }
+                "anno_label_box_color" => {
+                    if let Some(c) = parse_theme_color(&unescape_toml(val)) {
+                        // 旧版本的默认底色 #343044 视同未自定义，迁移到当前纯黑默认。
+                        cfg.annotation.label_box_color = if c == Rgba::new(0x34, 0x30, 0x44, 0xFF) {
+                            LABEL_BOX_COLOR
+                        } else {
+                            c
+                        };
                     }
                 }
                 "anno_step_format" => {
@@ -1224,7 +1200,7 @@ impl AppConfig {
                 }
                 "anno_step_size" => {
                     if let Ok(n) = val.parse::<u32>() {
-                        cfg.annotation.step_size = n.clamp(18, 90);
+                        cfg.annotation.step_size = n;
                     }
                 }
                 "anno_mosaic_mode" => {
@@ -1235,12 +1211,12 @@ impl AppConfig {
                 }
                 "anno_mosaic_strength" => {
                     if let Ok(n) = val.parse::<u32>() {
-                        cfg.annotation.mosaic_strength = n.clamp(4, 48);
+                        cfg.annotation.mosaic_strength = n;
                     }
                 }
                 "anno_mosaic_brush_size" => {
                     if let Ok(n) = val.parse::<u32>() {
-                        cfg.annotation.mosaic_brush_size = n.clamp(6, 100);
+                        cfg.annotation.mosaic_brush_size = n;
                     }
                 }
                 "anno_eraser_mode" => {
@@ -1248,7 +1224,7 @@ impl AppConfig {
                 }
                 "anno_eraser_size" => {
                     if let Ok(n) = val.parse::<u32>() {
-                        cfg.annotation.eraser_size = n.clamp(6, 100);
+                        cfg.annotation.eraser_size = n;
                     }
                 }
                 "anno_watermark_text" => {
@@ -1264,12 +1240,12 @@ impl AppConfig {
                 }
                 "anno_watermark_size" => {
                     if let Ok(n) = val.parse::<u32>() {
-                        cfg.annotation.watermark_size = n.clamp(12, 64);
+                        cfg.annotation.watermark_size = n;
                     }
                 }
                 "anno_watermark_opacity" => {
                     if let Ok(n) = val.parse::<u8>() {
-                        cfg.annotation.watermark_opacity = n.clamp(5, 100);
+                        cfg.annotation.watermark_opacity = n;
                     }
                 }
                 "anno_watermark_angle" => {
@@ -1281,7 +1257,7 @@ impl AppConfig {
                 }
                 "anno_watermark_spacing" => {
                     if let Ok(n) = val.parse::<u32>() {
-                        cfg.annotation.watermark_spacing = n.clamp(36, 240);
+                        cfg.annotation.watermark_spacing = n;
                     }
                 }
                 "anno_arrow_group_tool" => {
@@ -1307,6 +1283,8 @@ impl AppConfig {
                 _ => {}
             }
         }
+        // 数值字段统一收敛到设置面板允许的区间，替代逐键 clamp。
+        cfg.annotation.clamp_numeric_fields();
         if !has_interval && !cfg.auto_check_update {
             cfg.update_check_interval = "manual".into();
         }
@@ -1595,162 +1573,10 @@ fn default_save_dir() -> PathBuf {
     PathBuf::from("PureShotCaptures")
 }
 
-fn escape_toml(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-fn unescape_toml(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let inner = trimmed
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(trimmed);
-    inner.replace("\\\"", "\"").replace("\\\\", "\\")
-}
-
-/// 校验配置中的主题色，坏值回退默认蓝或浅灰，避免手改配置后界面丢失颜色。
-pub fn normalize_theme_color(raw: &str, fallback: &str) -> String {
-    parse_theme_color(&unescape_toml(raw))
-        .map(format_hex_rgb)
-        .unwrap_or_else(|| fallback.into())
-}
-fn format_hex_rgb(c: Rgba) -> String {
-    if c.a == 255 {
-        format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b)
-    } else {
-        format!("#{:02X}{:02X}{:02X}{:02X}", c.r, c.g, c.b, c.a)
-    }
-}
-
-pub fn parse_theme_color(s: &str) -> Option<Rgba> {
-    let hex = s.trim().strip_prefix('#')?;
-    match hex.len() {
-        6 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            Some(Rgba::new(r, g, b, 255))
-        }
-        8 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
-            Some(Rgba::new(r, g, b, a))
-        }
-        _ => None,
-    }
-}
-
-const fn shape_kind_key(k: ShapeKind) -> &'static str {
-    match k {
-        ShapeKind::Rect => "rect",
-        ShapeKind::Ellipse => "ellipse",
-    }
-}
-
-fn parse_shape_kind(s: &str) -> ShapeKind {
-    match s {
-        "ellipse" => ShapeKind::Ellipse,
-        _ => ShapeKind::Rect,
-    }
-}
-
-const fn line_style_key(s: LineStyle) -> &'static str {
-    match s {
-        LineStyle::Solid => "solid",
-        LineStyle::Dash => "dash",
-        LineStyle::Dot => "dot",
-        LineStyle::DashDot => "dash_dot",
-        LineStyle::DashDotDot => "dash_dot_dot",
-    }
-}
-
-fn parse_line_style(s: &str) -> LineStyle {
-    match s {
-        "dash" => LineStyle::Dash,
-        "dot" => LineStyle::Dot,
-        "dash_dot" => LineStyle::DashDot,
-        "dash_dot_dot" => LineStyle::DashDotDot,
-        _ => LineStyle::Solid,
-    }
-}
-
-const fn arrow_style_key(s: ArrowStyle) -> &'static str {
-    match s {
-        ArrowStyle::OpenSingle => "open_single",
-        ArrowStyle::OpenDouble => "open_double",
-        ArrowStyle::FilledSingle => "filled_single",
-        ArrowStyle::FilledDouble => "filled_double",
-        ArrowStyle::Tapered => "tapered",
-        ArrowStyle::Dimension => "dimension",
-        ArrowStyle::DimensionArrow => "dimension_arrow",
-    }
-}
-
-fn parse_arrow_style(s: &str) -> ArrowStyle {
-    match s {
-        "open_double" => ArrowStyle::OpenDouble,
-        "filled_single" => ArrowStyle::FilledSingle,
-        "filled_double" => ArrowStyle::FilledDouble,
-        "tapered" => ArrowStyle::Tapered,
-        "dimension" => ArrowStyle::Dimension,
-        "dimension_arrow" => ArrowStyle::DimensionArrow,
-        _ => ArrowStyle::OpenSingle,
-    }
-}
-
-const fn step_format_key(f: StepFormat) -> &'static str {
-    match f {
-        StepFormat::Arabic => "arabic",
-        StepFormat::Roman => "roman",
-        StepFormat::LowerAlpha => "lower_alpha",
-        StepFormat::UpperAlpha => "upper_alpha",
-        StepFormat::Chinese => "chinese",
-    }
-}
-
-fn parse_step_format(s: &str) -> StepFormat {
-    match s {
-        "roman" => StepFormat::Roman,
-        "lower_alpha" => StepFormat::LowerAlpha,
-        "upper_alpha" => StepFormat::UpperAlpha,
-        "chinese" => StepFormat::Chinese,
-        _ => StepFormat::Arabic,
-    }
-}
-
-const fn stroke_mode_key(m: StrokeMode) -> &'static str {
-    match m {
-        StrokeMode::Rect => "rect",
-        StrokeMode::Brush => "brush",
-    }
-}
-
-fn parse_stroke_mode(s: &str) -> StrokeMode {
-    match s {
-        "rect" => StrokeMode::Rect,
-        _ => StrokeMode::Brush,
-    }
-}
-
-const fn mosaic_effect_key(e: MosaicEffect) -> &'static str {
-    match e {
-        MosaicEffect::Pixelate => "pixelate",
-        MosaicEffect::Blur => "blur",
-    }
-}
-
-fn parse_mosaic_effect(s: &str) -> MosaicEffect {
-    match s {
-        "blur" => MosaicEffect::Blur,
-        _ => MosaicEffect::Pixelate,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::{ArrowStyle, LineStyle, MosaicEffect, ShapeKind, StepFormat, StrokeMode};
 
     #[test]
     fn config_round_trip_preserves_fields() {
@@ -1817,6 +1643,8 @@ mod tests {
             theme_button_hover_color: "#234567".into(),
             theme_border_color: "#345678".into(),
             theme_control_border_color: "#456789".into(),
+            ui_theme: "dark".into(),
+            settings_sidebar_collapsed: true,
             last_selection: Some(PhysicalRect::new(100, 200, 640, 480)),
             annotation: AnnotationPrefs {
                 palette: [
@@ -1839,6 +1667,7 @@ mod tests {
                 text_italic: true,
                 text_outline: false,
                 label_font_pt: 20,
+                label_box_color: Rgba::new(0x12, 0x34, 0x56, 0xFF),
                 step_format: StepFormat::Roman,
                 step_size: 48,
                 mosaic_mode: StrokeMode::Brush,
@@ -1944,6 +1773,23 @@ mod tests {
             Rgba::new(0x11, 0x22, 0x33, 0xFF)
         );
     }
+    #[test]
+    fn ui_theme_and_sidebar_collapsed_roundtrip_and_fall_back() {
+        let defaults = AppConfig::default();
+        assert_eq!(defaults.ui_theme, "system");
+        assert!(!defaults.settings_sidebar_collapsed);
+
+        let cfg =
+            AppConfig::from_toml_str("ui_theme = \"dark\"\nsettings_sidebar_collapsed = true\n");
+        assert_eq!(cfg.ui_theme, "dark");
+        assert!(cfg.settings_sidebar_collapsed);
+        assert_eq!(AppConfig::from_toml_str(&cfg.to_toml_string()), cfg);
+
+        // 未知取值回落默认，不写入非法模式。
+        let bad = AppConfig::from_toml_str("ui_theme = \"sepia\"\n");
+        assert_eq!(bad.ui_theme, "system");
+    }
+
     #[test]
     fn record_visibility_prefs_default_migrate_and_round_trip() {
         let defaults = AppConfig::default();
@@ -2112,17 +1958,38 @@ mod tests {
     fn annotation_label_font_defaults_to_12pt_and_roundtrips() {
         let old = AppConfig::from_toml_str("anno_text_bold = false\n");
         assert_eq!(old.annotation.label_font_pt, 12);
+        assert_eq!(
+            old.annotation.label_box_color,
+            crate::canvas::LABEL_BOX_COLOR
+        );
 
         let mut cfg = AppConfig::default();
         cfg.annotation.label_font_pt = 20;
+        cfg.annotation.label_box_color = Rgba::new(0xFF, 0xEE, 0xDD, 0xFF);
         let toml = cfg.to_toml_string();
         assert!(toml.contains("anno_label_font_pt = 20"));
+        assert!(toml.contains("anno_label_box_color = \"#FFEEDD\""));
         let parsed = AppConfig::from_toml_str(&toml);
         assert_eq!(parsed.annotation.label_font_pt, 20);
+        assert_eq!(
+            parsed.annotation.label_box_color,
+            Rgba::new(0xFF, 0xEE, 0xDD, 0xFF)
+        );
         assert_eq!(parsed, cfg);
 
         let clamped = AppConfig::from_toml_str("anno_label_font_pt = 200\n");
         assert_eq!(clamped.annotation.label_font_pt, 48);
+        let bad_color = AppConfig::from_toml_str("anno_label_box_color = \"oops\"\n");
+        assert_eq!(
+            bad_color.annotation.label_box_color,
+            crate::canvas::LABEL_BOX_COLOR
+        );
+        // 旧版默认 #343044 视同未自定义，加载时迁移到纯黑默认。
+        let legacy = AppConfig::from_toml_str("anno_label_box_color = \"#343044\"\n");
+        assert_eq!(
+            legacy.annotation.label_box_color,
+            crate::canvas::LABEL_BOX_COLOR
+        );
     }
 
     #[test]

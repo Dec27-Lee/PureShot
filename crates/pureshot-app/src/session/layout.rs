@@ -10,6 +10,7 @@ use pureshot_core::{is_safe_http_url, PhysicalPoint, PhysicalRect};
 use crate::canvas::{
     ArrowStyle, LineStyle, MosaicEffect, ShapeKind, StepFormat, StrokeMode, ToolKind,
 };
+use crate::color_picker::PickerTarget;
 use crate::text::{measure_text_width, TextStyle};
 use crate::theme::ToolbarTheme;
 
@@ -525,6 +526,8 @@ impl CaptureSession {
                     StyleWidget::LabelSizeBtn,
                     (72.0 * scale).round() as i32,
                 )));
+                specs.push(None);
+                specs.push(Some((StyleWidget::LabelBoxSwatch, sq)));
                 specs.push(None);
                 push_colors(&mut specs);
             }
@@ -1191,6 +1194,19 @@ impl CaptureSession {
                 }
                 StyleWidget::ClearAllBtn => {
                     self.canvas.clear_annotations();
+                    self.style_popover = StylePopover::None;
+                }
+                StyleWidget::LabelBoxSwatch => {
+                    let anchor = self
+                        .style_bar_layout()
+                        .and_then(|bar| {
+                            bar.items
+                                .iter()
+                                .find(|it| it.widget == StyleWidget::LabelBoxSwatch)
+                                .map(|it| it.rect)
+                        })
+                        .unwrap_or_else(|| PhysicalRect::new(pt.x, pt.y, 28, 28));
+                    self.open_color_picker_for(PickerTarget::LabelBox, None, anchor);
                     self.style_popover = StylePopover::None;
                 }
                 StyleWidget::ActiveSwatch => {
