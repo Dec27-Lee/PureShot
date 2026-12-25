@@ -533,6 +533,10 @@ impl AppController {
             };
             (snapshot, None, Some(viewport))
         } else {
+            if toast::hide_capture_feedback() {
+                // 等待桌面合成移除延迟胶囊与活动提示，再采集屏幕。
+                let _ = unsafe { DwmFlush() };
+            }
             let mut snapshot = match capture_desktop(&monitors) {
                 Ok(frame) => frame,
                 Err(err) => {

@@ -7,7 +7,8 @@
 //! 底部按钮打开历史目录。
 
 use std::cell::RefCell;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -67,8 +68,8 @@ pub fn record(image: &CGImage) -> Option<PathBuf> {
         .duration_since(UNIX_EPOCH)
         .ok()?
         .as_millis();
-    let path = unique_history_path(&dir, millis);
-    fs::write(&path, data.to_vec()).ok()?;
+    let bytes = data.to_vec();
+    let path = write_history_file(&dir, millis, &bytes)?;
     // 写入后立刻清理，避免目录无限增长；失败只忽略，等下次记录再清理。
     prune_history_dir(
         &dir,
@@ -103,16 +104,31 @@ fn history_file_name(unix_millis: u128) -> String {
     format!("{unix_millis:013}.png")
 }
 
-/// 在目录中选一个不存在的文件名；同一毫秒内多次截图时顺延毫秒，避免覆盖。
-fn unique_history_path(dir: &Path, unix_millis: u128) -> PathBuf {
-    let mut millis = unix_millis;
-    loop {
-        let path = dir.join(history_file_name(millis));
-        if !path.exists() {
-            return path;
+/// 同一毫秒内并发占名的最多尝试次数；超出后放弃本次写入，避免无限循环。
+const MAX_HISTORY_NAME_ATTEMPTS: u128 = 1000;
+
+/// 以独占方式创建历史文件并写入数据，返回写入路径。
+///
+/// 用 `create_new` 原子占名：后台长截图线程与主线程可能在同一毫秒记录，
+/// 只检查路径是否存在再写入会让两边选中同一文件名并互相覆盖。文件名已被
+/// 占用时顺延毫秒重试，保持「文件名升序即时间升序」的清理前提。
+fn write_history_file(dir: &Path, unix_millis: u128, data: &[u8]) -> Option<PathBuf> {
+    for offset in 0..MAX_HISTORY_NAME_ATTEMPTS {
+        let path = dir.join(history_file_name(unix_millis + offset));
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        };
+        if file.write_all(data).is_err() {
+            // 写入失败时清掉刚占名的空文件，避免留下损坏历史。
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return None;
         }
-        millis += 1;
+        return Some(path);
     }
+    None
 }
 
 /// 列出目录中的 PNG 文件名，按文件名升序（由旧到新）；目录不存在或不可读时返回空。
@@ -464,6 +480,23 @@ mod tests {
         // 正常配置值原样生效，避免继续固定为 50。
         assert_eq!(effective_history_limit(20), 20);
         assert_eq!(effective_history_limit(500), 500);
+    }
+
+    #[test]
+    fn same_millisecond_records_use_distinct_paths() {
+        let dir = TestDir::new("same-millis");
+        let first =
+            write_history_file(dir.path(), 1_700_000_000_000, b"first").expect("首次写入失败");
+        let second =
+            write_history_file(dir.path(), 1_700_000_000_000, b"second").expect("二次写入失败");
+
+        assert_ne!(first, second, "同一毫秒的两次记录不能选中同一路径");
+        assert_eq!(
+            second,
+            dir.path().join(history_file_name(1_700_000_000_001))
+        );
+        assert_eq!(fs::read(&first).expect("读取首个文件失败"), b"first");
+        assert_eq!(fs::read(&second).expect("读取第二个文件失败"), b"second");
     }
 
     #[test]

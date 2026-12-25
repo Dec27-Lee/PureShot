@@ -78,12 +78,18 @@ define_class!(
                 &ivars.image,
                 ivars.pixel_size,
             );
-            image.drawInRect_fromRect_operation_fraction(
-                bounds,
-                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
-                NSCompositingOperation::SourceOver,
-                1.0,
-            );
+            // 视图是 flipped 的：不用 respectFlipped 变体时图片会上下颠倒。
+            // SAFETY: 目标/来源矩形与合成参数均有效；hints 传 `None` 使用默认行为。
+            unsafe {
+                image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                    bounds,
+                    NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
+                    NSCompositingOperation::SourceOver,
+                    1.0,
+                    true,
+                    None,
+                );
+            }
 
             // 整屏压暗，再把选区内画面以原亮度盖回去。
             NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.38).setFill();
@@ -100,12 +106,18 @@ define_class!(
                     &cropped,
                     NSSize::new(pixel_width(&cropped), pixel_height(&cropped)),
                 );
-                cropped_image.drawInRect_fromRect_operation_fraction(
-                    ns_rect(selection),
-                    NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
-                    NSCompositingOperation::SourceOver,
-                    1.0,
-                );
+                // 同整屏图：flipped 视图必须显式 respectFlipped，避免选区预览上下颠倒。
+                // SAFETY: 同上一处绘制；hints 传 `None` 使用默认行为。
+                unsafe {
+                    cropped_image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                        ns_rect(selection),
+                        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
+                        NSCompositingOperation::SourceOver,
+                        1.0,
+                        true,
+                        None,
+                    );
+                }
             }
             draw_border(ns_rect(selection));
         }

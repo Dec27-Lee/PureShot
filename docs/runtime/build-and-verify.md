@@ -50,7 +50,7 @@ cargo build --release -p pureshot-core -p pureshot-stitch -p pureshot-ui
 cargo check --target aarch64-apple-darwin -p pureshot-core -p pureshot-stitch -p pureshot-ui --all-targets
 ```
 
-macOS 壳层（`pureshot-app-macos`）由 `macos-app` Job 构建，已于 run 51709361544 / 51724683660 真实通过（157 个单测 0 失败）：
+macOS 壳层（`pureshot-app-macos`）由 `macos-app` Job 构建，run 51709361544（152 个单测）与 run 51724683660（157 个单测）均真实通过、0 失败：
 
 ```bash
 cargo clippy -p pureshot-app-macos --all-targets -- -D warnings

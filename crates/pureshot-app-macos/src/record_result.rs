@@ -182,9 +182,18 @@ fn export_file_name(video: &Path) -> String {
 
 /// 两个路径是否指向同一个文件。
 ///
-/// 优先用 `std::fs::canonicalize` 解析符号链接与 `..`（macOS 上 `/var`
-/// 实际指向 `/private/var`），解析失败时退回字面比较。
+/// 优先比较文件元数据里的设备号与 inode：大小写不敏感卷（macOS 默认 APFS）
+/// 和 Unicode 归一化差异不会改变同一文件的判定。任一侧不存在时退回
+/// `std::fs::canonicalize` 解析符号链接与 `..`（macOS 上 `/var` 实际指向
+/// `/private/var`），解析失败时退回字面比较。
 fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if let (Ok(meta_a), Ok(meta_b)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+        // inode 为 0 表示文件系统不提供稳定的 inode（部分网络卷），不能据此下结论。
+        if meta_a.ino() != 0 {
+            return meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino();
+        }
+    }
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(canonical_a), Ok(canonical_b)) => canonical_a == canonical_b,
         _ => a == b,
@@ -938,12 +947,53 @@ mod tests {
         std::fs::write(&other, b"mov").expect("写入测试文件失败");
 
         assert!(same_file(&video, &video));
-        // 含 `..` 的等价路径必须先规范化再比较，否则会误判为不同文件。
+        // 含 `..` 的等价路径必须解析到同一文件，否则会误判为不同文件。
         assert!(same_file(
             &video,
             &dir.join("sub").join("..").join("record.mov")
         ));
         assert!(!same_file(&video, &other));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_file_matches_different_spellings() {
+        let dir = std::env::temp_dir().join(format!(
+            "pureshot-same-file-spellings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).expect("创建测试目录失败");
+        let video = dir.join("record.mov");
+        std::fs::write(&video, b"mov").expect("写入测试文件失败");
+
+        // `./`、`..`、重复分隔符与尾随斜杠都指向同一文件。
+        assert!(same_file(&dir.join(".").join("record.mov"), &video));
+        assert!(same_file(
+            &dir.join("sub").join("..").join("record.mov"),
+            &video
+        ));
+        assert!(same_file(
+            &dir.join("sub").join("..").join(".").join("record.mov"),
+            &video
+        ));
+        assert!(same_file(&video.join(""), &video));
+
+        // 大小写不敏感卷（macOS 默认 APFS）上大小写不同仍是同一文件；
+        // 大小写敏感卷无法构造该场景，跳过断言。
+        let upper = dir.join("RECORD.MOV");
+        if std::fs::metadata(&upper).is_ok() {
+            assert!(same_file(&upper, &video));
+        }
+
+        // 归一化不敏感的卷上 NFC / NFD 两种拼写也是同一文件。
+        let composed = dir.join("caf\u{e9}.mov");
+        std::fs::write(&composed, b"mov").expect("写入测试文件失败");
+        let decomposed = dir.join("cafe\u{301}.mov");
+        if std::fs::metadata(&decomposed).is_ok() {
+            assert!(same_file(&composed, &decomposed));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

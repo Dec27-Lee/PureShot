@@ -19,9 +19,9 @@ use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAlert, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSButtonType,
-    NSControlStateValueOff, NSControlStateValueOn, NSFont, NSLineBreakMode, NSModalResponseOK,
-    NSOpenPanel, NSPopUpButton, NSSecureTextField, NSTabView, NSTabViewItem, NSTextField, NSView,
-    NSWindow, NSWindowStyleMask, NSWorkspace,
+    NSControl, NSControlStateValueOff, NSControlStateValueOn, NSFont, NSLineBreakMode,
+    NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSSecureTextField, NSTabView, NSTabViewItem,
+    NSTextField, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     MainThreadMarker, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
@@ -113,6 +113,18 @@ define_class!(
         fn reset_settings(&self, _sender: Option<&AnyObject>) {
             reset_settings_to_defaults();
         }
+
+        /// 下拉框选中项变化：按 tag 记下用户真正改过哪一项。
+        ///
+        /// 不能只比较「当前下标是否等于按原值算出的下标」——原值不在档位里时
+        /// 显示项也是那个最近档位，用户主动选中它就会与「未改动」混淆。
+        #[unsafe(method(popupChanged:))]
+        fn popup_changed(&self, sender: Option<&AnyObject>) {
+            let tag = sender
+                .and_then(|sender| sender.downcast_ref::<NSControl>())
+                .map_or(0, |control| control.tag());
+            POPUP_DIRTY.with(|dirty| dirty.borrow_mut().mark(tag));
+        }
     }
 );
 
@@ -122,6 +134,40 @@ impl SettingsTarget {
         // SAFETY: NSObject 的 init 签名正确。
         unsafe { msg_send![super(this), init] }
     }
+}
+
+/// 下拉框的「用户改动」脏位。保存时只有改动过的项才写所选档位，
+/// 其余沿用打开设置时的原值。
+#[derive(Clone, Copy, Default)]
+struct PopupDirty {
+    theme: bool,
+    delay: bool,
+    history: bool,
+    lang: bool,
+}
+
+impl PopupDirty {
+    fn mark(&mut self, tag: isize) {
+        match tag {
+            1 => self.theme = true,
+            2 => self.delay = true,
+            3 => self.history = true,
+            4 => self.lang = true,
+            _ => {}
+        }
+    }
+}
+
+thread_local! {
+    /// 设置窗口只有一个，脏位按 tag 记在线程局部；`apply()` 套用配置时清空。
+    static POPUP_DIRTY: RefCell<PopupDirty> = const {
+        RefCell::new(PopupDirty {
+            theme: false,
+            delay: false,
+            history: false,
+            lang: false,
+        })
+    };
 }
 
 /// 「通用」页控件。
@@ -192,18 +238,22 @@ impl SettingsControls {
             .selectItemAtIndex(key_index(&LANG_KEYS, &config.translate_target_lang) as isize);
         // 记录本次套用的原值，保存时用于区分「用户改过」与「只是显示吸附到档位」。
         *self.applied.borrow_mut() = config.clone();
+        // 程序化选择不算用户改动，基线更新后清空脏位。
+        POPUP_DIRTY.with(|dirty| *dirty.borrow_mut() = PopupDirty::default());
     }
 
     /// 从控件读取当前值，构造待保存的配置。
     ///
-    /// 下拉项与打开设置时一致时视为未改动，原样沿用 [`Self::applied`] 里的值，
-    /// 避免把共享配置里的合法值（如 `history_limit = 20`、
-    /// `capture_delay_ms = 500`、Windows 的 `translate_target_lang = "fr"`）
-    /// 吸附到最近档位；改动过的下拉项才写入所选档位。
+    /// 只有用户真正动过的下拉项才写所选档位（由 [`POPUP_DIRTY`] 记录）；
+    /// 未改动的一律沿用 [`Self::applied`] 里的原值，避免把共享配置里的合法值
+    /// （如 `history_limit = 20`、`capture_delay_ms = 500`、Windows 的
+    /// `translate_target_lang = "fr"`）吸附到最近档位。
     fn read_config(&self) -> AppConfig {
         let applied = self.applied.borrow();
+        let dirty = POPUP_DIRTY.with(|dirty| *dirty.borrow());
         let mut config = merge_popup_selection(
             &applied,
+            dirty,
             selected_item(&self.general.theme_popup, THEME_KEYS.len()),
             selected_item(&self.general.delay_popup, DELAY_MILLIS.len()),
             selected_item(&self.general.history_popup, HISTORY_LIMITS.len()),
@@ -221,45 +271,57 @@ impl SettingsControls {
 
 /// 把下拉项当前选择合并进打开设置时的配置。
 ///
-/// 选中项与「按原值算出的显示项」一致时视为未改动，沿用原值；否则取所选档位。
+/// `dirty` 标记用户动过哪些下拉项：动过的写所选档位，没动过的沿用原值。
 /// 文本与开关类控件不参与这里，由调用方按控件当前值覆盖。
 fn merge_popup_selection(
     applied: &AppConfig,
+    dirty: PopupDirty,
     theme: usize,
     delay: usize,
     history: usize,
     lang: usize,
 ) -> AppConfig {
     AppConfig {
-        history_limit: popup_value_or_original(&HISTORY_LIMITS, applied.history_limit, history),
-        ui_theme: popup_key_or_original(&THEME_KEYS, &applied.ui_theme, theme),
-        capture_delay_ms: popup_value_or_original(&DELAY_MILLIS, applied.capture_delay_ms, delay),
+        history_limit: popup_value_or_original(
+            &HISTORY_LIMITS,
+            applied.history_limit,
+            history,
+            dirty.history,
+        ),
+        ui_theme: popup_key_or_original(&THEME_KEYS, &applied.ui_theme, theme, dirty.theme),
+        capture_delay_ms: popup_value_or_original(
+            &DELAY_MILLIS,
+            applied.capture_delay_ms,
+            delay,
+            dirty.delay,
+        ),
         translate_target_lang: popup_key_or_original(
             &LANG_KEYS,
             &applied.translate_target_lang,
             lang,
+            dirty.lang,
         ),
         ..applied.clone()
     }
 }
 
-/// 数值下拉项的保存值：选中项仍是原值对应的显示项时返回原值。
-fn popup_value_or_original(values: &[u32], original: u32, selected: usize) -> u32 {
+/// 数值下拉项的保存值：用户没动过时沿用原值，动过则取所选档位。
+fn popup_value_or_original(values: &[u32], original: u32, selected: usize, changed: bool) -> u32 {
     let selected = selected.min(values.len().saturating_sub(1));
-    if selected == nearest_index(values, original) {
-        original
-    } else {
+    if changed {
         values[selected]
+    } else {
+        original
     }
 }
 
-/// 键值下拉项的保存值：选中项仍是原值对应的显示项时返回原值。
-fn popup_key_or_original(keys: &[&str], original: &str, selected: usize) -> String {
+/// 键值下拉项的保存值：用户没动过时沿用原值，动过则取所选项。
+fn popup_key_or_original(keys: &[&str], original: &str, selected: usize, changed: bool) -> String {
     let selected = selected.min(keys.len().saturating_sub(1));
-    if selected == key_index(keys, original) {
-        original.to_string()
-    } else {
+    if changed {
         keys[selected].to_string()
+    } else {
+        original.to_string()
     }
 }
 
@@ -310,10 +372,10 @@ impl SettingsWindow {
         let config = AppConfig::load();
 
         // 页面创建完控件后统一套用磁盘配置，首次打开即为当前值。
-        let (general, general_controls) = general_page(mtm);
+        let (general, general_controls) = general_page(mtm, target_object);
         let (save, save_controls) = save_page(mtm, target_object);
         let shortcuts = shortcuts_page(mtm);
-        let (translate, translate_controls) = translate_page(mtm);
+        let (translate, translate_controls) = translate_page(mtm, target_object);
         let about = about_page(mtm, target_object);
 
         let tab_view = NSTabView::initWithFrame(
@@ -397,11 +459,14 @@ fn page_view(mtm: MainThreadMarker) -> Retained<NSView> {
 }
 
 /// 「通用」页：外观、截图延迟与历史保留条数。
-fn general_page(mtm: MainThreadMarker) -> (Retained<NSView>, GeneralControls) {
+fn general_page(mtm: MainThreadMarker, target: &AnyObject) -> (Retained<NSView>, GeneralControls) {
     let view = page_view(mtm);
     let theme_popup = add_labeled_popup(&view, mtm, 0, "外观", &THEME_TITLES);
     let delay_popup = add_labeled_popup(&view, mtm, 1, "截图延迟", &DELAY_TITLES);
     let history_popup = add_labeled_popup(&view, mtm, 2, "历史保留", &HISTORY_TITLES);
+    wire_popup(&theme_popup, 1, target);
+    wire_popup(&delay_popup, 2, target);
+    wire_popup(&history_popup, 3, target);
     (
         view,
         GeneralControls {
@@ -499,7 +564,10 @@ fn shortcuts_page(mtm: MainThreadMarker) -> Retained<NSView> {
 }
 
 /// 「翻译」页：接口地址、API Key、模型名与目标语言。
-fn translate_page(mtm: MainThreadMarker) -> (Retained<NSView>, TranslateControls) {
+fn translate_page(
+    mtm: MainThreadMarker,
+    target: &AnyObject,
+) -> (Retained<NSView>, TranslateControls) {
     let view = page_view(mtm);
 
     add_row_label(&view, mtm, 0, "接口地址");
@@ -512,6 +580,7 @@ fn translate_page(mtm: MainThreadMarker) -> (Retained<NSView>, TranslateControls
     let model_field = add_text_field(&view, mtm, 2);
 
     let target_lang_popup = add_labeled_popup(&view, mtm, 3, "目标语言", &LANG_TITLES);
+    wire_popup(&target_lang_popup, 4, target);
 
     (
         view,
@@ -672,6 +741,19 @@ fn add_labeled_popup(
     popup
 }
 
+/// 给下拉框绑定「用户改动」通知：选中项变化时按 tag 标记脏位。
+///
+/// 程序化调用 `selectItemAtIndex` 不会触发 action，因此套用配置不会误标为改动。
+fn wire_popup(popup: &NSPopUpButton, tag: isize, target: &AnyObject) {
+    popup.setTag(tag);
+    // SAFETY: target 由 SettingsWindow 强持有，覆盖 popup 的存活期；action 指向
+    // 本类已实现的方法，签名与 sender 约定一致。
+    unsafe {
+        popup.setTarget(Some(target));
+        popup.setAction(Some(sel!(popupChanged:)));
+    }
+}
+
 /// 添加一行可编辑文本框，返回控件引用。
 fn add_text_field(view: &NSView, mtm: MainThreadMarker, row: usize) -> Retained<NSTextField> {
     let field = NSTextField::initWithFrame(
@@ -716,10 +798,18 @@ fn save_settings_from_controls() {
         return;
     };
     match config.save() {
-        Ok(()) => show_alert(
-            "设置已保存",
-            &format!("配置已写入 {}", config_store::config_path().display()),
-        ),
+        Ok(()) => {
+            // 保存成功后刷新基线：同一次打开里再次保存不应再用打开时的旧原值判断改动。
+            SETTINGS_WINDOW.with(|slot| {
+                if let Some(settings) = slot.borrow().as_ref() {
+                    settings.controls.apply(&config);
+                }
+            });
+            show_alert(
+                "设置已保存",
+                &format!("配置已写入 {}", config_store::config_path().display()),
+            )
+        }
         Err(error) => show_alert("保存设置失败", &error.to_string()),
     }
 }
@@ -947,6 +1037,7 @@ mod tests {
         };
         let merged = merge_popup_selection(
             &original,
+            PopupDirty::default(),
             key_index(&THEME_KEYS, &original.ui_theme),
             nearest_index(&DELAY_MILLIS, original.capture_delay_ms),
             nearest_index(&HISTORY_LIMITS, original.history_limit),
@@ -963,12 +1054,51 @@ mod tests {
             ..AppConfig::default()
         };
         // 依次选择「浅色 / 2 秒 / 200 张 / 韩文」。
-        let merged = merge_popup_selection(&original, 1, 2, 3, 4);
+        let dirty = PopupDirty {
+            theme: true,
+            delay: true,
+            history: true,
+            lang: true,
+        };
+        let merged = merge_popup_selection(&original, dirty, 1, 2, 3, 4);
         assert_eq!(merged.ui_theme, "light");
         assert_eq!(merged.capture_delay_ms, DELAY_MILLIS[2]);
         assert_eq!(merged.history_limit, HISTORY_LIMITS[3]);
         assert_eq!(merged.translate_target_lang, "ko");
         // 未改动的文本类字段仍沿用原配置。
         assert_eq!(merged.filename_template, original.filename_template);
+    }
+
+    #[test]
+    fn reselecting_displayed_tier_applies_it() {
+        // 原值 20 在列表里显示为「10 张」；用户主动选中这一项时必须写入 10，
+        // 不能被当成「未改动」继续保留 20（否则界面显示与实际生效值长期不一致）。
+        let original = AppConfig {
+            history_limit: 20,
+            translate_target_lang: "fr".to_string(),
+            ..AppConfig::default()
+        };
+        let dirty = PopupDirty {
+            history: true,
+            lang: true,
+            ..PopupDirty::default()
+        };
+        let merged = merge_popup_selection(
+            &original,
+            dirty,
+            key_index(&THEME_KEYS, &original.ui_theme),
+            nearest_index(&DELAY_MILLIS, original.capture_delay_ms),
+            nearest_index(&HISTORY_LIMITS, original.history_limit),
+            key_index(&LANG_KEYS, &original.translate_target_lang),
+        );
+        assert_eq!(
+            merged.history_limit, HISTORY_LIMITS[0],
+            "选中「10 张」应写入 10"
+        );
+        assert_eq!(
+            merged.translate_target_lang,
+            LANG_KEYS[key_index(&LANG_KEYS, &original.translate_target_lang)],
+            "选中显示项应写入该项对应的键"
+        );
     }
 }

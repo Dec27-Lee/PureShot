@@ -810,10 +810,23 @@ impl OverlayView {
         pasteboard.clearContents();
         // SAFETY: PNG 是合法的粘贴板类型常量。
         let copied = unsafe { pasteboard.setData_forType(Some(&data), NSPasteboardTypePNG) };
-        // 只有真正写入粘贴板才算确认；写失败时保持未确认，不回传结果。
-        if copied {
-            self.store_result(&cropped);
+        // 只有真正写入粘贴板才算确认；写失败时保持覆盖层不关闭，让用户重试或改用保存。
+        // 自动保存副本在写入前已经产生，重试只会按序号新增文件，不会覆盖。
+        if !copied {
+            // 粘贴板内容已被清空，必须明确告知，避免用户以为已经复制成功。
+            // 覆盖层位于屏保级，警示框必须同级或更高，否则会被压在覆盖层之后。
+            let alert = NSAlert::new(self.mtm());
+            alert.setMessageText(&NSString::from_str("复制失败"));
+            alert.setInformativeText(&NSString::from_str(
+                "无法写入剪贴板，请重试或改用「保存」。",
+            ));
+            alert.addButtonWithTitle(&NSString::from_str("好"));
+            alert.window().setLevel(NSScreenSaverWindowLevel + 1);
+            alert.runModal();
+            self.restore_focus();
+            return;
         }
+        self.store_result(&cropped);
         self.close();
     }
 
@@ -830,6 +843,8 @@ impl OverlayView {
         let mtm = self.mtm();
         let panel = NSSavePanel::savePanel(mtm);
         panel.setNameFieldStringValue(&NSString::from_str("PureShot.png"));
+        // 覆盖层位于屏保级，保存面板必须同级或更高，否则会被压在覆盖层之后。
+        panel.setLevel(NSScreenSaverWindowLevel + 1);
         if panel.runModal() != NSModalResponseOK {
             return;
         }

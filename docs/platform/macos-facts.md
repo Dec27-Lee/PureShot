@@ -5,8 +5,7 @@
 ## 0. 当前实现状态（2026-12-25）
 
 - `crates/pureshot-app-macos` 已在截图 MVP 之上补齐 Windows 全部功能面。以下模块均通过 Windows 本机
-  `aarch64-apple-darwin` 交叉 check/clippy（Rust 1.100.1 与 CI 同版本 1.101.0），共 152 个 `#[test]`
-  已编译；**尚未在真实 macOS 上运行任何单测或交互**：
+  `aarch64-apple-darwin` 交叉 check/clippy（Rust 1.100.1 与 CI 同版本 1.101.0）；**157 个单测已在 CI 真实运行并全部通过（run 51724683660），但真实 Mac 上的交互仍未验收**：
   - `config_store.rs`：Application Support 配置目录、原子写入、旧配置迁移。
   - `app_config.rs`：配置模型与合并式 TOML 读写（保留未知 Windows 键与注释）、文件名模板展开。
   - `hotkey.rs`：Carbon `RegisterEventHotKey` 注册/注销、事件回调、热键字符串解析。
@@ -16,7 +15,7 @@
   - `overlay.rs`：选区覆盖层 + 13 按钮工具栏与属性行、数字键工具切换、元素吸附与窗口悬停高亮/单击选中。
   - `snap.rs`：窗口目标枚举与边缘吸附（Quartz 全局坐标换算到显示器局部）。
   - `pin.rs`：贴图窗口（拖动/滚轮缩放/双击或 Esc 关闭/多窗口）。
-  - `history.rs`：截图历史（PNG 落盘、最多 50 条清理、原生列表窗口）。
+  - `history.rs`：截图历史（PNG 落盘、按配置 `history_limit` 清理、原生列表窗口）。
   - `ocr.rs`：Vision 同步 OCR（zh-Hans/en-US、版面排序拼接）；`translate.rs`：OpenAI 兼容翻译（同步 POST、配置读取）。
   - `long_capture.rs`：辅助功能权限检查 + CGEvent 滚动注入 + 共享拼接算法。
   - `recording.rs`：AVCaptureScreenInput + AVCaptureMovieFileOutput 录屏；`record_result.rs`：AVPlayer 预览、

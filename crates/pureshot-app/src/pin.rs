@@ -1354,17 +1354,18 @@ fn sample_bilinear_bgra(
 
 fn parse_hex_color(s: &str) -> Option<Rgba> {
     let hex = s.strip_prefix('#')?;
+    // 用 get 按字符边界取子串：字节长度命中分支但含多字节字符时返回 None 而不是 panic。
     match hex.len() {
         6 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let r = u8::from_str_radix(hex.get(0..2)?, 16).ok()?;
+            let g = u8::from_str_radix(hex.get(2..4)?, 16).ok()?;
+            let b = u8::from_str_radix(hex.get(4..6)?, 16).ok()?;
             Some(Rgba::new(r, g, b, 255))
         }
         3 => {
-            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            let r = u8::from_str_radix(hex.get(0..1)?, 16).ok()? * 17;
+            let g = u8::from_str_radix(hex.get(1..2)?, 16).ok()? * 17;
+            let b = u8::from_str_radix(hex.get(2..3)?, 16).ok()? * 17;
             Some(Rgba::new(r, g, b, 255))
         }
         _ => None,
@@ -1507,6 +1508,17 @@ mod tests {
         assert_eq!(blue_grid(&f), vec![2, 1, 4, 3, 6, 5]);
         flip_frame_vertical(&mut f);
         assert_eq!(blue_grid(&f), vec![6, 5, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn parse_hex_color_rejects_non_ascii_without_panicking() {
+        // 「中文」是 6 字节，会命中 6 位分支；必须安全返回 None 而不是在非字符边界 panic。
+        assert_eq!(parse_hex_color("#中文"), None);
+        assert_eq!(parse_hex_color("#中"), None);
+        assert_eq!(
+            parse_hex_color("#12ab34"),
+            Some(Rgba::new(0x12, 0xAB, 0x34, 255))
+        );
     }
 
     #[test]

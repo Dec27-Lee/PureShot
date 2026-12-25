@@ -54,6 +54,8 @@
 ## 9. 窗口与进程
 
 - 窗口类名统一 `PureShot.*` 前缀（如 `PureShot.OverlayWindow`、`PureShot.SettingsWindow`）。
+- 无边框窗口处理 `WM_NCCALCSIZE`：`wParam≠0` 时 `lParam` 是 `NCCALCSIZE_PARAMS*`，`rgrc[0]` 已是本次提议的新窗口矩形，`rgrc[1]` 是移动前的旧矩形。**非最大化时不要改写 `rgrc[0]`**；把 `rgrc[1]` 写回会让拖动/缩放后客户区停留在旧尺寸（右侧或底部留白、点击命中偏移）。只有最大化分支需要把 `rgrc[0]` 对齐显示器工作区。
+- 窗口带 `WS_EX_LAYERED` 却没有 `SetLayeredWindowAttributes` 或 `UpdateLayeredWindow` 时整窗不可见（不是「全透明」而是不绘制）。不需要分层合成的自绘浮层（如延迟截图倒计时胶囊）去掉该样式即可正常显示，点击穿透由 `WM_NCHITTEST` 返回 `HTTRANSPARENT` 保证。
 - 单实例锁：`CreateMutexW(Local\PureShot.SingleInstance)`；更新后新进程带 `--after-update`，需等旧进程释放锁再接管。
 - 托盘：`Shell_NotifyIcon` + 自定义消息（`WM_TRAY_ICON`）；双击与右键菜单在控制器窗口处理。
 - 文件保存对话框：`IFileDialog`（`comdlg32`，延迟加载）。

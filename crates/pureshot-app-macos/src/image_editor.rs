@@ -910,12 +910,18 @@ define_class!(
             if let Some(image) = self.preview_image() {
                 // 原图与预览图尺寸一致，绘制到适配矩形；Retina 由 AppKit 缩放。
                 let ns_image = NSImage::initWithCGImage_size(NSImage::alloc(), &image, pixel_size);
-                ns_image.drawInRect_fromRect_operation_fraction(
-                    ns_rect(fit),
-                    NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
-                    NSCompositingOperation::SourceOver,
-                    1.0,
-                );
+                // 视图是 flipped 的：不用 respectFlipped 变体时预览会上下颠倒。
+                // SAFETY: 目标/来源矩形与合成参数均有效；hints 传 `None` 使用默认行为。
+                unsafe {
+                    ns_image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                        ns_rect(fit),
+                        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
+                        NSCompositingOperation::SourceOver,
+                        1.0,
+                        true,
+                        None,
+                    );
+                }
             }
 
             // 裁剪覆盖层压在图片之上、工具栏之下。
@@ -1560,6 +1566,8 @@ impl EditorView {
                 "保存失败",
                 "无法写入所选位置，请换一个目录或检查磁盘空间后重试。",
             );
+            // 失败提示框关闭后重新把焦点还给编辑视图，避免后续快捷键失效。
+            self.restore_focus();
         }
     }
 
