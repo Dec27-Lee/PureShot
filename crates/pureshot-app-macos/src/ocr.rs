@@ -132,22 +132,26 @@ pub fn recognize(image: &CGImage, languages: &[&str]) -> Result<String, OcrError
 /// 行内直接拼接文字，行间用 `\n`。空输入返回空字符串，不 panic。
 fn join_boxes(mut boxes: Vec<(f64, f64, String)>) -> String {
     // total_cmp 对 NaN 也有确定顺序，避免 partial_cmp 返回 None 时的分支。
-    boxes.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.total_cmp(&b.0)));
-
-    let mut lines: Vec<String> = Vec::new();
-    let mut current_line_y: Option<f64> = None;
-    for (_, y, text) in boxes {
-        match current_line_y {
-            Some(line_y) if line_y - y <= SAME_LINE_Y_TOLERANCE => {
-                if let Some(line) = lines.last_mut() {
-                    line.push_str(&text);
-                }
-            }
-            _ => {
-                current_line_y = Some(y);
-                lines.push(text);
-            }
+    // 先按 y 从大到小分组：Vision 原点在左下，y 越大越靠上。
+    boxes.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut rows: Vec<Vec<(f64, f64, String)>> = Vec::new();
+    for item in boxes {
+        match rows.last_mut() {
+            // 与行首比较，避免逐个元素累计漂移。
+            Some(row) if row[0].1 - item.1 <= SAME_LINE_Y_TOLERANCE => row.push(item),
+            _ => rows.push(vec![item]),
         }
+    }
+
+    // 同一行内按 x 从小到大拼接，保证从左到右的阅读顺序。
+    let mut lines = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        row.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut line = String::new();
+        for (_, _, text) in row {
+            line.push_str(&text);
+        }
+        lines.push(line);
     }
     lines.join("\n")
 }

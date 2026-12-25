@@ -2355,7 +2355,7 @@ mod tests {
         .is_valid(60, 40));
         assert!(!(StripSelection {
             orientation: StripOrientation::Vertical,
-            start: 50,
+            start: 15,
             end: 60,
         })
         .is_valid(60, 40));

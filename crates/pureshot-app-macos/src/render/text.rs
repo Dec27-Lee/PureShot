@@ -324,7 +324,7 @@ mod tests {
     fn style_specs_keep_shared_pixel_sizes() {
         assert_eq!(TextStyle::UiBody.spec(1.0).size_px, 14.0);
         assert_eq!(TextStyle::UiTitle.spec(1.5).size_px, 31.0);
-        assert_eq!(TextStyle::MonoRegular.spec(1.0).family, "Menlo");
+        assert_eq!(mac_spec(TextStyle::MonoRegular, 1.0).family, "Menlo");
         assert_eq!(
             TextStyle::UiBody.spec(0.5).size_px,
             TextStyle::UiBody.spec(1.0).size_px
