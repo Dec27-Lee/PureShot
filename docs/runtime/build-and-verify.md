@@ -129,11 +129,12 @@ panic = "unwind"
 `.github/workflows/ci.yml` 的 Windows Job 为 `windows-build`（同文件另含已真实运行的 `macos-pure-crates` 与 `macos-app`，见下节）：
 
 - push 到 `dev` / `main` / `release/**`，以及向这些分支发起 pull request：跑三件套门禁 + release 构建，上传 `pureshot.exe` 工件。
-- push `v*` 标签：进入 Release 流程。`windows-build` 与 `macos-app` 各自汇出带版本号的发行附件，全部构建成功后由独立的 `publish-release` Job 汇总创建 Release，正文取自 `CHANGELOG.md` 的 `## X.Y.Z` 章节：
-  - `PureShot-X.Y.Z-windows-x64.exe` 与同名 `.sha256`
-  - `pureshot.exe` 与 `pureshot.exe.sha256`（应用内更新按固定文件名拼接下载地址，必须保留）
-  - `PureShot-X.Y.Z-macos-arm64-experimental.zip` 与同名 `.sha256`（macOS 尚未真机验收，文件名保留 `experimental`）
-- 非法 tag、缺少文件或章节时直接失败；任一平台构建失败则不创建 Release（`publish-release` 依赖两个 Job）。实际结果以 Actions 日志为准。
+- push `v*` 标签：进入 Release 流程。`windows-build` 与 `macos-app` 各自汇出带版本号的发行附件：
+  - `publish-release`（只依赖 `windows-build`）创建 Release 并上传 Windows 附件与正文；
+    `pureshot.exe` 与 `pureshot.exe.sha256` 必须保留（应用内更新按固定文件名拼接下载地址）。
+  - `publish-macos-assets`（依赖两个构建）在 macOS 构建成功时把 macOS 附件补挂到同一个 Release。
+    macOS 是实验版，其 runner 排队或被取消不影响已发布的 Windows 附件。
+  - 附件命名：`PureShot-X.Y.Z-windows-x64.exe`、`PureShot-X.Y.Z-macos-arm64-experimental.zip`，均附 `.sha256`。
 - 当前工作流没有自动体积检查步骤。
 
 **已发布的首次运行证据（2026-12-25）**：标签 `v1.0.0`（指向 `75f1eb4`），Actions run 51745924683 attempt 2 通过，Release

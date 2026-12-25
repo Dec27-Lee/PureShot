@@ -271,11 +271,11 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    name: Publish GitHub Release
-    # 只有发版标签才创建 Release；两个平台的构建都成功后才汇总上传，
-    # 避免两个 Job 并发创建同一个 Release 产生冲突。
+    name: Publish GitHub Release (Windows)
+    # 只依赖 Windows 构建：Windows 是正式支持平台，不能被 macOS 的 runner 排队
+    # 或失败拖住（已多次出现 macOS runner 长时间不分配、作业被平台取消）。
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows-build, macos-app]
+    needs: [windows-build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -284,12 +284,6 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: release-assets-windows
-          path: dist
-
-      - name: Download macOS assets
-        uses: actions/download-artifact@v4
-        with:
-          name: release-assets-macos
           path: dist
 
       - name: Publish release
@@ -305,5 +299,27 @@ jobs:
             dist/pureshot.exe.sha256
             dist/PureShot-*-windows-x64.exe
             dist/PureShot-*-windows-x64.exe.sha256
+
+  publish-macos-assets:
+    name: Attach macOS assets
+    # macOS 是实验版：构建成功才把附件补挂到同一个 Release；排队或失败都不影响
+    # 已经发布的 Windows 附件。softprops/action-gh-release 按 tag 查找已有
+    # Release 并追加文件，不覆盖正文。
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows-build, macos-app]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download macOS assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets-macos
+          path: dist
+
+      - name: Attach to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
             dist/PureShot-*-macos-arm64-experimental.zip
             dist/PureShot-*-macos-arm64-experimental.zip.sha256

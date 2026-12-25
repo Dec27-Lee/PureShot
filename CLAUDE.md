@@ -91,7 +91,7 @@
 
 1. 确认 `Cargo.toml` 版本与 `CHANGELOG.md` 最新条目同号，工作区干净。
 2. 创建与版本同号的附注标签：`git tag -a vX.Y.Z -m "PureShot vX.Y.Z: <摘要>"`。
-3. 推送标签：`git push origin vX.Y.Z`，由 `.github/workflows/ci.yml` 的 `publish-release` Job 创建 Release，上传带版本号的附件（Windows `PureShot-<ver>-windows-x64.exe` 与校验文件；macOS `PureShot-<ver>-macos-arm64-experimental.zip` 与校验文件），并保留 `pureshot.exe`／`pureshot.exe.sha256` 供应用内更新使用——更新器按固定文件名拼地址，改名即断更新。两个平台的构建都成功后才发布；任一构建失败则不创建 Release。
+3. 推送标签：`git push origin vX.Y.Z`。`publish-release` 在 Windows 构建成功后立即创建 Release（正文取自 `CHANGELOG.md` 的 `## X.Y.Z`，附件为带版本号的 `PureShot-<ver>-windows-x64.exe` 加校验文件，并保留 `pureshot.exe`／`pureshot.exe.sha256` 供应用内更新——更新器按固定文件名拼地址，改名即断更新）；macOS 是实验版，构建成功后才由 `publish-macos-assets` 补挂 `PureShot-<ver>-macos-arm64-experimental.zip`，其排队或失败不阻塞 Windows 发布。
 
 ## 验证
 
