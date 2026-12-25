@@ -16,7 +16,7 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
     WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_ETAG,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
 };
 
 use crate::sha256::{parse_sha256_text, Sha256};
@@ -183,7 +183,6 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
 }
 
 /// 从重定向 `Location` 头中提取 `/releases/tag/<tag>` 对应的版本标签。
-#[cfg(test)]
 pub fn extract_tag_from_redirect_location(location: &str) -> Option<String> {
     let marker = "/releases/tag/";
     let idx = location.find(marker)?;
@@ -195,7 +194,6 @@ pub fn extract_tag_from_redirect_location(location: &str) -> Option<String> {
     Some(percent_decode_basic(raw))
 }
 
-#[cfg(test)]
 fn percent_decode_basic(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -214,7 +212,6 @@ fn percent_decode_basic(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-#[cfg(test)]
 fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -224,7 +221,6 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-#[cfg(test)]
 fn location_points_to_releases_list(location: &str) -> bool {
     let clean = location
         .split(['?', '#'])
@@ -347,6 +343,64 @@ fn parse_https_url(url: &str) -> Option<(String, u16, String)> {
 // 版本检测
 // ---------------------------------------------------------------------------
 
+/// 网页版 `/releases/latest` 的重定向结果。
+///
+/// 匿名 GitHub API 按出口 IP 每小时只有 60 次额度，用尽后只能等重置；
+/// 网页路径 `https://github.com/<repo>/releases/latest` 会 302 到
+/// `/releases/tag/<tag>`（无版本时 302 到 `/releases`），不受该配额限制，
+/// 因此作为限流时的兜底检测方式。
+enum RedirectLatest {
+    Tag(String),
+    NoRelease,
+    Failed(String),
+}
+
+/// 用网页重定向查询最新版本标签；比 API 少一个 ETag，但不会被 API 配额拦住。
+fn fetch_latest_tag_via_redirect() -> RedirectLatest {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    // 关闭重定向，只读取 302 的 Location 头，避免多一次往返。
+    let opened = match open_request_inner(
+        GITHUB_HOST,
+        443,
+        &format!("/{GITHUB_REPO}/releases/latest"),
+        Some("Accept: text/html\r\n"),
+        false,
+        5_000,
+        Some(deadline),
+    ) {
+        Ok(opened) => opened,
+        Err(error) => return RedirectLatest::Failed(error),
+    };
+    let location = unsafe { query_header_string(opened.req.0, WINHTTP_QUERY_LOCATION) };
+    let Some(location) = location else {
+        return RedirectLatest::Failed(format!("网页返回 HTTP {} 且无跳转地址", opened.status));
+    };
+    if location_points_to_releases_list(&location) {
+        return RedirectLatest::NoRelease;
+    }
+    match extract_tag_from_redirect_location(&location) {
+        Some(tag) if is_safe_tag(&tag) && parse_semver(&tag).is_some() => RedirectLatest::Tag(tag),
+        _ => RedirectLatest::Failed(format!("跳转地址无法解析版本：{location}")),
+    }
+}
+
+/// 根据版本标签判定是否有更新。
+fn verdict_for_tag(source: UpdateSource, tag: &str) -> UpdateCheckResult {
+    if is_newer_version(CURRENT_VERSION, tag) {
+        UpdateCheckResult::UpdateAvailable {
+            current: CURRENT_VERSION.into(),
+            url: source.release_page_url(tag),
+            latest: tag.to_string(),
+            source,
+        }
+    } else {
+        UpdateCheckResult::UpToDate {
+            current: CURRENT_VERSION.into(),
+            source,
+        }
+    }
+}
+
 /// 手动检查不发送缓存标识，以便随时重新发现已跳过的版本。
 pub fn check_latest_release(pref: UpdateSourcePref) -> ReleaseCheck {
     check_latest_release_cached(pref, "")
@@ -373,19 +427,7 @@ pub fn check_latest_release_cached(pref: UpdateSourcePref, etag: &str) -> Releas
                 304 if valid_etag(etag) => UpdateCheckResult::NotModified,
                 200 => match extract_json_string(&body, "tag_name") {
                     Some(tag) if is_safe_tag(&tag) && parse_semver(&tag).is_some() => {
-                        if is_newer_version(CURRENT_VERSION, &tag) {
-                            UpdateCheckResult::UpdateAvailable {
-                                current: CURRENT_VERSION.into(),
-                                url: source.release_page_url(&tag),
-                                latest: tag,
-                                source,
-                            }
-                        } else {
-                            UpdateCheckResult::UpToDate {
-                                current: CURRENT_VERSION.into(),
-                                source,
-                            }
-                        }
+                        verdict_for_tag(source, &tag)
                     }
                     _ => {
                         UpdateCheckResult::Failed(format!("{} 返回的版本格式异常", source.label()))
@@ -394,17 +436,30 @@ pub fn check_latest_release_cached(pref: UpdateSourcePref, etag: &str) -> Releas
                 404 => UpdateCheckResult::NoReleasePublished {
                     current: CURRENT_VERSION.into(),
                 },
-                403 | 429 => UpdateCheckResult::Failed(format!(
-                    "{} 请求被限流或拒绝 (HTTP {status})，请稍后重试",
-                    source.label()
-                )),
+                403 | 429 => {
+                    // 匿名 API 配额（60 次/小时/出口 IP）用尽时改走网页重定向；
+                    // 这是本地网络的常态问题，不该让用户看到「被限流」而无法检查。
+                    match fetch_latest_tag_via_redirect() {
+                        RedirectLatest::Tag(tag) => verdict_for_tag(source, &tag),
+                        RedirectLatest::NoRelease => UpdateCheckResult::NoReleasePublished {
+                            current: CURRENT_VERSION.into(),
+                        },
+                        RedirectLatest::Failed(error) => UpdateCheckResult::Failed(format!(
+                            "{} 请求被限流或拒绝 (HTTP {status})，备用检查也失败：{error}",
+                            source.label()
+                        )),
+                    }
+                }
                 _ => UpdateCheckResult::Failed(format!("{} 返回 HTTP {status}", source.label())),
             };
             // 失败不污染缓存；200 未提供 ETag 时必须清除旧值。
+            // 限流后走兜底成功时没拿到清单，保留原 ETag，避免下次重复拉全量。
             let etag = if matches!(result, UpdateCheckResult::Failed(_)) {
                 None
             } else if status == 304 {
                 Some(received_etag.unwrap_or_else(|| etag.into()))
+            } else if matches!(status, 403 | 429) {
+                Some(etag.into())
             } else {
                 Some(received_etag.unwrap_or_default())
             };
@@ -1068,6 +1123,40 @@ mod tests {
         assert!(!is_safe_tag("../../evil"));
         assert!(!is_safe_tag("v1 0"));
         assert!(!is_safe_tag("v1?x=1"));
+    }
+
+    #[test]
+    #[ignore = "live network"]
+    fn live_check_survives_rate_limit() {
+        let result = check_latest_release(UpdateSourcePref::GitHub);
+        println!("result = {:?}", result.result);
+        println!("etag = {:?}", result.etag);
+        assert!(
+            !matches!(result.result, UpdateCheckResult::Failed(_)),
+            "检查更新失败：{:?}",
+            result.result
+        );
+    }
+
+    #[test]
+    fn verdict_compares_against_current_version() {
+        // 更新器按固定文件名拼接下载地址，因此「有更新」时必须给出该标签的发布页。
+        match verdict_for_tag(UpdateSource::GitHub, "v99.0.0") {
+            UpdateCheckResult::UpdateAvailable { latest, url, .. } => {
+                assert_eq!(latest, "v99.0.0");
+                assert!(url.ends_with("/releases/tag/v99.0.0"), "url = {url}");
+            }
+            other => panic!("expected update available, got {other:?}"),
+        }
+        // 同版本与更旧版本都判为已是最新，避免把用户降级。
+        assert!(matches!(
+            verdict_for_tag(UpdateSource::GitHub, &format!("v{CURRENT_VERSION}")),
+            UpdateCheckResult::UpToDate { .. }
+        ));
+        assert!(matches!(
+            verdict_for_tag(UpdateSource::GitHub, "v0.0.1"),
+            UpdateCheckResult::UpToDate { .. }
+        ));
     }
 
     #[test]

@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "pureshot-app"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "png",
  "pureshot-capture",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "pureshot-app-macos"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "block2",
  "dispatch2",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "pureshot-capture"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "pureshot-core",
  "thiserror",
@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "pureshot-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "png",
  "thiserror",
@@ -572,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "pureshot-ocr"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "pureshot-core",
  "rqrr",
@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "pureshot-platform"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "pureshot-core",
  "thiserror",
@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "pureshot-recorder"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "png",
  "pureshot-core",
@@ -602,14 +602,14 @@ dependencies = [
 
 [[package]]
 name = "pureshot-stitch"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "pureshot-core",
 ]
 
 [[package]]
 name = "pureshot-ui"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "pureshot-core",
 ]

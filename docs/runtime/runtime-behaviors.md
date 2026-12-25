@@ -52,8 +52,8 @@
 
 ## 7. 更新器（`updater.rs`）
 
-- 检查：GitHub `releases/latest`（WinHttp，跳过 API 限流），后台线程执行，结果缓存。
-- 下载：`pureshot.exe` + `.sha256`，SHA-256 校验通过后原子替换。
+- 检查：主路径走 GitHub API `releases/latest`（WinHttp，带 ETag；匿名额度为 **60 次/小时/出口 IP**）。命中 403/429 时自动回退到网页路径 `https://github.com/Dec27-Lee/PureShot/releases/latest`，只读 302 的 `Location` 解析版本标签，该路径不受 API 配额限制。后台线程执行，结果缓存。
+- 下载：`pureshot.exe` + `.sha256`（固定文件名，与带版本号的发行附件同时发布），SHA-256 校验通过后原子替换。
 - 重启：以 `--after-update` 参数启动新进程，等待旧进程释放单实例锁后接管。
 - 自动检查由定时器触发（`TIMER_BG_UPDATE_CHECK`），用户可跳过指定版本。
 

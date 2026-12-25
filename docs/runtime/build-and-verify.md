@@ -136,6 +136,13 @@ panic = "unwind"
 - 非法 tag、缺少文件或章节时直接失败；任一平台构建失败则不创建 Release（`publish-release` 依赖两个 Job）。实际结果以 Actions 日志为准。
 - 当前工作流没有自动体积检查步骤。
 
+**已发布的首次运行证据（2026-12-25）**：标签 `v1.0.0`（指向 `75f1eb4`），Actions run 51745924683 attempt 2 通过，Release
+<https://github.com/Dec27-Lee/PureShot/releases/tag/v1.0.0> 为 `prerelease=false`、`draft=false`，正文取自
+`CHANGELOG.md` 的 `## 1.0.0` 章节，上传 6 个附件（Windows 2 个、macOS 2 个、无版本号 2 个，均含 `.sha256`）。
+本机重新下载 `pureshot.exe` 与 `PureShot-1.0.0-windows-x64.exe` 计算 SHA-256，与发布文件一致
+（`44e00d83…f8e4b`），两者为同一二进制。首次 attempt 的两个 macOS Job 因 runner 未分配被平台取消，
+重跑后通过。Release 产物体积：`pureshot.exe` 2,983,936 字节（约 2.85 MB，处于 2 MB 级预算内、低于 3 MB 上限）。
+
 发版操作见 [`../../CLAUDE.md`](../../CLAUDE.md) 的「发版流程」节。
 
 ### 5.2 macOS CI 与发布（全功能构建已真实运行）
