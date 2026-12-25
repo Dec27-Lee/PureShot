@@ -11,11 +11,9 @@
 > **默认提交边界**：本目录下只有 `README.md` 进入版本库；`INDEX.md` 与 `YYYYMM/` 下的任务文档
 > 仅本地保留（`.gitignore` 已忽略），**不得提交**。
 >
-> **临时交接例外（仅 `temp/pureshot-dev-20261221`）**：负责人已明确授权，本分支额外跟踪
-> `INDEX.md`、`202612/20261218-dec27lee-D7MSAHQ7-品牌独立迁移.md` 和
-> `202612/20261218-dec27lee-PFAVLFPM-飞书对齐与架构优化方案.md`。
-> 通过一次性强制暂存跟踪这三份文件，不扩权 `.gitignore`；日志、探针、CSV 和实验目录仍不提交。
-> 该例外不适用于 `main`／`dev`，合并前必须重新确认是否保留。
+> **临时交接例外已结束**：`temp/pureshot-dev-20261221` 分支此前经负责人授权额外跟踪
+> `INDEX.md` 与两份顶层任务文档；发版前已用 `git rm -r --cached` 移出版本库，文件仍保留在本地。
+> 现在任何分支（含 `main` 与 `temp/*`）都只跟踪 `README.md`。
 
 **文档分工**：`README.md` 给使用者，`CLAUDE.md` / `AGENTS.md` 给维护者（规范与约束，两者必须同步），
 [`../README.md`](../README.md) 是文档索引；设计正文在 [`../design/`](../design/README.md)、

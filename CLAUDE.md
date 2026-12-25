@@ -42,8 +42,8 @@
 
 **技术设计必须回答双平台影响**：任何新增、修复、重构任务的技术设计都要写清 Windows 与 macOS 两侧行为（共享层是否改动、macOS 是已实现／未实现／不适用、是否需要 `cfg` 跳过、验证做到哪一层），检查清单见 [`docs/design/cross-platform.md`](docs/design/cross-platform.md)；不得等 macOS 构建变红后再补记。
 
-**任务台账的提交边界**：默认 `docs/tasks/` 下只有 `README.md` 进入版本库； `INDEX.md` 与 `YYYYMM/` 下的任务文档仅本地保留（`.gitignore` 已忽略），**不得提交**。
-**临时交接例外**：负责人已明确授权，仅在 `temp/pureshot-dev-20261221` 分支额外跟踪 `INDEX.md` 及其当前链接的两份顶层 Markdown 任务文档，便于换电脑续接；日志、探针和实验目录仍不提交。该例外不适用于 `main`／`dev`，合并前必须重新确认是否保留。
+**任务台账的提交边界**：`docs/tasks/` 下只有 `README.md` 进入版本库；`INDEX.md` 与 `YYYYMM/` 下的任务文档仅本地保留（`.gitignore` 已忽略），**不得提交**，任何分支（含 `main`）都适用。
+**临时交接例外已结束**：`temp/pureshot-dev-20261221` 此前经授权额外跟踪 `INDEX.md` 与两份顶层任务文档，已于 2026-12-25 发版前用 `git rm -r --cached` 移出版本库，文件仍保留在本地。
 
 文档是**上下文的落点**：会话里只记任务 ID 和索引行，设计与决策都进文档；换会话或上下文被压缩后靠读文档恢复，不靠回忆。临时进度记在 todo 板，设计与证据必须进文档——板子会丢，文档不会。
 
@@ -57,7 +57,7 @@
 - 渲染改动必须保持增量脏区与全量渲染像素一致（`incremental_render_matches_full_render_pixel_for_pixel`）；该相对一致性测试不替代 D2D、真实呈现层或 macOS 真机验收。
 - **配置字段**：当前集中在 `crates/pureshot-app/src/config.rs`。目标是纯配置模型/TOML 与注册表、文件 IO、自启动分离，Windows `%APPDATA%` 与 macOS Application Support 由平台 store 处理并保留旧配置迁移；迁移完成后同步文档，不提前改写路径。
 - **提交前验证**：Windows 改动必须通过 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。macOS 改动还需在 CI 或远程 Mac 实际执行 fmt、clippy、test 和 release 构建，不得只凭 Windows 本机结果声称通过。签名、公证、CI 与真机验收分别记录。
-- **Git 边界**：未经负责人允许不提交代码。自主连续开发不等于自动 commit、push、向上游提 PR 或发布外部产物，这些操作均需另行明确授权。
+- **Git 边界**：仓库默认分支为 `main`（对外正式分支，`/releases/latest` 与访客默认看到的内容都来自它）；日常开发在临时或功能分支上进行，完成后合入 `main`。未经负责人允许不提交代码。自主连续开发不等于自动 commit、push、向上游提 PR 或发布外部产物，这些操作均需另行明确授权。
 
 ## 并行开发与集成边界
 
