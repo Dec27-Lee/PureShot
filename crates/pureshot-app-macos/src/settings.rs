@@ -2,7 +2,8 @@
 //!
 //! 包含「通用 / 保存 / 快捷键 / 翻译 / 关于」五个标签页。打开时从
 //! [`crate::config_store`] 的 `config.toml` 加载；底部「保存」把控件当前值
-//! 合并写回（保留 Windows 专属键），「恢复默认」只重置控件、不立即落盘。
+//! 合并写回（保留 Windows 专属键；未改动的下拉项沿用打开时的原值，不吸附到
+//! 档位），「恢复默认」只重置控件、不立即落盘。
 //! 快捷键页目前仅展示，热键修改与注册留给壳层后续批次。
 //!
 //! 配置生效时机：当前只有翻译相关字段由 [`crate::translate`] 在运行时即时读取，
@@ -150,6 +151,8 @@ struct SettingsControls {
     general: GeneralControls,
     save: SaveControls,
     translate: TranslateControls,
+    /// 最近一次套用到控件的配置；保存时据此判断下拉项是否被改动。
+    applied: RefCell<AppConfig>,
 }
 
 impl SettingsControls {
@@ -187,27 +190,76 @@ impl SettingsControls {
         self.translate
             .target_lang_popup
             .selectItemAtIndex(key_index(&LANG_KEYS, &config.translate_target_lang) as isize);
+        // 记录本次套用的原值，保存时用于区分「用户改过」与「只是显示吸附到档位」。
+        *self.applied.borrow_mut() = config.clone();
     }
 
     /// 从控件读取当前值，构造待保存的配置。
+    ///
+    /// 下拉项与打开设置时一致时视为未改动，原样沿用 [`Self::applied`] 里的值，
+    /// 避免把共享配置里的合法值（如 `history_limit = 20`、
+    /// `capture_delay_ms = 500`、Windows 的 `translate_target_lang = "fr"`）
+    /// 吸附到最近档位；改动过的下拉项才写入所选档位。
     fn read_config(&self) -> AppConfig {
-        AppConfig {
-            save_dir: self.save.save_dir_label.stringValue().to_string(),
-            auto_save: self.save.auto_save_checkbox.state() == NSControlStateValueOn,
-            filename_template: self.save.filename_field.stringValue().to_string(),
-            history_limit: HISTORY_LIMITS
-                [selected_item(&self.general.history_popup, HISTORY_LIMITS.len())],
-            ui_theme: THEME_KEYS[selected_item(&self.general.theme_popup, THEME_KEYS.len())]
-                .to_string(),
-            capture_delay_ms: DELAY_MILLIS
-                [selected_item(&self.general.delay_popup, DELAY_MILLIS.len())],
-            translate_endpoint: self.translate.endpoint_field.stringValue().to_string(),
-            translate_api_key: self.translate.api_key_field.stringValue().to_string(),
-            translate_model: self.translate.model_field.stringValue().to_string(),
-            translate_target_lang: LANG_KEYS
-                [selected_item(&self.translate.target_lang_popup, LANG_KEYS.len())]
-            .to_string(),
-        }
+        let applied = self.applied.borrow();
+        let mut config = merge_popup_selection(
+            &applied,
+            selected_item(&self.general.theme_popup, THEME_KEYS.len()),
+            selected_item(&self.general.delay_popup, DELAY_MILLIS.len()),
+            selected_item(&self.general.history_popup, HISTORY_LIMITS.len()),
+            selected_item(&self.translate.target_lang_popup, LANG_KEYS.len()),
+        );
+        config.save_dir = self.save.save_dir_label.stringValue().to_string();
+        config.auto_save = self.save.auto_save_checkbox.state() == NSControlStateValueOn;
+        config.filename_template = self.save.filename_field.stringValue().to_string();
+        config.translate_endpoint = self.translate.endpoint_field.stringValue().to_string();
+        config.translate_api_key = self.translate.api_key_field.stringValue().to_string();
+        config.translate_model = self.translate.model_field.stringValue().to_string();
+        config
+    }
+}
+
+/// 把下拉项当前选择合并进打开设置时的配置。
+///
+/// 选中项与「按原值算出的显示项」一致时视为未改动，沿用原值；否则取所选档位。
+/// 文本与开关类控件不参与这里，由调用方按控件当前值覆盖。
+fn merge_popup_selection(
+    applied: &AppConfig,
+    theme: usize,
+    delay: usize,
+    history: usize,
+    lang: usize,
+) -> AppConfig {
+    AppConfig {
+        history_limit: popup_value_or_original(&HISTORY_LIMITS, applied.history_limit, history),
+        ui_theme: popup_key_or_original(&THEME_KEYS, &applied.ui_theme, theme),
+        capture_delay_ms: popup_value_or_original(&DELAY_MILLIS, applied.capture_delay_ms, delay),
+        translate_target_lang: popup_key_or_original(
+            &LANG_KEYS,
+            &applied.translate_target_lang,
+            lang,
+        ),
+        ..applied.clone()
+    }
+}
+
+/// 数值下拉项的保存值：选中项仍是原值对应的显示项时返回原值。
+fn popup_value_or_original(values: &[u32], original: u32, selected: usize) -> u32 {
+    let selected = selected.min(values.len().saturating_sub(1));
+    if selected == nearest_index(values, original) {
+        original
+    } else {
+        values[selected]
+    }
+}
+
+/// 键值下拉项的保存值：选中项仍是原值对应的显示项时返回原值。
+fn popup_key_or_original(keys: &[&str], original: &str, selected: usize) -> String {
+    let selected = selected.min(keys.len().saturating_sub(1));
+    if selected == key_index(keys, original) {
+        original.to_string()
+    } else {
+        keys[selected].to_string()
     }
 }
 
@@ -282,6 +334,7 @@ impl SettingsWindow {
             general: general_controls,
             save: save_controls,
             translate: translate_controls,
+            applied: RefCell::new(config.clone()),
         };
         controls.apply(&config);
 
@@ -880,5 +933,42 @@ mod tests {
         assert_eq!(key_index(&THEME_KEYS, "unknown"), 0);
         assert_eq!(key_index(&LANG_KEYS, CHINESE_LANG_CODE), 1);
         assert_eq!(key_index(&LANG_KEYS, "ko"), 4);
+    }
+
+    #[test]
+    fn untouched_popups_save_original_config_values() {
+        // Windows 或其他来源写入的合法值不在 macOS 档位里，未改动时必须原样保留。
+        let original = AppConfig {
+            history_limit: 20,
+            capture_delay_ms: 500,
+            translate_target_lang: "fr".to_string(),
+            ui_theme: "dark".to_string(),
+            ..AppConfig::default()
+        };
+        let merged = merge_popup_selection(
+            &original,
+            key_index(&THEME_KEYS, &original.ui_theme),
+            nearest_index(&DELAY_MILLIS, original.capture_delay_ms),
+            nearest_index(&HISTORY_LIMITS, original.history_limit),
+            key_index(&LANG_KEYS, &original.translate_target_lang),
+        );
+        assert_eq!(merged, original, "未改动的下拉项不能改写原配置");
+    }
+
+    #[test]
+    fn changed_popups_write_selected_tier() {
+        let original = AppConfig {
+            history_limit: 20,
+            capture_delay_ms: 500,
+            ..AppConfig::default()
+        };
+        // 依次选择「浅色 / 2 秒 / 200 张 / 韩文」。
+        let merged = merge_popup_selection(&original, 1, 2, 3, 4);
+        assert_eq!(merged.ui_theme, "light");
+        assert_eq!(merged.capture_delay_ms, DELAY_MILLIS[2]);
+        assert_eq!(merged.history_limit, HISTORY_LIMITS[3]);
+        assert_eq!(merged.translate_target_lang, "ko");
+        // 未改动的文本类字段仍沿用原配置。
+        assert_eq!(merged.filename_template, original.filename_template);
     }
 }

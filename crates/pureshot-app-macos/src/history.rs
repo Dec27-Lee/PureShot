@@ -1,9 +1,10 @@
 //! 截图历史：PNG 落盘、按数量清理与「截图历史」窗口。
 //!
 //! 历史文件存放在 `~/Library/Application Support/PureShot/history`（由
-//! [`crate::config_store::app_support_dir`] 决定），最多保留 50 个，超出后按
-//! 文件名（即时间）删除最旧的文件。窗口用原生 `NSTableView` 列出文件，
-//! 双击用 `NSWorkspace` 打开，底部按钮打开历史目录。
+//! [`crate::config_store::app_support_dir`] 决定），保留条数取配置的
+//! `history_limit`（默认 50），超出后按文件名（即时间）删除最旧的文件。
+//! 窗口用原生 `NSTableView` 列出文件，双击用 `NSWorkspace` 打开，
+//! 底部按钮打开历史目录。
 
 use std::cell::RefCell;
 use std::fs;
@@ -24,13 +25,12 @@ use objc2_foundation::{
     MainThreadMarker, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
 };
 
+use crate::app_config::AppConfig;
 use crate::config_store;
 use crate::png;
 
 /// 历史目录名。
 const HISTORY_DIR_NAME: &str = "history";
-/// 最多保留的历史 PNG 数量。
-const MAX_HISTORY_FILES: usize = 50;
 
 /// 历史窗口标题。
 const WINDOW_TITLE: &str = "截图历史";
@@ -50,6 +50,14 @@ pub fn history_dir() -> PathBuf {
     config_store::app_support_dir().join(HISTORY_DIR_NAME)
 }
 
+/// 单次写入后清理历史时使用的保留条数。
+///
+/// 取配置的 `history_limit`；`AppConfig::load` 已按共享规则把它收敛到
+/// `5..=500`，这里只做最后一道下限保护，避免异常值把刚写入的历史也删掉。
+fn effective_history_limit(configured: u32) -> usize {
+    configured.max(1) as usize
+}
+
 /// 把截图写入历史目录，返回写入的文件路径；编码或写入失败时返回 `None`。
 pub fn record(image: &CGImage) -> Option<PathBuf> {
     let data = png::encode_png(image)?;
@@ -62,7 +70,10 @@ pub fn record(image: &CGImage) -> Option<PathBuf> {
     let path = unique_history_path(&dir, millis);
     fs::write(&path, data.to_vec()).ok()?;
     // 写入后立刻清理，避免目录无限增长；失败只忽略，等下次记录再清理。
-    prune_history_dir(&dir, MAX_HISTORY_FILES);
+    prune_history_dir(
+        &dir,
+        effective_history_limit(AppConfig::load().history_limit),
+    );
     Some(path)
 }
 
@@ -434,14 +445,25 @@ mod tests {
 
     #[test]
     fn names_to_prune_removes_oldest_over_limit() {
+        let keep = 50;
         let names: Vec<String> = (0..55)
             .map(|index| history_file_name(1_700_000_000_000 + index))
             .collect();
-        let removed = names_to_prune(&names, MAX_HISTORY_FILES);
+        let removed = names_to_prune(&names, keep);
         assert_eq!(removed.len(), 5);
         assert_eq!(removed, names[..5].to_vec());
         // 未超过上限时不删除任何文件。
-        assert!(names_to_prune(&names[..MAX_HISTORY_FILES], MAX_HISTORY_FILES).is_empty());
+        assert!(names_to_prune(&names[..keep], keep).is_empty());
+    }
+
+    #[test]
+    fn effective_history_limit_keeps_at_least_one_file() {
+        // 配置异常为 0 时仍保留最近 1 个，避免刚写入的历史被立刻删除。
+        assert_eq!(effective_history_limit(0), 1);
+        assert_eq!(effective_history_limit(1), 1);
+        // 正常配置值原样生效，避免继续固定为 50。
+        assert_eq!(effective_history_limit(20), 20);
+        assert_eq!(effective_history_limit(500), 500);
     }
 
     #[test]

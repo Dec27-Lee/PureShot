@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -31,7 +32,7 @@ use crate::hotkey::{self, HotkeyManager};
 use crate::long_capture::{self, ScrollCapture};
 use crate::menu::{MenuAction, StatusMenu};
 use crate::ocr;
-use crate::overlay::{OverlayView, OverlayWindow};
+use crate::overlay::{CaptureSlot, OverlayView, OverlayWindow};
 use crate::pin;
 use crate::png;
 use crate::recording::{RecordingConfig, ScreenRecorder};
@@ -77,6 +78,8 @@ struct DelegateIvars {
     /// 动作轮询定时器；由 Delegate 持有，避免只依赖 run loop 的保活。
     timer: OnceCell<Retained<NSTimer>>,
     overlay: RefCell<Option<Retained<OverlayWindow>>>,
+    /// 覆盖层确认后的选区裁剪图槽位；与覆盖层视图共享，由 NSTimer 轮询取走。
+    capture_result: CaptureSlot,
     /// 最近一次成功抓屏的图像与像素尺寸，供贴图与 OCR 复用。
     last_capture: RefCell<Option<(CFRetained<CGImage>, NSSize)>>,
     /// 延迟截图定时器已排定；延迟期间忽略重复触发。
@@ -123,6 +126,7 @@ define_class!(
                 return;
             }
             self.drain_menu_actions();
+            self.drain_capture_result();
             self.drain_translate_result();
             self.drain_long_capture_result();
             self.drain_record_start();
@@ -238,6 +242,20 @@ impl Delegate {
             // Quit 已由菜单 target 调用 NSApplication::terminate 结束应用。
             MenuAction::Quit => {}
         }
+    }
+
+    /// 轮询覆盖层确认的选区截图：更新最近截图并写入历史。
+    ///
+    /// 覆盖层只在复制/保存成功后写入槽位；按 Esc 取消时槽位保持为空，
+    /// 因此取消的截图既不会成为最近截图，也不会进入历史。
+    fn drain_capture_result(&self) {
+        let Some((image, size)) = self.ivars().capture_result.borrow_mut().take() else {
+            return;
+        };
+        self.ivars()
+            .last_capture
+            .replace(Some((image.clone(), size)));
+        let _ = history::record(&image);
     }
 
     /// 把最近一次截图钉到屏幕上；还没有截图时提示。
@@ -399,18 +417,15 @@ impl Delegate {
             show_capture_failed_alert(mtm);
             return;
         };
-        // 保存一份供贴图/OCR 复用，并写入截图历史；历史失败不影响截图流程。
-        *self.ivars().last_capture.borrow_mut() = Some((
-            captured.image.clone(),
-            NSSize::new(captured.pixel_width, captured.pixel_height),
-        ));
-        let _ = history::record(&captured.image);
+        // 选区裁剪图由覆盖层在复制/保存成功后写回共享槽位，轮询里再更新
+        // 最近截图与历史；用户取消时槽位保持为空，不产生任何记录。
         let view = OverlayView::new(
             mtm,
             frame.size,
             captured.image,
             captured.pixel_width,
             captured.pixel_height,
+            Rc::clone(&self.ivars().capture_result),
         );
         // SAFETY: 覆盖窗由 Delegate 持有，禁用关闭自动释放，避免重复使用已释放窗口。
         let window = OverlayWindow::new(mtm, frame);
@@ -506,12 +521,9 @@ impl Delegate {
         *self.ivars().long_capture_result.borrow_mut() = Some(receiver);
         std::thread::spawn(move || {
             // 滚动注入与逐帧拼接都在后台完成（最多 30 帧），避免阻塞主线程。
+            // 保存交给 history::record：与普通截图共用命名规则和数量清理。
             let outcome = long_capture::capture_scrolling(display_id, region, 30).map(|capture| {
-                let dir = history::history_dir();
-                // 历史目录可能还没被任何截图创建过；保存前先确保存在。
-                let _ = std::fs::create_dir_all(&dir);
-                let path = dir.join(format!("long-{}.png", unix_millis()));
-                let saved = long_capture::save_png(&capture, &path).then_some(path);
+                let saved = history::record(&capture.image);
                 LongCaptureOutcome { capture, saved }
             });
             let _ = sender.send(outcome);
@@ -759,10 +771,13 @@ fn screen_display_id(screen: &NSScreen) -> Option<u32> {
     display::display_id_from_screen_number(number.integerValue())
 }
 
-/// 回退路径：主显示器整屏 + 主屏 frame，与接入多显示器前的行为一致。
+/// 回退路径：主显示器整屏 + AppKit 全局原点屏（`NSScreen::screens` 第一台）frame。
+///
+/// 覆盖层 frame 使用 AppKit 全局坐标，其原点在 `screens[0]` 左下角；键窗口所在的
+/// `mainScreen` 可能是另一台屏，不能用作 frame 来源。
 fn capture_main_screen(mtm: MainThreadMarker) -> Option<(capture::Capture, NSRect)> {
     let captured = capture::capture_main_display()?;
-    let screen = NSScreen::mainScreen(mtm)?;
+    let screen = display::primary_screen(mtm)?;
     Some((captured, screen.frame()))
 }
 

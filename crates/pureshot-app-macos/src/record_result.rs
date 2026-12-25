@@ -180,6 +180,17 @@ fn export_file_name(video: &Path) -> String {
     format!("{stem}-clip.mov")
 }
 
+/// 两个路径是否指向同一个文件。
+///
+/// 优先用 `std::fs::canonicalize` 解析符号链接与 `..`（macOS 上 `/var`
+/// 实际指向 `/private/var`），解析失败时退回字面比较。
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(canonical_a), Ok(canonical_b)) => canonical_a == canonical_b,
+        _ => a == b,
+    }
+}
+
 /// 读取视频总时长；只在 `duration` 键异步加载完成后调用。
 ///
 /// `duration` 属性在绑定中不可见（见模块文档），这里用 `msg_send!` 调用。
@@ -479,6 +490,12 @@ define_class!(
                 return;
             };
             let path = PathBuf::from(path.to_string());
+            // 目标与源视频是同一文件时不能删除：保存面板默认就落在源目录，
+            // 用户把名字改回源文件名时先删再导出会直接丢掉原片。
+            if same_file(&path, &source) {
+                show_info_alert(mtm, "导出", "不能覆盖源视频，请换一个文件名。");
+                return;
+            }
             // AVAssetExportSession 要求输出文件不存在；保存面板确认过覆盖后再删除。
             if path.exists() {
                 if let Err(err) = std::fs::remove_file(&path) {
@@ -908,5 +925,26 @@ mod tests {
             "record-123-clip.mov"
         );
         assert_eq!(export_file_name(Path::new("")), "record-clip.mov");
+    }
+
+    #[test]
+    fn same_file_resolves_equivalent_paths() {
+        let dir = std::env::temp_dir().join(format!("pureshot-same-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).expect("创建测试目录失败");
+        let video = dir.join("record.mov");
+        std::fs::write(&video, b"mov").expect("写入测试文件失败");
+        let other = dir.join("other.mov");
+        std::fs::write(&other, b"mov").expect("写入测试文件失败");
+
+        assert!(same_file(&video, &video));
+        // 含 `..` 的等价路径必须先规范化再比较，否则会误判为不同文件。
+        assert!(same_file(
+            &video,
+            &dir.join("sub").join("..").join("record.mov")
+        ));
+        assert!(!same_file(&video, &other));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

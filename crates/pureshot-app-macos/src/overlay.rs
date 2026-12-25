@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::SystemTime;
 
 use objc2::rc::Retained;
@@ -32,6 +33,12 @@ use crate::snap::{self, SnapTarget};
 
 /// 拖拽选区时选区边到窗口边的吸附阈值（视图点）。
 const SNAP_THRESHOLD: f64 = 8.0;
+
+/// 用户确认（复制或保存成功）后回传的选区裁剪图与像素尺寸。
+pub type CapturedSelection = (CFRetained<CGImage>, NSSize);
+
+/// 覆盖层与壳层共享的结果槽位；用户取消或写入失败时保持 `None`。
+pub type CaptureSlot = Rc<RefCell<Option<CapturedSelection>>>;
 
 // 无边框 `NSWindow` 默认不能成为 key window（收不到键盘事件），这里覆盖为可以；
 // 否则 Enter / S / Esc 在覆盖层上无效。
@@ -95,6 +102,8 @@ pub struct OverlayIvars {
     annotation_start: Cell<Option<(f64, f64)>>,
     /// 工具栏当前形状镜像：编辑器未暴露 `shape_kind` 读取接口，用于高亮矩形/椭圆按钮。
     shape_kind: Cell<ShapeKind>,
+    /// 确认后的选区裁剪结果槽位；由壳层轮询取走，取消时保持为空。
+    result: CaptureSlot,
 }
 
 define_class!(
@@ -139,12 +148,18 @@ define_class!(
                 &ivars.image,
                 ivars.pixel_size,
             );
-            image.drawInRect_fromRect_operation_fraction(
-                bounds,
-                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
-                NSCompositingOperation::SourceOver,
-                1.0,
-            );
+            // 视图是 flipped 的：不用 respectFlipped 变体时图片会上下颠倒。
+            // SAFETY: 目标/来源矩形与合成参数均有效；hints 传 `None` 使用默认行为。
+            unsafe {
+                image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                    bounds,
+                    NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
+                    NSCompositingOperation::SourceOver,
+                    1.0,
+                    true,
+                    None,
+                );
+            }
 
             // 整屏压暗，再把选区内画面以原亮度重绘。
             NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.38).setFill();
@@ -159,12 +174,18 @@ define_class!(
                         &cropped,
                         NSSize::new(cropped_pixel_width(&cropped), cropped_pixel_height(&cropped)),
                     );
-                    cropped_image.drawInRect_fromRect_operation_fraction(
-                        selection_rect,
-                        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
-                        NSCompositingOperation::SourceOver,
-                        1.0,
-                    );
+                    // 同整屏图：flipped 视图必须显式 respectFlipped，避免选区预览上下颠倒。
+                    // SAFETY: 同上一处绘制；hints 传 `None` 使用默认行为。
+                    unsafe {
+                        cropped_image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                            selection_rect,
+                            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
+                            NSCompositingOperation::SourceOver,
+                            1.0,
+                            true,
+                            None,
+                        );
+                    }
                 }
                 draw_border(selection_rect);
                 // 标注按整屏像素坐标渲染，再裁剪回选区绘制，压在选区裁剪图之上。
@@ -351,6 +372,7 @@ impl OverlayView {
         image: CFRetained<CGImage>,
         pixel_width: f64,
         pixel_height: f64,
+        result: CaptureSlot,
     ) -> Retained<Self> {
         let scale_x = pixel_width / point_size.width.max(1.0);
         let scale_y = pixel_height / point_size.height.max(1.0);
@@ -373,6 +395,7 @@ impl OverlayView {
             annotation_dragged: Cell::new(false),
             annotation_start: Cell::new(None),
             shape_kind: Cell::new(ShapeKind::Rect),
+            result,
         });
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), point_size);
         unsafe { msg_send![super(this), initWithFrame: frame] }
@@ -758,12 +781,18 @@ impl OverlayView {
                 cropped_pixel_height(&annotated),
             ),
         );
-        image.drawInRect_fromRect_operation_fraction(
-            ns_rect(selection),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
-            NSCompositingOperation::SourceOver,
-            1.0,
-        );
+        // 标注预览与整屏/选区图同样绘制在 flipped 视图里，必须 respectFlipped。
+        // SAFETY: 目标/来源矩形与合成参数均有效；hints 传 `None` 使用默认行为。
+        unsafe {
+            image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                ns_rect(selection),
+                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
+                NSCompositingOperation::SourceOver,
+                1.0,
+                true,
+                None,
+            );
+        }
     }
 
     fn copy_and_close(&self) {
@@ -780,7 +809,11 @@ impl OverlayView {
         let pasteboard = NSPasteboard::generalPasteboard();
         pasteboard.clearContents();
         // SAFETY: PNG 是合法的粘贴板类型常量。
-        unsafe { pasteboard.setData_forType(Some(&data), NSPasteboardTypePNG) };
+        let copied = unsafe { pasteboard.setData_forType(Some(&data), NSPasteboardTypePNG) };
+        // 只有真正写入粘贴板才算确认；写失败时保持未确认，不回传结果。
+        if copied {
+            self.store_result(&cropped);
+        }
         self.close();
     }
 
@@ -804,9 +837,32 @@ impl OverlayView {
             return;
         };
         // 用户确认保存后才额外写自动保存副本，取消手动保存不产生文件。
-        auto_save_copy(&cropped);
-        data.writeToURL_atomically(&url, true);
+        let saved = data.writeToURL_atomically(&url, true);
+        // 写盘成功才算确认；在关闭前回传裁剪图，供最近截图与历史使用。
+        if saved {
+            auto_save_copy(&cropped);
+            self.store_result(&cropped);
+        } else {
+            // 写入失败时保持覆盖层不关闭，让用户换目录重试，而不是静默丢弃。
+            // 覆盖层位于屏保级，警示框必须同级或更高，否则会被压在覆盖层之后。
+            let alert = NSAlert::new(mtm);
+            alert.setMessageText(&NSString::from_str("保存失败"));
+            alert.setInformativeText(&NSString::from_str(
+                "无法写入所选位置，请换一个目录或检查磁盘空间后重试。",
+            ));
+            alert.addButtonWithTitle(&NSString::from_str("好"));
+            alert.window().setLevel(NSScreenSaverWindowLevel + 1);
+            alert.runModal();
+            self.restore_focus();
+            return;
+        }
         self.close();
+    }
+
+    /// 把确认后的裁剪图写入壳层共享槽位；尺寸取裁剪图的实际像素宽高。
+    fn store_result(&self, cropped: &CFRetained<CGImage>) {
+        let size = NSSize::new(cropped_pixel_width(cropped), cropped_pixel_height(cropped));
+        *self.ivars().result.borrow_mut() = Some((cropped.clone(), size));
     }
 
     fn close(&self) {
@@ -1573,11 +1629,12 @@ fn display_for_overlay(mtm: MainThreadMarker, point_size: NSSize) -> Option<disp
         })
         .or_else(|| screens.iter().find(|screen| matches_size(screen)))?;
     let frame = screen.frame();
-    let main_height = NSScreen::mainScreen(mtm)?.frame().size.height;
+    // AppKit 全局坐标原点是 screens[0] 左下角，不是键窗口所在的 mainScreen。
+    let origin_height = display::primary_screen(mtm)?.frame().size.height;
     // AppKit 全局坐标（原点主屏左下、y 向上）→ Quartz 全局坐标（原点主屏左上、y 向下）。
     display::display_for_point(
         frame.origin.x + frame.size.width * 0.5,
-        main_height - (frame.origin.y + frame.size.height * 0.5),
+        origin_height - (frame.origin.y + frame.size.height * 0.5),
     )
 }
 

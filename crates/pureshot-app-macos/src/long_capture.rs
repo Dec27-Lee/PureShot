@@ -36,7 +36,6 @@ use pureshot_stitch::{ScrollStitcher, StitchUpdate};
 
 use crate::capture;
 use crate::display;
-use crate::png;
 use crate::render::surface::Bitmap;
 
 /// 每次滚动注入的行数（行单位，对应 `kCGScrollEventUnitLine = 1`）。
@@ -225,14 +224,6 @@ pub fn capture_scrolling(
         frames: stitcher.stitched_frames(),
         stitched_height: height,
     })
-}
-
-/// 把合成图编码为 PNG 并写入指定路径；编码或写盘失败返回 `false`。
-pub fn save_png(capture: &ScrollCapture, path: &std::path::Path) -> bool {
-    let Some(data) = png::encode_png(&capture.image) else {
-        return false;
-    };
-    std::fs::write(path, data.to_vec()).is_ok()
 }
 
 /// 把 BGRA 位图包装成共享拼接器使用的帧；拼接器只读取宽高与像素缓冲。

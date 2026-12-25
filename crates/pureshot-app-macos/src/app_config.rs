@@ -62,7 +62,8 @@ pub struct AppConfig {
     pub translate_api_key: String,
     /// 翻译模型名。
     pub translate_model: String,
-    /// 翻译目标语言：`auto` / `zh-CN` / `en` / `ja` / `ko`。
+    /// 翻译目标语言：`auto` / `zh-CN` / `en` / `ja` / `ko`；Windows 支持的其余
+    /// 代码（如 `fr` / `zh-TW`）原样保留，设置窗口未改动时不覆写。
     pub translate_target_lang: String,
 }
 
@@ -237,18 +238,20 @@ impl AppConfig {
     }
 }
 
-/// 把配置里的目标语言代码归一化为 macOS 支持的 5 个取值。
+/// 把配置里的目标语言代码归一化为 macOS 设置窗口认识的写法。
 ///
-/// `zh` / `zh-CN` / `zh-Hans` 统一写回 Windows 白名单认可的 `zh-CN`；
-/// 无法识别的代码回退 `auto`，避免把非法值写回共享配置。
+/// `zh` / `zh-Hans` 统一写成 Windows 白名单认可的 `zh-CN`，空值按 `auto`
+/// 处理；其余代码（如 Windows 支持的 `fr` / `zh-TW`）原样保留——macOS 界面
+/// 只提供 5 个选项，未改动时保存原值，不能把共享配置里的合法值改写成 `auto`。
 fn normalize_target_lang(raw: &str) -> String {
     match raw.trim() {
         "zh" | "zh-CN" | "zh-Hans" => CHINESE_LANG_CODE.to_string(),
         "en" => "en".to_string(),
         "ja" => "ja".to_string(),
         "ko" => "ko".to_string(),
-        // 空值、auto 与未知代码都按自动判断处理。
-        _ => "auto".to_string(),
+        // 空值视为未设置；其余代码保留原值。
+        "" => "auto".to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -489,16 +492,17 @@ translate_target_lang = \"auto\"
     }
 
     #[test]
-    fn target_language_and_theme_fall_back_to_defaults() {
+    fn target_language_keeps_windows_codes_and_theme_falls_back_to_defaults() {
         // Windows 的 zh-CN / 旧写法 zh、zh-Hans 都归一化为 zh-CN。
         for raw in ["zh", "zh-CN", "zh-Hans"] {
             let config = AppConfig::from_toml_text(&format!("translate_target_lang = \"{raw}\"\n"));
             assert_eq!(config.translate_target_lang, CHINESE_LANG_CODE);
         }
-        assert_eq!(
-            AppConfig::from_toml_text("translate_target_lang = \"fr\"\n").translate_target_lang,
-            "auto"
-        );
+        // Windows 支持的其余语言不能被改写成 auto，否则保存设置会抹掉共享配置。
+        for raw in ["fr", "zh-TW", "de"] {
+            let config = AppConfig::from_toml_text(&format!("translate_target_lang = \"{raw}\"\n"));
+            assert_eq!(config.translate_target_lang, raw);
+        }
         assert_eq!(
             AppConfig::from_toml_text("translate_target_lang = \"\"\n").translate_target_lang,
             "auto"
@@ -513,6 +517,17 @@ translate_target_lang = \"auto\"
             AppConfig::from_toml_text("ui_theme = \"light\"\n").ui_theme,
             "light"
         );
+    }
+
+    #[test]
+    fn windows_target_language_survives_save_round_trip() {
+        // macOS 保存设置时不能把 Windows 写入的 fr 改成 auto。
+        let existing = "translate_target_lang = \"fr\"\n";
+        let config = AppConfig::from_toml_text(existing);
+        assert_eq!(config.translate_target_lang, "fr");
+        assert!(config
+            .to_toml_text(existing)
+            .contains("translate_target_lang = \"fr\""));
     }
 
     /// 测试用固定时间点：2026-12-25 08:30:00 UTC。

@@ -24,8 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
     SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_DESTROY, WM_ERASEBKGND,
     WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::floating_ui::{
@@ -158,14 +157,17 @@ thread_local! {
     static ACTIVE_TOAST: RefCell<Option<ToastState>> = const { RefCell::new(None) };
 }
 
-/// 关闭当前正在显示的桌面提示卡片（如有）。
-pub fn close_toast() {
+/// 关闭当前正在显示的桌面提示卡片（如有），返回是否真的关掉了一张。
+pub fn close_toast() -> bool {
     let old = ACTIVE_TOAST.with(|slot| slot.borrow_mut().take());
     if let Some(st) = old {
         unsafe {
             let _ = KillTimer(st.hwnd, TIMER_DISMISS);
             let _ = DestroyWindow(st.hwnd);
         }
+        true
+    } else {
+        false
     }
 }
 
@@ -718,8 +720,7 @@ pub fn show_capture_delay(deadline: Instant, duration: Duration) {
     let height = (54.0 * scale).round() as i32;
     let x = work.left + (work.right - work.left - width) / 2;
     let y = work.top + (44.0 * scale).round() as i32;
-    let styles =
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    let styles = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
 
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(
@@ -769,8 +770,11 @@ pub fn refresh_capture_delay() {
     }
 }
 
+/// 关闭截图流程的全部浮层（倒计时胶囊与活动提示卡片），避免被截进下一张图。
 pub fn hide_capture_feedback() -> bool {
-    close_pill_in(&CAPTURE_DELAY_PILL)
+    let pill = close_pill_in(&CAPTURE_DELAY_PILL);
+    let toast = close_toast();
+    pill || toast
 }
 
 fn capture_feedback_area() -> (RECT, f32) {

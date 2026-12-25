@@ -9,10 +9,13 @@
 
 #![allow(dead_code)] // 像素尺寸、缩放与主屏标记等字段供后续选区接入使用，暂未被壳层读取。
 
+use objc2::rc::Retained;
+use objc2_app_kit::NSScreen;
 use objc2_core_graphics::{
     CGDisplayBounds, CGDisplayIsMain, CGDisplayPixelsHigh, CGDisplayPixelsWide, CGError,
     CGGetActiveDisplayList,
 };
+use objc2_foundation::MainThreadMarker;
 
 /// 一台活动显示器的信息。
 #[derive(Clone, Copy, Debug)]
@@ -78,6 +81,14 @@ pub fn screen_frame_contains_point(
     y: f64,
 ) -> bool {
     contains_point(origin_x, origin_y, width, height, x, y)
+}
+
+/// AppKit 全局坐标原点所在屏幕：`NSScreen::screens` 的第一台。
+///
+/// AppKit 全局坐标原点固定在该屏左下角，与键窗口所在的 `NSScreen::mainScreen`
+/// 无关；把 AppKit 坐标换算成 Quartz 全局坐标时，y 轴翻转基准必须用这里的屏幕。
+pub(crate) fn primary_screen(mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
+    NSScreen::screens(mtm).firstObject()
 }
 
 /// 查询活动显示器 ID 列表。

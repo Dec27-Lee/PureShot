@@ -1553,7 +1553,14 @@ impl EditorView {
         let Some(url) = panel.URL() else {
             return;
         };
-        data.writeToURL_atomically(&url, true);
+        // 写盘失败（只读目录、磁盘满）必须告诉用户，否则看起来像保存成功。
+        if !data.writeToURL_atomically(&url, true) {
+            show_info_alert(
+                self.mtm(),
+                "保存失败",
+                "无法写入所选位置，请换一个目录或检查磁盘空间后重试。",
+            );
+        }
     }
 
     /// 用 `NSAlert` + `NSTextField` 读取文字；取消或纯空白返回 `None`。

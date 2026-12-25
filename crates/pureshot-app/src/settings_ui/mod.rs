@@ -785,6 +785,11 @@ fn toggle_window_maximize(hwnd: HWND) {
     }
 }
 
+/// 导出配置的内容：清空 API Key 等敏感值，只保留可备份、可分享的设置。
+fn export_config_toml(config: &AppConfig) -> String {
+    config.to_toml_string_redacted()
+}
+
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -792,18 +797,18 @@ unsafe extern "system" fn settings_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        // 去掉系统标题栏：wParam≠0 时客户区覆盖整个窗口矩形（rgrc[1] 即当前窗口矩形），
-        // 最大化时对齐显示器工作区；wParam=0 时 lParam 是 RECT*，同样写入窗口矩形。
+        // 去掉系统标题栏：无边框窗口的客户区就是整个窗口矩形。
+        // wParam≠0 时 lParam 是 NCCALCSIZE_PARAMS*，rgrc[0] 已经是本次提议的
+        // 新窗口矩形，无需修改；只有最大化时把客户区对齐显示器工作区，避免任务栏遮挡。
+        // wParam=0 时 lParam 是 RECT*，同样写入窗口矩形。
         // 两个分支都必须处理：只处理其中一个会让 DefWindowProc 在某些路径把标题栏算回来。
         WM_NCCALCSIZE => {
             if wparam.0 != 0 {
-                let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
                 if window_is_maximized(hwnd) {
+                    let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
                     if let Some(work) = monitor_work_area(hwnd) {
                         params.rgrc[0] = work;
                     }
-                } else {
-                    params.rgrc[0] = params.rgrc[1];
                 }
             } else {
                 let rect = &mut *(lparam.0 as *mut RECT);
@@ -1343,7 +1348,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         Some((ControlId::ExportConfig, _)) => {
                             st.open_dropdown = None;
                             modal_action = Some(ModalDialogAction::ExportConfig {
-                                toml: st.config.to_toml_string(),
+                                toml: export_config_toml(&st.config),
                             });
                         }
                         Some((ControlId::ImportConfig, _)) => {
@@ -1744,8 +1749,36 @@ unsafe extern "system" fn inline_edit_proc(
 
 #[cfg(test)]
 mod tests {
-    use super::TRANSLATE_LANG_OPTIONS;
+    use super::{export_config_toml, TRANSLATE_LANG_OPTIONS};
+    use crate::config::AppConfig;
     use std::collections::HashSet;
+
+    #[test]
+    fn exported_config_toml_redacts_api_keys() {
+        let cfg = AppConfig {
+            ai_ocr_api_key: "sk-ocr-secret".into(),
+            translate_api_key: "sk-translate-secret".into(),
+            ..AppConfig::default()
+        };
+
+        let toml = export_config_toml(&cfg);
+        assert!(
+            !toml.contains("sk-ocr-secret"),
+            "导出配置不得包含 OCR API Key"
+        );
+        assert!(
+            !toml.contains("sk-translate-secret"),
+            "导出配置不得包含翻译 API Key"
+        );
+
+        // 其余设置保持原值，导入后即可恢复。
+        let parsed = AppConfig::from_toml_str(&toml);
+        assert!(parsed.ai_ocr_api_key.is_empty());
+        assert!(parsed.translate_api_key.is_empty());
+        assert_eq!(parsed.ai_ocr_endpoint, cfg.ai_ocr_endpoint);
+        assert_eq!(parsed.translate_endpoint, cfg.translate_endpoint);
+        assert_eq!(parsed.save_dir, cfg.save_dir);
+    }
 
     #[test]
     fn translate_lang_options_cover_sixteen_targets_plus_auto() {

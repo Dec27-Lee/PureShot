@@ -524,7 +524,8 @@ fn start_sck_screenshot(
     unsafe {
         config.setWidth(width);
         config.setHeight(height);
-        config.setShowsCursor(true);
+        // 截图不应带鼠标指针，否则每张图都会多出一个箭头。
+        config.setShowsCursor(false);
         config.setCaptureResolution(SCCaptureResolutionType::Best);
         // 统一输出 sRGB，和后续 PNG 保存、编辑器的色彩处理保持一致。
         config.setColorSpaceName(kCGColorSpaceSRGB);

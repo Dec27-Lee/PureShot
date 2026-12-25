@@ -151,16 +151,16 @@ pub fn parse_theme_color(s: &str) -> Option<Rgba> {
     let hex = s.trim().strip_prefix('#')?;
     match hex.len() {
         6 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let r = u8::from_str_radix(hex.get(0..2)?, 16).ok()?;
+            let g = u8::from_str_radix(hex.get(2..4)?, 16).ok()?;
+            let b = u8::from_str_radix(hex.get(4..6)?, 16).ok()?;
             Some(Rgba::new(r, g, b, 255))
         }
         8 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            let r = u8::from_str_radix(hex.get(0..2)?, 16).ok()?;
+            let g = u8::from_str_radix(hex.get(2..4)?, 16).ok()?;
+            let b = u8::from_str_radix(hex.get(4..6)?, 16).ok()?;
+            let a = u8::from_str_radix(hex.get(6..8)?, 16).ok()?;
             Some(Rgba::new(r, g, b, a))
         }
         _ => None,
@@ -353,6 +353,12 @@ mod tests {
         assert_eq!(parse_theme_color("3366CC"), None);
         assert_eq!(parse_theme_color("#12345"), None);
         assert_eq!(parse_theme_color("#GGGGGG"), None);
+        // 不支持 3 位简写。
+        assert_eq!(parse_theme_color("#36C"), None);
+        // 非 ASCII 值按字节长度恰好落入 6/8 位分支时也必须返回 None 而不是 panic。
+        assert_eq!(parse_theme_color("#中文"), None);
+        assert_eq!(parse_theme_color("#中文ab"), None);
+        assert_eq!(parse_theme_color("#３３６６ＣＣ"), None);
 
         assert_eq!(format_hex_rgb(Rgba::new(0x33, 0x66, 0xCC, 0xFF)), "#3366CC");
         assert_eq!(
