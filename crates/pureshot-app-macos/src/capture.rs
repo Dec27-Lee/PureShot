@@ -223,7 +223,7 @@ pub fn capture_window(window_id: u32) -> Option<Capture> {
         window_id,
         CGWindowImageOption::BoundsIgnoreFraming,
     )?;
-    let display_id = window_display_id(window_id).unwrap_or_else(|| CGMainDisplayID());
+    let display_id = window_display_id(window_id).unwrap_or_else(CGMainDisplayID);
     capture_from_image(image, display_id)
 }
 
