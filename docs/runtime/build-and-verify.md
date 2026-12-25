@@ -18,7 +18,7 @@ $env:CARGO_HOME  = '<Cargo 安装目录>'
 
 ### 1.2 macOS 环境（CI 已真实运行，真机未验收）
 
-- MVP 最低系统版本为 macOS 14.0；CI 使用 `macos-15`（arm64），实际系统版本以 runner 日志为准。
+- 最低系统版本为 macOS 14.0；CI 使用 `macos-15`（arm64），实际系统版本以 runner 日志为准。
 - `macos-pure-crates` 与 `macos-app` 已在 Actions 真实执行编译、链接、160 个壳层单测、`--self-test`、GUI 自检截图与 `.app` 打包（run 51709361544、51724683660、51730016772 全绿）。
 - 签名和公证依赖可用凭据，必须分别记录实际执行结果；没有凭据或未执行时不得标记为通过。
 - TCC、Retina、IME、热键、剪贴板、性能和 Gatekeeper 等交互项另需真实 Mac 验收，见 [`../platform/macos-facts.md`](../platform/macos-facts.md)。
@@ -94,9 +94,9 @@ cargo test --workspace
 | Windows 本机门禁 | 当前命令已存在 | 本机实际输出 | 每次相关改动重新验证，不信任历史结果 |
 | Windows CI | 当前工作流包含 `windows-build` | GitHub Actions 日志与工件 | 以实际运行为准，不由本机结果替代 |
 | macOS 纯 crate 目标类型检查 | 本机已执行 `aarch64-apple-darwin` 的 dev/release `cargo check` | 本机命令输出与目标工具链记录 | 仅作补充证据，不代替真实 macOS 编译、链接或测试 |
-| macOS CI 编译、链接、测试与 release | `macos-pure-crates`（core/stitch/ui）与 `macos-app`（壳层 + 157 单测 + `--self-test` + GUI 截图 + `.app` 打包）均已在 Actions 真实运行 | macOS runner 日志与 artifact | **已通过**（run 51724683660；历史 run 51709361544、MVP 阶段 run 51273203749 / 51276299873）；CI 通过不替代真机交互验收 |
+| macOS CI 编译、链接、测试与 release | `macos-pure-crates`（core/stitch/ui）与 `macos-app`（壳层 + 160 单测 + `--self-test` + GUI 截图 + `.app` 打包）均已在 Actions 真实运行 | macOS runner 日志与 artifact | **已通过**（run 51730016772 attempt 2；历史 run 51724683660、51709361544、MVP 阶段 run 51273203749 / 51276299873）；CI 通过不替代真机交互验收 |
 | macOS 签名／公证 | 阶段 2 及后续发布计划，依赖凭据 | 实际签名、公证和装订日志 | 尚未实施；CI 产物为 ad-hoc 签名、未公证，不得声称已完成 |
-| macOS 真机验收 | 目标 MVP 的独立完成层 | 真实 Mac 上的权限、Retina、IME、热键、剪贴板、性能和 Gatekeeper 清单 | 待真实 Mac；否则最多标为「实验版／待真机验收」 |
+| macOS 真机验收 | macOS 支持度的独立完成层 | 真实 Mac 上的权限、Retina、IME、热键、剪贴板、性能和 Gatekeeper 清单 | 待真实 Mac；否则最多标为「实验版／待真机验收」 |
 
 “开发完成”“CI 验证完成”和“真机验收完成”是不同状态，定义见 [`../design/architecture.md`](../design/architecture.md)，不得笼统合并成“全部完成”。
 
@@ -129,16 +129,20 @@ panic = "unwind"
 `.github/workflows/ci.yml` 的 Windows Job 为 `windows-build`（同文件另含已真实运行的 `macos-pure-crates` 与 `macos-app`，见下节）：
 
 - push 到 `dev` / `main` / `release/**`，以及向这些分支发起 pull request：跑三件套门禁 + release 构建，上传 `pureshot.exe` 工件。
-- push `v*` 标签：进入 Release 流程，从 `vX.Y.Z` 提取纯版本号 `X.Y.Z`，精确读取 `CHANGELOG.md` 的 `## X.Y.Z` 章节作为 Release 正文，并发布 `pureshot.exe` 与 `pureshot.exe.sha256`；非法 tag、缺少文件或章节时直接失败，实际结果以 Actions 日志为准。
-- 当前工作流没有自动体积检查步骤；macOS Job 产出 `.app` 与 zip 工件，但不发布 Release。
+- push `v*` 标签：进入 Release 流程。`windows-build` 与 `macos-app` 各自汇出带版本号的发行附件，全部构建成功后由独立的 `publish-release` Job 汇总创建 Release，正文取自 `CHANGELOG.md` 的 `## X.Y.Z` 章节：
+  - `PureShot-X.Y.Z-windows-x64.exe` 与同名 `.sha256`
+  - `pureshot.exe` 与 `pureshot.exe.sha256`（应用内更新按固定文件名拼接下载地址，必须保留）
+  - `PureShot-X.Y.Z-macos-arm64-experimental.zip` 与同名 `.sha256`（macOS 尚未真机验收，文件名保留 `experimental`）
+- 非法 tag、缺少文件或章节时直接失败；任一平台构建失败则不创建 Release（`publish-release` 依赖两个 Job）。实际结果以 Actions 日志为准。
+- 当前工作流没有自动体积检查步骤。
 
 发版操作见 [`../../CLAUDE.md`](../../CLAUDE.md) 的「发版流程」节。
 
 ### 5.2 macOS CI 与发布（全功能构建已真实运行）
 
 - `macos-pure-crates` Job 使用 `macos-15`（arm64；2026-12 起标准 runner 已不再提供 `macos-14` 标签），对 `core`/`stitch`/`ui` 执行 fmt、clippy、test 和 release build；不运行仍含 Win32 的全 workspace。
-- `macos-app` Job 使用 `macos-15`，构建 `pureshot-app-macos`，执行 157 个壳层单测、`./target/release/pureshot-macos --self-test`（AppKit 链接、PNG 编码、剪贴板往返）、`--self-test-gui`（离屏标注渲染、设置窗口截图、整屏截图，产出 `macos-gui-smoke` artifact），再用 `packaging/macos-package.sh` 生成 ad-hoc 签名的 `PureShot.app` 并上传 `PureShot-macos.zip`。
-- 三个 Job 均已在 Actions 真实通过（run 51709361544、51724683660：`macos-app`、`macos-pure-crates`、`windows-build` 全绿）；历史 MVP 阶段 run 51273203749 / 51276299873 仅覆盖编译、自检与打包。工作流支持 `workflow_dispatch` 手动触发任意分支（`temp/*` 不在 `push` 触发列表内，需手动触发）。
+- `macos-app` Job 使用 `macos-15`，构建 `pureshot-app-macos`，执行 160 个壳层单测、`./target/release/pureshot-macos --self-test`（AppKit 链接、PNG 编码、剪贴板往返）、`--self-test-gui`（离屏标注渲染、设置窗口截图、整屏截图，产出 `macos-gui-smoke` artifact），再用 `packaging/macos-package.sh` 生成 ad-hoc 签名的 `PureShot.app` 并上传 `PureShot-macos.zip`；发版标签下额外汇出 `PureShot-X.Y.Z-macos-arm64-experimental.zip` 供 Release 汇总。
+- 三个 Job 均已在 Actions 真实通过（run 51730016772 attempt 2、51724683660、51709361544：`macos-app`、`macos-pure-crates`、`windows-build` 全绿）；历史 MVP 阶段 run 51273203749 / 51276299873 仅覆盖编译、自检与打包。工作流支持 `workflow_dispatch` 手动触发任意分支（`temp/*` 不在 `push` 触发列表内，需手动触发）。
 - 签名、公证只在凭据可用且实际执行时记录；CI 构建成功不自动等于签名、公证或真机验收完成，真机步骤见 [`macos-mvp-test.md`](macos-mvp-test.md)。
 - 没有真实 Mac 时，产物最多标为「实验版／待真机验收」，不得宣称稳定支持或发布完成。
 

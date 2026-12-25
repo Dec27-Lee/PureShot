@@ -89,7 +89,7 @@ jobs:
         run: cargo build --release -p pureshot-core -p pureshot-stitch -p pureshot-ui
 
   macos-app:
-    name: macOS app (MVP screenshot)
+    name: macOS app (build · test · package)
     runs-on: macos-15
     permissions:
       contents: read
@@ -140,8 +140,35 @@ jobs:
       - name: Upload app artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pureshot-macos-mvp
+          name: pureshot-macos
           path: target/macos/PureShot-macos.zip
+          if-no-files-found: error
+
+      # 发版标签（vX.Y.Z）时额外汇出一份带版本号的发行附件；macOS 尚未真机验收，
+      # 文件名保留 experimental 标识，避免被当成稳定支持。
+      - name: Prepare versioned release asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unsupported release tag: $tag"
+            exit 1
+          fi
+          version="${tag#v}"
+          mkdir -p dist
+          cp target/macos/PureShot-macos.zip \
+            "dist/PureShot-${version}-macos-arm64-experimental.zip"
+          shasum -a 256 "dist/PureShot-${version}-macos-arm64-experimental.zip" \
+            | awk '{print $1"  "$2}' \
+            > "dist/PureShot-${version}-macos-arm64-experimental.zip.sha256"
+
+      - name: Upload release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-macos
+          path: dist/*
           if-no-files-found: error
 
   windows-build:
@@ -188,6 +215,21 @@ jobs:
           name: pureshot.exe
           path: dist/pureshot.exe*
 
+      # 发版标签（vX.Y.Z）时额外汇出带版本号的发行附件，与 macOS 附件同名规则。
+      - name: Prepare versioned release asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "Unsupported release tag: $tag"
+          }
+          $version = $tag.Substring(1)
+          $asset = "PureShot-$version-windows-x64.exe"
+          Copy-Item -LiteralPath "dist/pureshot.exe" -Destination "dist/$asset" -Force
+          $hash = (Get-FileHash -LiteralPath "dist/$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $asset" | Set-Content -LiteralPath "dist/$asset.sha256" -Encoding ascii
+
       - name: Extract Release Notes from CHANGELOG
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
@@ -220,12 +262,48 @@ jobs:
           }
           ($lines[$start..($end - 1)] -join "`n").Trim() | Set-Content -LiteralPath $notesPath -Encoding utf8
 
-      - name: Publish GitHub Release
+      - name: Upload release assets
         if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-windows
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    # 只有发版标签才创建 Release；两个平台的构建都成功后才汇总上传，
+    # 避免两个 Job 并发创建同一个 Release 产生冲突。
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows-build, macos-app]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets-windows
+          path: dist
+
+      - name: Download macOS assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets-macos
+          path: dist
+
+      - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           body_path: dist/RELEASE_NOTES.md
           generate_release_notes: true
+          # 应用内更新按固定文件名 pureshot.exe / pureshot.exe.sha256 拼下载地址
+          # （crates/pureshot-app/src/updater.rs 的 ASSET_NAME），必须与带版本号的
+          # 附件同时发布，否则「立即更新」会 404。
           files: |
             dist/pureshot.exe
             dist/pureshot.exe.sha256
+            dist/PureShot-*-windows-x64.exe
+            dist/PureShot-*-windows-x64.exe.sha256
+            dist/PureShot-*-macos-arm64-experimental.zip
+            dist/PureShot-*-macos-arm64-experimental.zip.sha256

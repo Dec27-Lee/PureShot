@@ -10,7 +10,7 @@
 | 1 | [win32-facts.md](win32-facts.md) | 当前 Windows DPI/多屏怎么处理？吸附、热键、剪贴板、抓屏、媒体与 OCR 各有什么坑？ |
 | 2 | [macos-facts.md](macos-facts.md) | macOS 哪些坐标、权限、输入、文字、渲染、剪贴板、配置和发布行为已有 CI 证据？哪些仍待 spike、CI 或真实 Mac？ |
 
-`macos-facts.md` 已登记 macOS CI 的真实证据（编译、自检、打包），其余条目仍是待验证项，不能作为 macOS 已稳定支持的证据。
+`macos-facts.md` 已登记 macOS CI 的真实证据（编译、160 个单测、自检、GUI 截图、打包），其余条目仍是待验证项，不能作为 macOS 已稳定支持的证据。
 
 ## 什么该写进来
 

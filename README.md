@@ -40,16 +40,26 @@ PureShot 是一款轻量的桌面截图工具。按下快捷键即可截图、�
 | Windows 10 / 11 x64 | **正式支持** | 下文介绍的全部截图、标注、贴图、OCR、长截图与录屏功能 |
 | macOS 14+ | **实验版（待真机验收）** | 功能面对齐 Windows：多屏截图与窗口吸附、完整标注、贴图、历史、长截图、OCR 与翻译、录屏与结果剪辑、图片编辑与裁剪、更新检查、设置中心与主题。未签名、未公证，需自行构建或使用 CI 产物 |
 
-macOS 版目前没有可下载的正式安装包。构建、授权与验收步骤见 [macOS MVP 测试指引](docs/runtime/macos-mvp-test.md)；这一版只用于内部测试，不代表 macOS 已获得稳定支持。
+macOS 版目前没有经过签名与公证的正式安装包；Release 中的 macOS 附件为实验版，只用于内部测试，不代表 macOS 已获得稳定支持。
+
+### macOS 实验版怎么用
+
+- 启动后菜单栏出现 **PS**，没有 Dock 图标；默认截图热键为 **`Cmd+Shift+A`**（可在设置中修改）。
+- 拖拽选区后按 **`Enter`** 复制、按 **`S`** 保存、按 **`Esc`** 取消；数字键 **`1`–`9`** 切换标注工具，**`Cmd+Z`/`Shift+Cmd+Z`** 撤销/重做。
+- 菜单里还可以窗口截图、打开图片、贴图、历史、识别文字、翻译、长截图、录屏与剪辑、检查更新。
+- 首次截图需要授予 **屏幕录制** 权限；使用长截图还需要 **辅助功能** 权限，授权后请重启应用。
+- 设置窗口包含通用、保存、快捷键、翻译、关于五页；配置文件位于 `~/Library/Application Support/PureShot/config.toml`。
 
 ## 下载与安装（Windows）
 
 1. 打开 [GitHub Releases](https://github.com/Dec27-Lee/PureShot/releases)。
-2. 选择最新版本，下载 `pureshot.exe` 即可；同一页面还提供 `pureshot.exe.sha256` 校验文件。
-3. 将 `pureshot.exe` 放到任意文件夹，双击运行，无需安装。
+2. 选择最新版本，下载 `PureShot-<版本>-windows-x64.exe`（例如 `PureShot-1.0.0-windows-x64.exe`）；同一页面提供同名 `.sha256` 校验文件。
+3. 把文件放到任意文件夹，双击运行，无需安装（可自行改名为 `pureshot.exe`）。
 4. 首次启动后，PureShot 会驻留在系统托盘中。托盘图标上双击可唤起截图，右键可打开截图、历史、设置和退出等菜单。
 
-> 如果你的组织要求校验下载文件，可使用 PowerShell 计算 SHA-256：`Get-FileHash .\pureshot.exe -Algorithm SHA256`，结果应与 `pureshot.exe.sha256` 中的哈希一致。
+> 如果你的组织要求校验下载文件，可使用 PowerShell 计算 SHA-256：`Get-FileHash .\PureShot-1.0.0-windows-x64.exe -Algorithm SHA256`，结果应与同名 `.sha256` 文件中的哈希一致。
+
+macOS 实验版的构建包也会附在同一个 Release 中（`PureShot-<版本>-macos-arm64-experimental.zip`）。它未签名、未公证，尚未完成真机验收，只用于测试；构建与授权步骤见 [macOS 验收测试指引](docs/runtime/macos-mvp-test.md)。
 
 ## 快速上手
 

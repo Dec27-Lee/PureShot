@@ -36,10 +36,10 @@
 | 文档 | 读者 | 内容 |
 | --- | --- | --- |
 | [`design/principles.md`](design/principles.md) | 维护者 | 五条原则与违反后果，含共享层纯逻辑、target-specific 依赖及证据限制 |
-| [`design/architecture.md`](design/architecture.md) | 维护者 | 当前 Windows 分层、渲染管线、标注模型，以及明确标注的目标双平台 crate 图、七类契约、MVP 与验证状态 |
+| [`design/architecture.md`](design/architecture.md) | 维护者 | 当前 Windows 分层、渲染管线、标注模型，以及明确标注的目标双平台 crate 图、七类契约、macOS 能力边界与验证状态 |
 | [`design/cross-platform.md`](design/cross-platform.md) | 维护者 | 双平台代码归属、平台分支规则、任务设计必答清单、能力对照与验证矩阵 |
 | [`runtime/build-and-verify.md`](runtime/build-and-verify.md) | 维护者 | Windows 当前构建环境、三件套门禁、release 产物与体积预算；macOS CI 实际运行结果及平台/证据/状态表 |
-| [`runtime/macos-mvp-test.md`](runtime/macos-mvp-test.md) | 维护者／Mac 测试者 | macOS MVP 壳层的构建、打包、权限授权与真机验收步骤；构建与打包已在 CI 验证，真机权限与交互未验证，不代表已支持 macOS |
+| [`runtime/macos-mvp-test.md`](runtime/macos-mvp-test.md) | 维护者／Mac 测试者 | macOS 实验版的构建、打包、权限授权与真机验收步骤（功能对齐 Windows）；构建、单测与打包已在 CI 验证，真机权限与交互未验证，不代表已稳定支持 macOS |
 | [`runtime/runtime-behaviors.md`](runtime/runtime-behaviors.md) | 维护者 | 当前 Windows 启动流程、空闲回收、OCR 引擎、录屏、长截图、更新器；目标变化需另行标注 |
 | [`platform/win32-facts.md`](platform/win32-facts.md) | 维护者 | Win32 实测事实：DPI/多屏、吸附、热键、剪贴板、Media Foundation、Windows OCR |
 | [`platform/macos-facts.md`](platform/macos-facts.md) | 维护者 | macOS 已登记 CI 证据与其余待验证项，不包含预设的实测结论 |

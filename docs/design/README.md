@@ -9,7 +9,7 @@
 | 顺序 | 文档 | 读完应该能回答 |
 | --- | --- | --- |
 | 1 | [principles.md](principles.md) | 这个项目的五条不可违反原则是什么？当前 Windows 形态、目标双平台边界及证据要求分别是什么？违反哪条会导致什么？ |
-| 2 | [architecture.md](architecture.md) | 当前 Windows crate 怎么分层？目标共享层与双壳架构、七类契约、MVP 边界和验证状态分别是什么？新增标注工具要改哪些点？ |
+| 2 | [architecture.md](architecture.md) | 当前 Windows crate 怎么分层？目标共享层与双壳架构、七类契约、macOS 能力边界和验证状态分别是什么？新增标注工具要改哪些点？ |
 | 3 | [cross-platform.md](cross-platform.md) | 代码该放哪个 crate？哪些地方允许出现平台分支？设计一个任务时必须回答哪些双平台问题？两侧能力与验证做到什么程度？ |
 
 ## 什么该写进来

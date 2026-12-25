@@ -35,7 +35,7 @@ old/new 均逐行相同。B2f 将 `StrokeMode`/`MosaicEffect` 及马赛克 BGRA 
 app 通过 re-export 保持软件/D2D 路径；14 组完整缓冲 old/new 相同，独立审查修复及 7 组变异反证通过。
 B2g 将七个纯几何函数移入 ui `canvas::geometry`，app 通过兼容 re-export 保持既有调用；25 组探针记录
 （含两组完整软件 BGRA）old/new 逐字节相同，新增 5 个绝对测试，11 组变异反证通过。
-当前共有 361 个测试定义（含 macOS 壳层的选区几何测试），清单仅含各批预期新增。B2g 后停止零散抽取；图片编辑器含马赛克时按
+当前测试数量与 macOS CI 执行结果见 [`../runtime/build-and-verify.md`](../runtime/build-and-verify.md)，不在此处重复；清单仅含各批预期新增。B2g 后停止零散抽取；图片编辑器含马赛克时按
 `frame_epoch`/`canvas_fp` 缓存完整合成帧，非马赛克保留原局部图块，独立复审及 6 组变异反证通过。
 第 19 轮已完成单机 4K release characterization，确认全图重合成存在交互性能风险；第 20 轮私有 Blur
 滑窗已落地，755 组旧/新完整 BGRA 一致、11 组变异均被永久测试捕获，最终复审无阻塞发现。同口径样本中
@@ -131,7 +131,7 @@ render_monitor_incremental —— 11 个图层按画家顺序合成：
 
 ### 2.1 目标 crate 图
 
-以下是目标设计，不是当前 workspace 清单。`pureshot-ui` 已建立并完成 B1/B0/B2/B2c/B2d/B2e/B2f/B2g 的 Windows 自动门禁，阶段 1 零散抽取已结束，后续共享模块须基于真实壳层或配置契约重新冻结；`pureshot-app-macos` 已建 MVP 壳层（菜单栏截图），macOS CI（`macos-pure-crates`、`macos-app`）已在 Actions 真实运行并通过编译、自检与 `.app` 打包，真机交互与权限验收未完成；阶段 3 其余能力待实施。双平台代码归属、任务设计检查清单与能力对照见 [`cross-platform.md`](cross-platform.md)。
+以下是目标设计，不是当前 workspace 清单。`pureshot-ui` 已建立并完成 B1/B0/B2/B2c/B2d/B2e/B2f/B2g 的 Windows 自动门禁，阶段 1 零散抽取已结束，后续共享模块须基于真实壳层或配置契约重新冻结；`pureshot-app-macos` 已建功能对齐的壳层（截图/标注/贴图/历史/长截图/OCR/翻译/录屏/图片编辑/设置/热键/菜单），macOS CI（`macos-pure-crates`、`macos-app`）已在 Actions 真实通过 160 个单测、GUI 截图自检与 `.app` 打包（run 51730016772），真机交互与权限验收未完成。双平台代码归属、任务设计检查清单与能力对照见 [`cross-platform.md`](cross-platform.md)。
 
 ```text
 pureshot-core       纯几何、颜色、帧处理（保持纯逻辑）
@@ -142,7 +142,7 @@ pureshot-capture    目标抓屏 facade：DXGI/GDI ↔ ScreenCaptureKit；单帧
 pureshot-ocr        复用现有 OcrEngine；目标支持 Windows OCR ↔ Vision，HTTP 传输可替换
 pureshot-recorder   GIF/LZW 等纯逻辑共享；MP4/音频后端后置
 pureshot-app        Windows 壳层：HWND、wnd_proc、thread_local、Win32 事件与呈现
-pureshot-app-macos  macOS 壳层（MVP 已建立）：NSApplication、NSWindow/NSPanel、NSStatusItem、AppKit 事件与呈现
+pureshot-app-macos  macOS 壳层（功能对齐）：NSApplication、NSWindow/NSPanel、NSStatusItem、AppKit 事件与呈现
 ```
 
 主会话不得据目标图推断已经允许的公开类型、函数签名或依赖边；每批接口先冻结，冻结结果及接口变化应同步留档。
@@ -162,22 +162,21 @@ pureshot-app-macos  macOS 壳层（MVP 已建立）：NSApplication、NSWindow/N
 
 | 契约 | 目标边界 | 验证重点 |
 | --- | --- | --- |
-| 坐标与显示器 | MVP 先保留现有 BGRA 物理像素渲染和每屏 overlay 模型，不在共享层一次性改成另一套逻辑坐标；壳层负责原生坐标 ↔ 共享坐标转换，明确原点方向、逻辑点/物理像素、每屏 scale、显示器标识和映射关系 | 需通过 macOS spike 实测原生点坐标、`backingScaleFactor`、CGImage 像素尺寸与覆盖窗坐标；跨屏混合 DPI 单独设决策门，当前模型无法正确表达时先修坐标模型再继续 |
+| 坐标与显示器 | 保留现有 BGRA 物理像素渲染和每屏 overlay 模型，不在共享层一次性改成另一套逻辑坐标；壳层负责原生坐标 ↔ 共享坐标转换，明确原点方向、逻辑点/物理像素、每屏 scale、显示器标识和映射关系 | macOS 已实现多显示器枚举、AppKit↔Quartz 换算与主屏翻转基准；跨屏混合 DPI 单独设决策门，当前模型无法正确表达时先修坐标模型再继续 |
 | 输入事件 | 共享层接收中性鼠标、键盘、修饰键和动作事件；Win32/macOS 壳层各自完成原生键码与窗口事件映射 | 选区拖拽、工具栏命中、快捷键、焦点与鼠标离开窗口行为一致 |
 | 文字与 IME | 建立目标 `TextEngine`：测量、光栅化、绘制 `TextRun`；Windows 用 DirectWrite/GDI，macOS 用 Core Text；文本编辑和 IME 属于壳层，macOS 使用 `NSTextInputClient` 或等效 AppKit 输入承载 | 中英文混排测量、字体回退、中文输入、选区与命中框一致 |
 | 渲染与呈现 | 共享软件 BGRA Surface、标注模型和增量脏区；Direct2D 只留 Windows 加速路径，macOS 目标使用 Core Graphics/CALayer 呈现 | 增量渲染与全量渲染像素一致；Retina 首帧、拖拽和缩放需实际验收，相对像素测试不替代真实呈现验证 |
-| 抓屏 | 单帧与连续流分开设计；Windows 保留 DXGI/GDI 及回退，macOS MVP 目标使用 `SCScreenshotManager`，录屏流后置 | 截图像素、光标合成、黑帧/失败处理、多显示器数据传入方式 |
+| 抓屏 | 单帧与连续流分开设计；Windows 保留 DXGI/GDI 及回退；macOS 单帧走 ScreenCaptureKit（`SCScreenshotManager`，CoreGraphics 兜底），录屏走 `AVCaptureScreenInput` | 截图像素、光标合成、黑帧/失败处理、多显示器数据传入方式 |
 | 配置与持久化 | 纯配置模型/TOML 与注册表、文件 IO、自启动分离；Windows `%APPDATA%` 与 macOS Application Support 分别由平台 store 处理，保留旧配置迁移 | 配置往返、默认值、旧配置兼容、平台副作用不泄漏进共享层 |
 | 其他平台服务 | 剪贴板、热键、托盘、对话框、显示器枚举、单实例、自启动优先 `cfg` facade；OCR 复用 `OcrEngine`，HTTP 建立传输边界；录屏 `Mp4Writer`/音频后端后置 | Windows/macOS 实现可替换，且不会为了统一接口增加不必要的间接层 |
 
-### 2.4 目标垂直切片与 macOS MVP 边界
+### 2.4 目标垂直切片与 macOS 能力边界
 
 - 阶段 1 先按垂直切片建立目标共享层，迁移几何、icons/theme/surface、canvas、session、render 和配置模型，并保持 Windows 行为不回退。
 - 阶段 4 再用「高亮预设」和「标签（Text 样式）」分别验证渲染/alpha、全局颜色隔离、TextEngine、IME、文字测量和命中边界；其余飞书功能在阶段 5 分批对齐。
-- **目标 macOS MVP 纳入**：最低 macOS 14.0；菜单栏常驻（`LSUIElement`）；Carbon 全局热键；TCC 屏幕录制权限引导；`SCScreenshotManager` 单帧抓屏；Retina 单屏覆盖层；区域与顶层窗口选区；矩形、椭圆、箭头、画笔、文字、马赛克及撤销/重做；剪贴板 PNG/TIFF；`NSSavePanel` 保存；基础设置；macOS CI 构建与 `.app` 打包。
-- **不纳入 MVP 前置**：贴图、历史、完整设置页、长截图、录屏、OCR、翻译、图片编辑器、更新器、跨屏混合 DPI、摄像头画中画。需要这些能力时再按独立垂直切片扩展。
-
-以上范围是目标。首批 MVP 壳层（菜单栏、主屏抓屏、区域选区、复制/保存 PNG）已建立，并已在 GitHub Actions 的 macOS runner 上真实通过编译、自检与 `.app` 打包；标注、热键、录屏、OCR 等其余项未实现，真实 Mac 上的交互、权限与 Gatekeeper 验收仍未完成。
+- **macOS 首批垂直切片（已实施）**：最低 macOS 14.0；菜单栏常驻（`LSUIElement`）；Carbon 全局热键；TCC 屏幕录制权限引导；ScreenCaptureKit 单帧抓屏（CG 兜底）；Retina 覆盖层；区域与顶层窗口选区；矩形、椭圆、箭头、画笔、文字、马赛克及撤销/重做；剪贴板 PNG；`NSSavePanel` 保存；基础设置；macOS CI 构建与 `.app` 打包。
+- **后续批次（已在同一实验版壳层实施）**：元素吸附与窗口截图、完整标注工具栏与属性行、贴图、历史、完整设置页与主题、长截图、录屏与结果窗口（预览/裁剪导出）、Vision OCR、OpenAI 兼容翻译、图片编辑器（标注/框选裁剪/条带裁切）、GitHub Releases 更新检查。跨屏混合 DPI 与摄像头画中画仍在外。
+- 以上能力均已通过 macOS CI 的 160 个单测与 GUI 自检（run 51730016772），并完成两轮代码审查修复；**真实 Mac 上的交互、TCC 授权与 Gatekeeper 验收仍未完成**，对外只能标注「实验版／待真机验收」。
 
 ### 2.5 完成与验证状态定义
 

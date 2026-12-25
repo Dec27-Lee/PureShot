@@ -1,7 +1,7 @@
 # 双平台开发与兼容约定
 
 > 读者：维护者。写代码、评审代码、设计任务方案前读本文。
-> 当前状态：**Windows 是正式支持平台**；**macOS 是实验版**——MVP 壳层已建立，macOS CI 已真实通过编译、自检与 `.app` 打包，但真机交互、TCC 授权与 Gatekeeper 未验收，不得写成稳定支持。
+> 当前状态：**Windows 是正式支持平台**；**macOS 是实验版**——壳层已按 Windows 功能面对齐（截图/标注/贴图/历史/长截图/OCR/翻译/录屏/图片编辑/设置/热键/菜单），macOS CI 已真实通过 160 个单测、GUI 截图自检与 `.app` 打包（run 51730016772），但真机交互、TCC 授权与 Gatekeeper 未验收，不得写成稳定支持。
 
 ## 1. 一句话原则
 
@@ -48,7 +48,7 @@
 
 合格示例：
 
-> 影响 `pureshot-recorder` 与 `pureshot-app`，共享层接口不变。Windows：剪辑导出改 NV12 直通，回归导出正确性与速度。macOS：不适用（录屏未实现，`app-macos` 不引用）。验证：Windows 三件套 + release 体积；macOS 仅 `cargo check --target aarch64-apple-darwin`。文档：`win32-facts.md` 补 Media Foundation 交错事实。
+> 影响 `pureshot-recorder` 与 `pureshot-app`，共享层接口不变。Windows：剪辑导出改 NV12 直通，回归导出正确性与速度。macOS：本项不适用（该导出后端仅 Windows 使用，`app-macos` 用自己的 `AVAssetExportSession`，不引用此路径）。验证：Windows 三件套 + release 体积；macOS 仅 `cargo check --target aarch64-apple-darwin`。文档：`win32-facts.md` 补 Media Foundation 交错事实。
 
 ## 5. 平台能力对照（当前状态）
 
@@ -57,7 +57,7 @@
 | 截图（区域 / 窗口 / 元素吸附） | 完整 | 区域（跟随鼠标所在屏）+ 窗口级 + 窗口悬停高亮与边缘吸附；抓屏 SCK 优先、CG 兜底 |
 | 复制 / 保存 PNG | 完整 | 已实现（含标注合成、自动保存与文件名模板） |
 | 标注（矩形、箭头、文字、马赛克等） | 完整 | 全套：矩形/椭圆/线/箭头/高亮/马赛克/文字/序号 + 属性面板 + 橡皮擦 + 工具栏 + 撤销重做 |
-| 贴图、截图历史 | 完整 | 贴图窗口与截图历史（50 条清理/列表）已实现 |
+| 贴图、截图历史 | 完整 | 贴图窗口与截图历史（按配置 `history_limit` 清理/列表）已实现 |
 | 长截图 | 完整 | 滚动采集 + 共享拼接已实现（需辅助功能授权） |
 | OCR 与翻译 | 完整 | Vision OCR 与 OpenAI 兼容翻译已实现 |
 | 录屏 | 完整 | AVCapture 全屏/区域录制 + 结果窗口（预览、起止裁剪导出） |
@@ -67,7 +67,7 @@
 | 设置中心 | 完整 | 五页可读写（外观/延迟/历史、保存、快捷键、翻译、关于）+ 主题 |
 | 配置存储 | 完整（`%APPDATA%`） | Application Support 原子写 + 迁移 + 合并写（保留 Windows 键） |
 | CI | `windows-build`：三件套 + release + 产物 | `macos-pure-crates` + `macos-app` + GUI smoke 截图 artifact |
-| 证据状态 | 本机实测 + CI | 交叉 check/clippy 通过、152 个 macOS 单测已编译；真机交互、权限、Gatekeeper 待验收 |
+| 证据状态 | 本机实测 + CI | CI 实跑 160 个 macOS 单测 0 失败（run 51730016772）、GUI 截图自检 PASS；真机交互、权限、Gatekeeper 待验收 |
 
 更新此表以 `docs/tasks/INDEX.md` 与任务文档的实际验收结论为准，不得把计划写成能力。
 
