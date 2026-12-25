@@ -1,6 +1,6 @@
 # AGENTS.md — 给 AI 的上下文
 
-本仓库是 PureShot：**Windows 正式支持**（Rust + Win32 原生，单文件便携版），**macOS 实验版 MVP**（菜单栏截图壳层，CI 已真实通过编译、自检与 `.app` 打包，真机交互与权限验收未完成）。阶段 1 B1/B0/B2/B2c/B2d/B2e/B2f/B2g 及 B3 依赖清理已完成并通过 Windows 自动门禁，文本、布局、马赛克像素与 canvas 几何均有 old/new 差分证据，B2f 完成独立审查修复及 7 组变异反证、B2g 完成 11 组变异反证；图片编辑器完整合成帧缓存修复另完成独立复审及 6 组变异反证，当前共 361 个测试定义，Blur 滑动窗口保真优化另完成 755 组旧/新完整像素差分及 11 组变异反证，最终独立复审未发现阻塞性生产缺陷；后续本地性能调查不新增重写，真实交互性能仍待验证。B2g 后停止零散抽取，后续接口按垂直切片冻结；草稿导出会先完成当前草稿，截图会先按选区裁剪再合成；`macos-pure-crates` 与 `macos-app` CI Job 已在 Actions 真实运行并通过，不代表真实 Mac 上的交互、签名、公证或真机验收已经通过。
+本仓库是 PureShot：**Windows 正式支持**（Rust + Win32 原生，单文件便携版），**macOS 实验版**（功能面对齐 Windows，CI 已真实通过 152 个壳层单测、GUI 截图自检与 `.app` 打包，真机交互与权限验收未完成）。阶段 1 B1/B0/B2/B2c/B2d/B2e/B2f/B2g 及 B3 依赖清理已完成并通过 Windows 自动门禁，文本、布局、马赛克像素与 canvas 几何均有 old/new 差分证据，B2f 完成独立审查修复及 7 组变异反证、B2g 完成 11 组变异反证；图片编辑器完整合成帧缓存修复另完成独立复审及 6 组变异反证，当前共 361 个测试定义，Blur 滑动窗口保真优化另完成 755 组旧/新完整像素差分及 11 组变异反证，最终独立复审未发现阻塞性生产缺陷；后续本地性能调查不新增重写，真实交互性能仍待验证。B2g 后停止零散抽取，后续接口按垂直切片冻结；草稿导出会先完成当前草稿，截图会先按选区裁剪再合成；`macos-pure-crates` 与 `macos-app` CI Job 已在 Actions 真实运行并通过，不代表真实 Mac 上的交互、签名、公证或真机验收已经通过。
 
 ## 双文件同步（必须遵守）
 
@@ -61,7 +61,7 @@
 ## 硬规则
 
 - **当前 Windows 依赖方向**：`pureshot-core` ← `pureshot-ui` ← `pureshot-app`；`pureshot-core` ← `pureshot-platform`/`pureshot-capture`/`pureshot-ocr`/`pureshot-stitch`/`pureshot-recorder` ← `pureshot-app`；`core` 禁止引入 Win32 依赖，`ui` 共享层不得泄漏平台副作用。
-- **目标双平台边界（分阶段实施）**：`pureshot-ui` 已建立并完成 B1/B0/B2/B2c/B2d/B2e/B2f/B2g 的 Windows 自动门禁，阶段 1 零散抽取已结束，后续共享模块必须根据真实壳层或配置契约重新冻结垂直切片；`pureshot-app-macos` 已建 MVP 壳层（菜单栏截图），macOS CI 已真实通过编译、`--self-test` 与 `.app` 打包，真机交互、TCC 授权与 Gatekeeper 未验证，阶段 3 其余能力待实施。目标共享层不直接调用 Win32、不持有 `HWND`、不访问注册表，平台副作用只留在 facade 或壳层；`core`/`stitch` 保持纯逻辑。每批公共类型、签名、依赖边和文件边界必须先由主会话冻结，目标图不代替接口基线。
+- **目标双平台边界（分阶段实施）**：`pureshot-ui` 已建立并完成 B1/B0/B2/B2c/B2d/B2e/B2f/B2g 的 Windows 自动门禁，阶段 1 零散抽取已结束，后续共享模块必须根据真实壳层或配置契约重新冻结垂直切片；`pureshot-app-macos` 已建功能对齐的壳层（截图/标注/贴图/历史/长截图/OCR/翻译/录屏/图片编辑/设置/热键/菜单），macOS CI 已真实通过 152 个单测、GUI 截图自检与 `.app` 打包（run 51709361544），真机交互、TCC 授权与 Gatekeeper 未验证。目标共享层不直接调用 Win32、不持有 `HWND`、不访问注册表，平台副作用只留在 facade 或壳层；`core`/`stitch` 保持纯逻辑。每批公共类型、签名、依赖边和文件边界必须先由主会话冻结，目标图不代替接口基线。
 - **系统 API 优先**：当前 Windows 抓屏用 DXGI/GDI、渲染用 Direct2D/DirectWrite、编码用 Media Foundation、OCR 用 Windows.Media.Ocr、网络用 WinHttp；目标 macOS 同样优先系统框架。macOS 依赖必须使用 target-specific dependencies，Windows 产物不链接 AppKit、ScreenCaptureKit、Core Text。不引入 Skia/egui/Tauri 或通用跨平台 GUI 框架及重型依赖（`serde`、`reqwest`、`tokio`、`clap` 等），不复制 app，不强行统一 WndProc/NSWindow。
 - **启动路径零初始化**：当前 Windows 的 `main` / `run_app` 及目标双壳都不得在启动路径做网络、OCR、字体枚举或大文件 IO；重资源一律懒加载并在空闲时回收。目标 macOS 启动行为尚需实际验证。
 - **体积预算**：当前 Windows release 产物目标 2 MB 级，超过 3 MB 需先评估；架构改动必须记录 exe 体积与启动路径变化，新增依赖必须说明系统 API 为何不能替代及体积影响。macOS `.app` 的统计口径和正式阈值仍待确定，不直接采用调研数字。

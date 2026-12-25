@@ -19,7 +19,7 @@ $env:CARGO_HOME  = '<Cargo 安装目录>'
 ### 1.2 macOS 环境（CI 已真实运行，真机未验收）
 
 - MVP 最低系统版本为 macOS 14.0；CI 使用 `macos-15`（arm64），实际系统版本以 runner 日志为准。
-- `macos-pure-crates` 与 `macos-app` 已在 Actions 真实执行编译、链接、非交互测试、`--self-test` 与 `.app` 打包。
+- `macos-pure-crates` 与 `macos-app` 已在 Actions 真实执行编译、链接、152 个壳层单测、`--self-test`、GUI 自检截图与 `.app` 打包（run 51709361544 全绿）。
 - 签名和公证依赖可用凭据，必须分别记录实际执行结果；没有凭据或未执行时不得标记为通过。
 - TCC、Retina、IME、热键、剪贴板、性能和 Gatekeeper 等交互项另需真实 Mac 验收，见 [`../platform/macos-facts.md`](../platform/macos-facts.md)。
 
@@ -35,7 +35,7 @@ cargo build --release              # 产物 target/release/pureshot.exe
 
 ### 2.2 macOS 命令（CI 已在 Actions 真实运行）
 
-`macos-pure-crates` Job 在 macOS runner 上执行以下命令，已于 Actions run 51273203749 真实通过：
+`macos-pure-crates` Job 在 macOS runner 上执行以下命令，已于 Actions run 51273203749 与 51709361544 真实通过：
 
 ```powershell
 cargo fmt --all -- --check
@@ -50,19 +50,20 @@ cargo build --release -p pureshot-core -p pureshot-stitch -p pureshot-ui
 cargo check --target aarch64-apple-darwin -p pureshot-core -p pureshot-stitch -p pureshot-ui --all-targets
 ```
 
-macOS MVP 壳层（`pureshot-app-macos`）由 `macos-app` Job 构建，已于 run 51273203749 / 51276299873 真实通过：
+macOS 壳层（`pureshot-app-macos`）由 `macos-app` Job 构建，已于 run 51709361544 真实通过（152 个单测 0 失败）：
 
 ```bash
 cargo clippy -p pureshot-app-macos --all-targets -- -D warnings
 cargo test -p pureshot-app-macos
 cargo build --release -p pureshot-app-macos
 ./target/release/pureshot-macos --self-test
+PURESHOT_SMOKE_OUT=gui-smoke ./target/release/pureshot-macos --self-test-gui
 VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
 bash crates/pureshot-app-macos/packaging/macos-package.sh \
   target/release/pureshot-macos target/macos "$VERSION"
 ```
 
-`--self-test` 在真实 macOS 上验证 AppKit/CoreGraphics 链接、PNG 编码与剪贴板往返，不需要屏幕录制权限，适合 CI 无交互执行；抓屏本身受 TCC 限制，自检只打印权限状态，不把未授权判为失败。
+`--self-test` 在真实 macOS 上验证 AppKit/CoreGraphics 链接、PNG 编码与剪贴板往返，不需要屏幕录制权限，适合 CI 无交互执行；抓屏本身受 TCC 限制，自检只打印权限状态，不把未授权判为失败。`--self-test-gui` 额外离屏渲染标注样例、打开设置窗口跑 runloop，并截取自身窗口与整屏；run 51709361544 在 runner 上真实产出 `annotation-sample.png`、`window-24.png`、`screen.png` 三张截图（artifact `macos-gui-smoke`）。
 
 打包产物为 `target/macos/PureShot.app` 与 `PureShot-macos.zip`，ad-hoc 签名、未公证；Gatekeeper、TCC 与真机交互仍未验证。测试步骤见 [`macos-mvp-test.md`](macos-mvp-test.md)。
 
@@ -93,7 +94,7 @@ cargo test --workspace
 | Windows 本机门禁 | 当前命令已存在 | 本机实际输出 | 每次相关改动重新验证，不信任历史结果 |
 | Windows CI | 当前工作流包含 `windows-build` | GitHub Actions 日志与工件 | 以实际运行为准，不由本机结果替代 |
 | macOS 纯 crate 目标类型检查 | 本机已执行 `aarch64-apple-darwin` 的 dev/release `cargo check` | 本机命令输出与目标工具链记录 | 仅作补充证据，不代替真实 macOS 编译、链接或测试 |
-| macOS CI 编译、链接、测试与 release | `macos-pure-crates`（core/stitch/ui）与 `macos-app`（MVP 壳层 + `--self-test` + `.app` 打包）均已在 Actions 真实运行 | macOS runner 日志与 artifact | **已通过**（run 51273203749 / 51276299873）；CI 通过不替代真机交互验收 |
+| macOS CI 编译、链接、测试与 release | `macos-pure-crates`（core/stitch/ui）与 `macos-app`（壳层 + 152 单测 + `--self-test` + GUI 截图 + `.app` 打包）均已在 Actions 真实运行 | macOS runner 日志与 artifact | **已通过**（run 51709361544；历史 MVP 阶段 run 51273203749 / 51276299873）；CI 通过不替代真机交互验收 |
 | macOS 签名／公证 | 阶段 2 及后续发布计划，依赖凭据 | 实际签名、公证和装订日志 | 尚未实施；CI 产物为 ad-hoc 签名、未公证，不得声称已完成 |
 | macOS 真机验收 | 目标 MVP 的独立完成层 | 真实 Mac 上的权限、Retina、IME、热键、剪贴板、性能和 Gatekeeper 清单 | 待真实 Mac；否则最多标为「实验版／待真机验收」 |
 
@@ -133,11 +134,11 @@ panic = "unwind"
 
 发版操作见 [`../../CLAUDE.md`](../../CLAUDE.md) 的「发版流程」节。
 
-### 5.2 macOS CI 与发布（MVP 构建已真实运行）
+### 5.2 macOS CI 与发布（全功能构建已真实运行）
 
 - `macos-pure-crates` Job 使用 `macos-15`（arm64；2026-12 起标准 runner 已不再提供 `macos-14` 标签），对 `core`/`stitch`/`ui` 执行 fmt、clippy、test 和 release build；不运行仍含 Win32 的全 workspace。
-- `macos-app` Job 使用 `macos-15`，构建 `pureshot-app-macos`，执行 `./target/release/pureshot-macos --self-test`（AppKit 链接、PNG 编码、剪贴板往返），再用 `packaging/macos-package.sh` 生成 ad-hoc 签名的 `PureShot.app` 并上传 `PureShot-macos.zip`。
-- 两个 Job 均已在 Actions 真实通过（run 51273203749、run 51276299873）；工作流支持 `workflow_dispatch` 手动触发任意分支。
+- `macos-app` Job 使用 `macos-15`，构建 `pureshot-app-macos`，执行 152 个壳层单测、`./target/release/pureshot-macos --self-test`（AppKit 链接、PNG 编码、剪贴板往返）、`--self-test-gui`（离屏标注渲染、设置窗口截图、整屏截图，产出 `macos-gui-smoke` artifact），再用 `packaging/macos-package.sh` 生成 ad-hoc 签名的 `PureShot.app` 并上传 `PureShot-macos.zip`。
+- 三个 Job 均已在 Actions 真实通过（run 51709361544：`macos-app`、`macos-pure-crates`、`windows-build` 全绿）；历史 MVP 阶段 run 51273203749 / 51276299873 仅覆盖编译、自检与打包。工作流支持 `workflow_dispatch` 手动触发任意分支（`temp/*` 不在 `push` 触发列表内，需手动触发）。
 - 签名、公证只在凭据可用且实际执行时记录；CI 构建成功不自动等于签名、公证或真机验收完成，真机步骤见 [`macos-mvp-test.md`](macos-mvp-test.md)。
 - 没有真实 Mac 时，产物最多标为「实验版／待真机验收」，不得宣称稳定支持或发布完成。
 

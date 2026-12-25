@@ -1,33 +1,36 @@
 # macOS 事实与待验证项
 
-> **本文区分已登记证据与待验证项。** 已登记：macOS CI 的真实编译、`--self-test`（PNG 编码、剪贴板往返）与 `.app` 打包（Actions run 51273203749 / 51276299873）。其余「待填写」表示尚无证据，不得预先改成「通过」；Apple 文档、目标选型和调研结论只能作为设计输入，不能包装成本机实测。
+> **本文区分已登记证据与待验证项。** 已登记（run 51709361544，2026-12-25）：macOS CI 全绿——152 个壳层单测 0 失败、release 构建、`--self-test`、`--self-test-gui` 真实产出三张截图（`annotation-sample.png` 离屏标注渲染、`window-24.png` 设置窗口、`screen.png` 整屏抓取）、`.app` 打包；同 run 的 `macos-pure-crates` 与 `windows-build` 均通过。更早 run 51273203749 / 51276299873 为 MVP 阶段编译、自检与打包证据。其余「待填写」表示尚无证据，不得预先改成「通过」；Apple 文档、目标选型和调研结论只能作为设计输入，不能包装成本机实测。
 
-## 0. 当前实现状态（2026-12-24）
+## 0. 当前实现状态（2026-12-25）
 
-- `crates/pureshot-app-macos` 在截图 MVP 之上新增（均通过 Windows 本机 `aarch64-apple-darwin`
-  交叉 check/clippy，尚未在 macOS 上运行）：
-  - `config_store.rs`：Application Support 配置目录、原子写入、旧配置迁移（5 个单测待 macOS 执行）。
-  - `hotkey.rs`：Carbon `RegisterEventHotKey` 注册/注销、事件回调、热键字符串解析（8 个单测待执行）。
-  - `menu.rs`：`NSStatusItem` 菜单（截图/贴图/历史/设置/权限/退出），channel 投递动作。
-  - `render/`：BGRA 软件位图、CGImage 往返、Core Text 字体栈探测/测量/绘制（15 个单测待执行）。
-  - `annotation.rs`：标注编辑器（矩形/椭圆/直线/箭头/高亮/马赛克/文字/序号、撤销重做，18 个单测待执行）。
-  - `pin.rs`：贴图窗口（拖动/滚轮缩放/双击或 Esc 关闭/多窗口层叠，3 个单测待执行）。
-  - `history.rs`：截图历史（PNG 落盘、最多 50 条清理、原生列表窗口，3 个单测待执行）。
-  - `ocr.rs`：Vision 同步 OCR（zh-Hans/en-US、版面排序拼接，3 个单测待执行）。
-  - `translate.rs`：OpenAI 兼容翻译（手工 JSON 构建/解析、同步 POST、`translate_*` 配置读取）。
-  - `overlay.rs`：选区 + 标注 + 12 按钮工具栏（数字键 1–8 快捷键等价）。
-  - 共享层 `pureshot-ui::config`：`AnnotationPrefs`、主题色解析、TOML 转义、枚举键名、数值 clamp。
-  - `display.rs`：多显示器枚举与坐标（3 个单测待执行）；`capture.rs` 支持按显示器/矩形抓取，
-    ScreenCaptureKit 因缺少 `block2`/`dispatch2` 直接依赖暂为显式回退。
-  - `settings.rs`：设置窗口骨架（通用/保存/快捷键/关于，仅展示）。
-  - `overlay.rs`：接入标注编辑器（选区拖拽 + 标注绘制 + 复制/保存渲染标注 + Cmd+Z 撤销）。
-  - `app.rs`：接入 StatusMenu + NSTimer 轮询、Carbon 热键 `Cmd+Shift+A`、启动读取配置。
-- **未执行**：真实 Mac 上的菜单点按、覆盖窗键盘焦点、TCC 授权后的实际截图、标注交互与渲染质量、
-  热键真实触发、剪贴板/保存面板与其他应用互操作、Gatekeeper、多显示器、设置窗口渲染。
+- `crates/pureshot-app-macos` 已在截图 MVP 之上补齐 Windows 全部功能面。以下模块均通过 Windows 本机
+  `aarch64-apple-darwin` 交叉 check/clippy（Rust 1.100.1 与 CI 同版本 1.101.0），共 152 个 `#[test]`
+  已编译；**尚未在真实 macOS 上运行任何单测或交互**：
+  - `config_store.rs`：Application Support 配置目录、原子写入、旧配置迁移。
+  - `app_config.rs`：配置模型与合并式 TOML 读写（保留未知 Windows 键与注释）、文件名模板展开。
+  - `hotkey.rs`：Carbon `RegisterEventHotKey` 注册/注销、事件回调、热键字符串解析。
+  - `menu.rs`：`NSStatusItem` 完整菜单（截图/窗口截图/打开图片/贴图/历史/OCR/翻译/长截图/录屏/更新/设置/权限/退出）。
+  - `render/`：BGRA 软件位图、CGImage 往返、Core Text 字体栈（SF Pro Text/PingFang SC/Menlo）。
+  - `annotation.rs`：标注编辑器（矩形/椭圆/线/箭头/高亮/马赛克/文字/序号，圆角/虚线/箭头样式/填充，撤销重做）。
+  - `overlay.rs`：选区覆盖层 + 13 按钮工具栏与属性行、数字键工具切换、元素吸附与窗口悬停高亮/单击选中。
+  - `snap.rs`：窗口目标枚举与边缘吸附（Quartz 全局坐标换算到显示器局部）。
+  - `pin.rs`：贴图窗口（拖动/滚轮缩放/双击或 Esc 关闭/多窗口）。
+  - `history.rs`：截图历史（PNG 落盘、最多 50 条清理、原生列表窗口）。
+  - `ocr.rs`：Vision 同步 OCR（zh-Hans/en-US、版面排序拼接）；`translate.rs`：OpenAI 兼容翻译（同步 POST、配置读取）。
+  - `long_capture.rs`：辅助功能权限检查 + CGEvent 滚动注入 + 共享拼接算法。
+  - `recording.rs`：AVCaptureScreenInput + AVCaptureMovieFileOutput 录屏；`record_result.rs`：AVPlayer 预览、
+    起止裁剪与 `AVAssetExportSession` 导出。
+  - `image_editor.rs`：打开图片、标注、框选裁剪（8 向控点）、条带裁切、图像撤销栈。
+  - `region_picker.rs`：录屏区域选择；`update_check.rs`：GitHub Releases 检查与打开发布页。
+  - `settings.rs`：五页设置窗口（通用/保存/快捷键/翻译/关于），可读写配置并套用主题。
+  - `selftest.rs`：`--self-test-gui` 离屏渲染标注样例、打开设置窗口跑 runloop、截取自身窗口。
+  - `capture.rs`：抓屏 ScreenCaptureKit 优先（`SCScreenshotManager` + block2/dispatch2 信号量），CoreGraphics 兜底；
+    支持显示器/矩形/窗口抓取。
+  - 共享层 `pureshot-ui`：`canvas/model.rs` 标注模型、`config.rs` 配置解析与主题色工具。
+- **未执行（阻塞验收）**：真实 Mac 上的菜单点按、覆盖窗键盘焦点、TCC 授权对话框与授权后抓屏、标注与渲染质量、热键真实触发、贴图/历史/编辑器交互、录屏与导出、长截图滚动、OCR/翻译真实请求、多显示器、Gatekeeper。CI runner 上已证明抓屏与窗口截图可用（`screen.png` / `window-24.png`），但 runner 无交互桌面，不能替代真机。
 - 标准 GitHub-hosted macOS runner（2026-12 核对）：`macos-15` / `macos-26` 为 arm64（M1，3 核 / 7 GB 内存），`macos-15-intel` / `macos-26-intel` 为 Intel；官方列表已不再包含 `macos-14`，CI 已改用 `macos-15`。公共仓库的标准 runner 分钟免费。
 - `pureshot-macos --self-test` 可在无屏幕权限的情况下验证 AppKit/CoreGraphics 链接、PNG 编码与剪贴板；CI 上 `CGPreflightScreenCaptureAccess` 返回 true，但仍不覆盖交互。
-- MVP 抓屏暂用 `CGDisplayCreateImage`（macOS 14 起弃用但可用）；`SCScreenshotManager` 仍需补充
-  `block2`/`dispatch2` 依赖后才能接入。
 - ad-hoc 签名每次构建可能变化，TCC 会按新应用处理；正式分发需要 Developer ID 签名与公证。
 
 ## 证据状态约定
