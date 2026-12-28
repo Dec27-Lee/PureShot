@@ -815,6 +815,7 @@ fn run_app() -> Result<(), PlatformError> {
     };
 
     let config = AppConfig::load();
+    config::sync_auto_start_on_startup(config.auto_start);
     pin::apply_pin_preferences(
         &config.pin_card_style,
         &config.pin_double_click,

@@ -59,6 +59,7 @@
 - 单实例锁：`CreateMutexW(Local\PureShot.SingleInstance)`；更新后新进程带 `--after-update`，需等旧进程释放锁再接管。
 - 托盘：`Shell_NotifyIcon` + 自定义消息（`WM_TRAY_ICON`）；双击与右键菜单在控制器窗口处理。
 - 文件保存对话框：`IFileDialog`（`comdlg32`，延迟加载）。
+- 开机自启：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下 `PureShot` 值（REG_SZ，路径带引号）。值指向不存在的 exe 时 Windows 开机**静默跳过**，不报错也不记录；`Explorer\StartupApproved\Run` 下同名二进制值首字节为 `3` 表示被任务管理器禁用，无该值即默认启用。应用启动时比对 Run 值与当前 exe，不一致则重写（自愈）。
 
 ## 10. 数据目录
 

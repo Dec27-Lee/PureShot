@@ -35,6 +35,8 @@ pub use pureshot_ui::config::{normalize_theme_color, parse_theme_color, Annotati
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE_NAME: &str = "PureShot";
+const RUN_REG_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_VALUE_NAME_W: PCWSTR = w!("PureShot");
 const DATA_DIR_REG_SUBKEY: PCWSTR = w!("Software\\PureShot");
 const DATA_DIR_REG_VALUE: PCWSTR = w!("DataDir");
 
@@ -1565,6 +1567,78 @@ pub fn apply_auto_start(enabled: bool) -> std::io::Result<()> {
     Ok(())
 }
 
+/// 读取开机自启 Run 值；值不存在或读取失败时返回 `None`。
+fn read_auto_start_exe() -> Option<String> {
+    unsafe {
+        let mut bytes: u32 = 0;
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_REG_SUBKEY,
+            RUN_VALUE_NAME_W,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut bytes),
+        );
+        if status != ERROR_SUCCESS || bytes < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize).div_ceil(2) + 1];
+        let mut actual_bytes = (buf.len() * 2) as u32;
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_REG_SUBKEY,
+            RUN_VALUE_NAME_W,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut actual_bytes),
+        );
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let val = String::from_utf16_lossy(&buf[..nul]).trim().to_string();
+        (!val.is_empty()).then_some(val)
+    }
+}
+
+/// 判断 Run 值是否指向给定 exe（忽略外层引号、后续参数、路径分隔符与 ASCII 大小写）。
+fn auto_start_value_matches(raw: &str, exe: &Path) -> bool {
+    let raw = raw.trim();
+    let command = raw.strip_prefix('"').map_or_else(
+        || raw.split_whitespace().next().unwrap_or(raw),
+        |rest| rest.split('"').next().unwrap_or(rest),
+    );
+    normalize_auto_start_path(command) == normalize_auto_start_path(&exe.to_string_lossy())
+}
+
+fn normalize_auto_start_path(path: &str) -> String {
+    path.trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// 启动时校正开机自启注册表：配置开启但 Run 值不是当前 exe 时重写。
+///
+/// 便携版换文件名或换目录后旧值会指向不存在的 exe，Windows 开机时静默跳过；
+/// 这里比对并自愈。失败只记录日志，不影响启动。
+pub fn sync_auto_start_on_startup(enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    if read_auto_start_exe().is_some_and(|raw| auto_start_value_matches(&raw, &exe)) {
+        return;
+    }
+    if let Err(err) = apply_auto_start(true) {
+        tracing::warn!("failed to sync auto-start path: {err}");
+    }
+}
+
 fn default_save_dir() -> PathBuf {
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let pics = PathBuf::from(&profile).join("Pictures").join("PureShot");
@@ -1577,6 +1651,41 @@ fn default_save_dir() -> PathBuf {
 mod tests {
     use super::*;
     use crate::canvas::{ArrowStyle, LineStyle, MosaicEffect, ShapeKind, StepFormat, StrokeMode};
+
+    #[test]
+    fn auto_start_value_matches_normalizes_common_spellings() {
+        let exe = Path::new(r"D:\Software_on\PureShot-1.0.1-windows-x64.exe");
+        assert!(auto_start_value_matches(
+            r#""D:\Software_on\PureShot-1.0.1-windows-x64.exe""#,
+            exe
+        ));
+        assert!(auto_start_value_matches(
+            r"D:/Software_on/PureShot-1.0.1-windows-x64.exe",
+            exe
+        ));
+        assert!(auto_start_value_matches(
+            r#""d:\software_on\pureshot-1.0.1-windows-x64.exe""#,
+            exe
+        ));
+        assert!(auto_start_value_matches(
+            r#""D:\Software_on\PureShot-1.0.1-windows-x64.exe" --minimized"#,
+            exe
+        ));
+    }
+
+    #[test]
+    fn auto_start_value_rejects_stale_or_empty_paths() {
+        let exe = Path::new(r"D:\Software_on\PureShot-1.0.1-windows-x64.exe");
+        assert!(!auto_start_value_matches(
+            r#""D:\Software_on\pureshot-dev-20261221-0.5.2-highlighter-7903BF2C.exe""#,
+            exe
+        ));
+        assert!(!auto_start_value_matches(
+            r#""D:\Software_on\PureShot-1.0.1-windows-x64.exe.bak""#,
+            exe
+        ));
+        assert!(!auto_start_value_matches("", exe));
+    }
 
     #[test]
     fn config_round_trip_preserves_fields() {
