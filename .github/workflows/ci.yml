@@ -61,6 +61,8 @@ jobs:
 
   macos-pure-crates:
     name: macOS pure crates (core / stitch / ui)
+    # macOS 实验版暂不随发版标签运行或发布（负责人决定）；分支 CI 保持不变。
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     runs-on: macos-15
     permissions:
       contents: read
@@ -90,6 +92,8 @@ jobs:
 
   macos-app:
     name: macOS app (build · test · package)
+    # macOS 实验版暂不随发版标签运行或发布（负责人决定）；分支 CI 保持不变。
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     runs-on: macos-15
     permissions:
       contents: read
@@ -302,10 +306,9 @@ jobs:
 
   publish-macos-assets:
     name: Attach macOS assets
-    # macOS 是实验版：构建成功才把附件补挂到同一个 Release；排队或失败都不影响
-    # 已经发布的 Windows 附件。softprops/action-gh-release 按 tag 查找已有
-    # Release 并追加文件，不覆盖正文。
-    if: startsWith(github.ref, 'refs/tags/v')
+    # 暂时停止随 Release 附带 macOS 实验版附件（负责人决定）；恢复发布时改回
+    # `startsWith(github.ref, 'refs/tags/v')`，并同步恢复上方两个 macOS Job 的标签条件与文档。
+    if: ${{ false }}
     needs: [windows-build, macos-app]
     runs-on: ubuntu-latest
     permissions:

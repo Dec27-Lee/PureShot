@@ -149,7 +149,7 @@ panic = "unwind"
 ### 5.2 macOS CI 与发布（全功能构建已真实运行）
 
 - `macos-pure-crates` Job 使用 `macos-15`（arm64；2026-12 起标准 runner 已不再提供 `macos-14` 标签），对 `core`/`stitch`/`ui` 执行 fmt、clippy、test 和 release build；不运行仍含 Win32 的全 workspace。
-- `macos-app` Job 使用 `macos-15`，构建 `pureshot-app-macos`，执行 160 个壳层单测、`./target/release/pureshot-macos --self-test`（AppKit 链接、PNG 编码、剪贴板往返）、`--self-test-gui`（离屏标注渲染、设置窗口截图、整屏截图，产出 `macos-gui-smoke` artifact），再用 `packaging/macos-package.sh` 生成 ad-hoc 签名的 `PureShot.app` 并上传 `PureShot-macos.zip`；发版标签下额外汇出 `PureShot-X.Y.Z-macos-arm64-experimental.zip` 供 Release 汇总。
+- `macos-app` Job 使用 `macos-15`，构建 `pureshot-app-macos`，执行 160 个壳层单测、`./target/release/pureshot-macos --self-test`（AppKit 链接、PNG 编码、剪贴板往返）、`--self-test-gui`（离屏标注渲染、设置窗口截图、整屏截图，产出 `macos-gui-smoke` artifact），再用 `packaging/macos-package.sh` 生成 ad-hoc 签名的 `PureShot.app` 并上传 `PureShot-macos.zip`。发版标签下 `macos-pure-crates` 与 `macos-app` 暂不运行（`if` 跳过标签），`publish-macos-assets` 暂时禁用，不再随 Release 附带 `PureShot-X.Y.Z-macos-arm64-experimental.zip`；分支/PR 上的 macOS CI 保持不变，恢复发布需负责人确认后改回工作流与 `CLAUDE.md`/`AGENTS.md`。
 - 三个 Job 均已在 Actions 真实通过（run 51730016772 attempt 2、51724683660、51709361544：`macos-app`、`macos-pure-crates`、`windows-build` 全绿）；历史 MVP 阶段 run 51273203749 / 51276299873 仅覆盖编译、自检与打包。工作流支持 `workflow_dispatch` 手动触发任意分支（`temp/*` 不在 `push` 触发列表内，需手动触发）。
 - 签名、公证只在凭据可用且实际执行时记录；CI 构建成功不自动等于签名、公证或真机验收完成，真机步骤见 [`macos-mvp-test.md`](macos-mvp-test.md)。
 - 没有真实 Mac 时，产物最多标为「实验版／待真机验收」，不得宣称稳定支持或发布完成。
