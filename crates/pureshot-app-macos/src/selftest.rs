@@ -193,7 +193,7 @@ fn render_annotation_sample(out_dir: &std::path::Path) -> bool {
     editor.drag_to(200.0, 170.0);
     editor.end_drag();
 
-    editor.set_tool(ToolKind::Pen);
+    editor.set_tool(ToolKind::Highlight);
     editor.set_color(COLOR_PALETTE[4]);
     editor.begin_drag(20.0, 200.0);
     editor.drag_to(300.0, 225.0);

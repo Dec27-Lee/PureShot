@@ -108,6 +108,7 @@ pub enum HitTarget {
 pub enum SliderTarget {
     MainSize,
     CornerRadius,
+    HighlightOpacity,
     MosaicStrength,
     WatermarkOpacity,
     WatermarkSpacing,
@@ -253,9 +254,10 @@ pub enum ToolbarAction {
 }
 
 impl ToolbarAction {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Tool(ToolKind::Shape),
         Self::Tool(ToolKind::Pen),
+        Self::Tool(ToolKind::Highlight),
         Self::Tool(ToolKind::Arrow),
         Self::Tool(ToolKind::Text),
         Self::Tool(ToolKind::Label),
@@ -277,6 +279,7 @@ impl ToolbarAction {
         match self {
             Self::Tool(ToolKind::Shape) => ("形状", &[]),
             Self::Tool(ToolKind::Pen) => ("画笔", &[]),
+            Self::Tool(ToolKind::Highlight) => ("区域高亮", &[]),
             Self::Tool(ToolKind::Arrow) => ("箭头", &["Shift", "3"]),
             Self::Tool(ToolKind::Line) => ("直线", &["Shift", "2"]),
             Self::Tool(ToolKind::Polyline) => ("折线", &[]),
@@ -316,7 +319,7 @@ pub struct ToolbarLayout {
     pub bar_rect: PhysicalRect,
     /// 适配显示器可用宽度后的有效主题缩放；渲染必须使用它而不是显示器原始缩放。
     pub scale: f32,
-    pub buttons: [ToolbarButton; 17],
+    pub buttons: [ToolbarButton; 18],
     pub qr_button: Option<PhysicalRect>,
     pub arrow_chevron_rect: PhysicalRect,
     pub text_chevron_rect: PhysicalRect,
@@ -351,9 +354,13 @@ pub enum StyleWidget {
     ThicknessBtn,
     PenHighlight,
     CornerRadiusBtn,
+    /// 区域高亮聚光灯遮罩不透明度按钮。
+    HighlightOpacityBtn,
     TextBold,
     TextItalic,
     TextOutline,
+    TextBackground,
+    TextUnderline,
     LabelSizeBtn,
     /// 标签文字框底色色块。
     LabelBoxSwatch,
@@ -823,12 +830,15 @@ impl CaptureSession {
         c.shape_kind = prefs.shape_kind;
         c.shape_filled = prefs.shape_filled;
         c.shape_corner_radius = prefs.shape_corner_radius.min(200);
+        c.highlight_opacity = prefs.highlight_opacity.clamp(5, 100);
         c.line_style = prefs.line_style;
         c.arrow_style = prefs.arrow_style;
         c.text_size = prefs.text_size.clamp(12, 80);
         c.text_bold = prefs.text_bold;
         c.text_italic = prefs.text_italic;
         c.text_outline = prefs.text_outline;
+        c.text_background = prefs.text_background;
+        c.text_underline = prefs.text_underline;
         c.label_font_pt = prefs.label_font_pt.clamp(8, 48);
         c.label_box_color = prefs.label_box_color;
         c.label_scale = label_scale;
@@ -870,12 +880,15 @@ impl CaptureSession {
             shape_kind: c.shape_kind,
             shape_filled: c.shape_filled,
             shape_corner_radius: c.shape_corner_radius,
+            highlight_opacity: c.highlight_opacity,
             line_style: c.line_style,
             arrow_style: c.arrow_style,
             text_size: c.text_size,
             text_bold: c.text_bold,
             text_italic: c.text_italic,
             text_outline: c.text_outline,
+            text_background: c.text_background,
+            text_underline: c.text_underline,
             label_font_pt: c.label_font_pt,
             label_box_color: c.label_box_color,
             step_format: c.step_format,
@@ -1552,6 +1565,16 @@ impl CaptureSession {
             }
             return changed;
         }
+        if self.style_popover == StylePopover::Slider(SliderTarget::HighlightOpacity)
+            || self.hovered_style == Some(StyleWidget::HighlightOpacityBtn)
+        {
+            let next = (self.canvas.highlight_opacity as i32 + delta * 5).clamp(5, 100) as u32;
+            let changed = next as u8 != self.canvas.highlight_opacity;
+            if changed {
+                self.canvas.set_highlight_opacity(next);
+            }
+            return changed;
+        }
         if self.style_popover == StylePopover::Slider(SliderTarget::WatermarkSpacing)
             || self.hovered_style == Some(StyleWidget::WatermarkSpacingBtn)
         {
@@ -1694,7 +1717,10 @@ impl CaptureSession {
         if self.pin_image_bounds.is_some() && self.hit_test(pt) == HitTarget::Outside {
             return;
         }
-        if self.canvas.active_tool == Some(ToolKind::Shape) {
+        if matches!(
+            self.canvas.active_tool,
+            Some(ToolKind::Shape | ToolKind::Highlight)
+        ) {
             if let Some((_, shape_rect, _)) = self.canvas.active_shape() {
                 if let Some(hit) = self.hit_active_shape(pt) {
                     match hit {
@@ -1829,6 +1855,13 @@ impl CaptureSession {
                     self.polyline_drag_controls = ctrls.to_vec();
                     self.drag = DragMode::MovingPolyline { grab: pt };
                 }
+                return;
+            }
+        }
+
+        if self.canvas.active_tool == Some(ToolKind::Step) {
+            self.canvas.commit_text();
+            if self.canvas.select_step_at(pt).is_some() {
                 return;
             }
         }
@@ -1971,7 +2004,7 @@ impl CaptureSession {
                     self.canvas
                         .update_polyline_preview(clamped, self.shift_down);
                 } else {
-                    let target = if let Some(view) =
+                    let mut target = if let Some(view) =
                         self.selection.filter(|_| self.pin_image_bounds.is_some())
                     {
                         PhysicalPoint::new(
@@ -1981,6 +2014,14 @@ impl CaptureSession {
                     } else {
                         pt
                     };
+                    if self.shift_down
+                        && matches!(
+                            self.canvas.active_tool,
+                            Some(ToolKind::Shape | ToolKind::Highlight)
+                        )
+                    {
+                        target = pureshot_ui::canvas::geometry::constrain_square(anchor, target);
+                    }
                     self.canvas.update_draw(anchor, target);
                 }
             }
@@ -4037,10 +4078,10 @@ mod tests {
         assert_toolbar_inside(&layout, mb);
         assert_eq!(
             layout.buttons.iter().filter(|b| !b.rect.is_empty()).count(),
-            17
+            18
         );
 
-        // 识别到二维码多出一个按钮（18 个）时仍完整落在显示器内。
+        // 识别到二维码多出一个按钮（19 个）时仍完整落在显示器内。
         s.set_qr_results(vec![QrDetection {
             text: "https://example.com/qr".into(),
             is_url: true,
@@ -4058,8 +4099,8 @@ mod tests {
 
         let layout = s.toolbar_layout().expect("toolbar at 100%");
         assert_eq!(layout.scale, 1.0);
-        // 旧公式：pad_x*2 + grip + 17*btn + 3*chevron + 16*gap + 2*divider = 820。
-        assert_eq!(layout.bar_rect.width, 820);
+        // pad_x*2 + grip + 18*btn + 3*chevron + 17*gap + 2*divider = 862。
+        assert_eq!(layout.bar_rect.width, 862);
         assert_eq!(layout.bar_rect.height, 50);
         assert_eq!(layout.buttons[0].rect.width, 38);
     }
@@ -4072,6 +4113,299 @@ mod tests {
 
         let layout = s.toolbar_layout().expect("toolbar at 125%");
         assert_eq!(layout.scale, 1.25);
-        assert_eq!(layout.bar_rect.width, 1035);
+        assert_eq!(layout.bar_rect.width, 1088);
+    }
+
+    fn center_of(rect: PhysicalRect) -> PhysicalPoint {
+        PhysicalPoint::new(
+            rect.x + rect.width as i32 / 2,
+            rect.y + rect.height as i32 / 2,
+        )
+    }
+
+    #[test]
+    fn highlight_toolbar_action_style_bar_and_post_draw_move() {
+        // 工具栏动作顺序：高亮位于画笔之后、箭头之前，其余保持原有顺序。
+        assert_eq!(ToolbarAction::ALL.len(), 18);
+        assert_eq!(ToolbarAction::ALL[0], ToolbarAction::Tool(ToolKind::Shape));
+        assert_eq!(ToolbarAction::ALL[1], ToolbarAction::Tool(ToolKind::Pen));
+        assert_eq!(
+            ToolbarAction::ALL[2],
+            ToolbarAction::Tool(ToolKind::Highlight)
+        );
+        assert_eq!(ToolbarAction::ALL[3], ToolbarAction::Tool(ToolKind::Arrow));
+        assert_eq!(ToolbarAction::ALL[4], ToolbarAction::Tool(ToolKind::Text));
+        assert_eq!(ToolbarAction::ALL[5], ToolbarAction::Tool(ToolKind::Label));
+        assert_eq!(ToolbarAction::ALL[6], ToolbarAction::Tool(ToolKind::Step));
+        assert_eq!(ToolbarAction::ALL[7], ToolbarAction::Tool(ToolKind::Mosaic));
+        assert_eq!(ToolbarAction::ALL[8], ToolbarAction::Tool(ToolKind::Eraser));
+        assert_eq!(ToolbarAction::ALL[9], ToolbarAction::Undo);
+        let (label, keys) = ToolbarAction::Tool(ToolKind::Highlight).tooltip_parts();
+        assert_eq!(label, "区域高亮");
+        assert!(keys.is_empty());
+
+        let mut s = test_session();
+        s.selection = Some(PhysicalRect::new(80, 80, 620, 420));
+
+        // 工具栏布局包含 18 个按钮，高亮按钮位于画笔与箭头槽位之间。
+        let bar = s.toolbar_layout().expect("toolbar");
+        assert_eq!(bar.buttons.len(), 18);
+        for (i, btn) in bar.buttons.iter().enumerate() {
+            assert!(!btn.rect.is_empty(), "button {i} should have layout rect");
+        }
+        assert_eq!(
+            bar.buttons[2].action,
+            ToolbarAction::Tool(ToolKind::Highlight)
+        );
+        assert_eq!(bar.buttons[3].action, ToolbarAction::Tool(ToolKind::Arrow));
+        assert_eq!(bar.buttons[4].action, ToolbarAction::Tool(ToolKind::Text));
+        let highlight_pt = center_of(bar.buttons[2].rect);
+        assert_eq!(
+            s.hit_toolbar(highlight_pt),
+            Some(ToolbarAction::Tool(ToolKind::Highlight))
+        );
+        let _ = s.trigger_toolbar(ToolbarAction::Tool(ToolKind::Highlight));
+        assert_eq!(s.canvas.active_tool, Some(ToolKind::Highlight));
+
+        // 聚光灯高亮只复用形状/圆角控件，不提供填充、线型、粗细或颜色控件。
+        let style_bar = s.style_bar_layout().expect("style bar for highlight");
+        let has_widget = |widget: StyleWidget| style_bar.items.iter().any(|it| it.widget == widget);
+        assert!(has_widget(StyleWidget::ShapeRect));
+        assert!(has_widget(StyleWidget::ShapeEllipse));
+        assert!(has_widget(StyleWidget::CornerRadiusBtn));
+        assert!(has_widget(StyleWidget::HighlightOpacityBtn));
+        assert!(!has_widget(StyleWidget::ActiveSwatch));
+        assert!(!has_widget(StyleWidget::ColorSwatch(0)));
+        assert!(!has_widget(StyleWidget::ShapeFill));
+        assert!(!has_widget(StyleWidget::LineStylePill));
+        assert!(!has_widget(StyleWidget::ThicknessBtn));
+
+        // 遮罩不透明度按钮：点击弹出滑块，拖到最右端为 100%，滚轮可步进调整。
+        let opacity_pt = center_of(
+            style_bar
+                .items
+                .iter()
+                .find(|it| it.widget == StyleWidget::HighlightOpacityBtn)
+                .expect("highlight opacity button")
+                .rect,
+        );
+        assert_eq!(
+            s.hit_style_bar(opacity_pt),
+            Some(StyleAction::Widget(StyleWidget::HighlightOpacityBtn))
+        );
+        s.trigger_style_action(
+            StyleAction::Widget(StyleWidget::HighlightOpacityBtn),
+            opacity_pt,
+        );
+        assert_eq!(
+            s.style_popover,
+            StylePopover::Slider(SliderTarget::HighlightOpacity)
+        );
+        let Some(PopupLayout::Slider {
+            target,
+            track_rect,
+            min,
+            max,
+            value,
+            ..
+        }) = s.popup_layout()
+        else {
+            panic!("expected highlight opacity slider popup");
+        };
+        assert_eq!(target, SliderTarget::HighlightOpacity);
+        assert_eq!((min, max, value), (5, 100, 50));
+        s.update_slider_from_x(SliderTarget::HighlightOpacity, track_rect.right());
+        assert_eq!(s.canvas.highlight_opacity, 100);
+        assert_eq!(s.export_annotation_prefs().highlight_opacity, 100);
+        s.hovered_style = Some(StyleWidget::HighlightOpacityBtn);
+        assert!(s.handle_wheel(-1));
+        assert_eq!(s.canvas.highlight_opacity, 95);
+        s.style_popover = StylePopover::None;
+
+        // 切到椭圆后不再显示圆角控件。
+        s.trigger_style_action(
+            StyleAction::Widget(StyleWidget::ShapeEllipse),
+            PhysicalPoint::new(0, 0),
+        );
+        let ellipse_bar = s
+            .style_bar_layout()
+            .expect("style bar for highlight ellipse");
+        assert!(!ellipse_bar
+            .items
+            .iter()
+            .any(|it| it.widget == StyleWidget::CornerRadiusBtn));
+        s.trigger_style_action(
+            StyleAction::Widget(StyleWidget::ShapeRect),
+            PhysicalPoint::new(0, 0),
+        );
+
+        // 拖拽绘制高亮矩形，再点击内部选中并平移，验证复用形状的移动分支。
+        s.on_left_down(PhysicalPoint::new(200, 160));
+        s.on_mouse_move(PhysicalPoint::new(420, 280));
+        s.on_left_up(PhysicalPoint::new(420, 280));
+        assert_eq!(
+            s.canvas.active_shape().map(|(_, rect, _)| rect),
+            Some(PhysicalRect::new(200, 160, 220, 120))
+        );
+        s.on_left_down(PhysicalPoint::new(300, 220));
+        assert!(matches!(s.drag, DragMode::MovingShape { .. }));
+        s.on_mouse_move(PhysicalPoint::new(330, 240));
+        s.on_left_up(PhysicalPoint::new(330, 240));
+        assert_eq!(
+            s.canvas.active_shape().map(|(_, rect, _)| rect),
+            Some(PhysicalRect::new(230, 180, 220, 120))
+        );
+
+        // 高亮同样支持 Shift 等宽高约束。
+        s.shift_down = true;
+        s.on_left_down(PhysicalPoint::new(480, 160));
+        s.on_mouse_move(PhysicalPoint::new(540, 180));
+        s.on_left_up(PhysicalPoint::new(540, 180));
+        s.shift_down = false;
+        assert_eq!(
+            s.canvas.active_shape().map(|(_, rect, _)| rect),
+            Some(PhysicalRect::new(480, 160, 60, 60))
+        );
+    }
+
+    #[test]
+    fn text_style_bar_toggles_background_underline_and_roundtrips_prefs() {
+        let mut s = test_session();
+        s.selection = Some(PhysicalRect::new(100, 100, 500, 350));
+        s.canvas.select_tool(ToolKind::Text);
+
+        let bar = s.style_bar_layout().expect("style bar for text");
+        let index_of = |widget: StyleWidget| {
+            bar.items
+                .iter()
+                .position(|it| it.widget == widget)
+                .unwrap_or_else(|| panic!("missing {widget:?}"))
+        };
+        let outline = index_of(StyleWidget::TextOutline);
+        let background = index_of(StyleWidget::TextBackground);
+        let underline = index_of(StyleWidget::TextUnderline);
+        let font_size = index_of(StyleWidget::FontSizeBtn);
+        assert_eq!(background, outline + 1);
+        assert_eq!(underline, background + 1);
+        assert!(underline < font_size);
+        assert_eq!(
+            bar.items[background].rect.height,
+            bar.items[outline].rect.height
+        );
+        assert_eq!(
+            bar.items[background].rect.width,
+            bar.items[outline].rect.width
+        );
+        assert_eq!(
+            bar.items[underline].rect.height,
+            bar.items[outline].rect.height
+        );
+
+        // 点击两个开关控件应切换画布文字背景/下划线状态。
+        assert!(!s.canvas.text_background);
+        assert!(!s.canvas.text_underline);
+        let bg_pt = center_of(bar.items[background].rect);
+        let ul_pt = center_of(bar.items[underline].rect);
+        assert_eq!(
+            s.hit_style_bar(bg_pt),
+            Some(StyleAction::Widget(StyleWidget::TextBackground))
+        );
+        assert_eq!(
+            s.hit_style_bar(ul_pt),
+            Some(StyleAction::Widget(StyleWidget::TextUnderline))
+        );
+        s.trigger_style_action(StyleAction::Widget(StyleWidget::TextBackground), bg_pt);
+        assert!(s.canvas.text_background);
+        assert!(!s.canvas.text_underline);
+        s.trigger_style_action(StyleAction::Widget(StyleWidget::TextUnderline), ul_pt);
+        assert!(s.canvas.text_underline);
+
+        // 导出偏好携带两个新开关，再恢复往返一致。
+        let exported = s.export_annotation_prefs();
+        assert!(exported.text_background);
+        assert!(exported.text_underline);
+        s.trigger_style_action(StyleAction::Widget(StyleWidget::TextBackground), bg_pt);
+        s.trigger_style_action(StyleAction::Widget(StyleWidget::TextUnderline), ul_pt);
+        assert!(!s.canvas.text_background);
+        assert!(!s.canvas.text_underline);
+        s.apply_annotation_prefs(&exported);
+        assert!(s.canvas.text_background);
+        assert!(s.canvas.text_underline);
+
+        let mut cleared = exported;
+        cleared.text_background = false;
+        cleared.text_underline = false;
+        s.apply_annotation_prefs(&cleared);
+        assert!(!s.canvas.text_background);
+        assert!(!s.canvas.text_underline);
+        let roundtrip = s.export_annotation_prefs();
+        assert!(!roundtrip.text_background);
+        assert!(!roundtrip.text_underline);
+    }
+
+    #[test]
+    fn shift_constrains_shape_and_ellipse_to_square_without_changing_arrow_snap() {
+        let mut s = test_session();
+        s.selection = Some(PhysicalRect::new(80, 80, 900, 700));
+        s.canvas.select_tool(ToolKind::Shape);
+
+        // 普通拖拽保持原始宽高。
+        s.on_left_down(PhysicalPoint::new(200, 200));
+        s.on_mouse_move(PhysicalPoint::new(360, 260));
+        s.on_left_up(PhysicalPoint::new(360, 260));
+        assert_eq!(
+            s.canvas.active_shape().map(|(_, rect, _)| rect),
+            Some(PhysicalRect::new(200, 200, 160, 60))
+        );
+
+        // Shift 拖拽矩形：两轴取较长位移形成正方形。
+        s.shift_down = true;
+        s.on_left_down(PhysicalPoint::new(200, 300));
+        s.on_mouse_move(PhysicalPoint::new(360, 360));
+        s.on_left_up(PhysicalPoint::new(360, 360));
+        s.shift_down = false;
+        assert_eq!(
+            s.canvas.active_shape().map(|(_, rect, _)| rect),
+            Some(PhysicalRect::new(200, 300, 160, 160))
+        );
+
+        // Shift 拖拽椭圆：同样约束为正圆。
+        s.trigger_style_action(
+            StyleAction::Widget(StyleWidget::ShapeEllipse),
+            PhysicalPoint::new(0, 0),
+        );
+        s.shift_down = true;
+        s.on_left_down(PhysicalPoint::new(480, 300));
+        s.on_mouse_move(PhysicalPoint::new(560, 480));
+        s.on_left_up(PhysicalPoint::new(560, 480));
+        s.shift_down = false;
+        let (kind, rect, _) = s.canvas.active_shape().expect("shift ellipse");
+        assert_eq!(kind, ShapeKind::Ellipse);
+        assert_eq!(rect, PhysicalRect::new(480, 300, 180, 180));
+
+        // 箭头绘制不应用方形约束，终点保持实际拖拽位置。
+        s.canvas.select_tool(ToolKind::Arrow);
+        s.shift_down = true;
+        s.on_left_down(PhysicalPoint::new(150, 520));
+        s.on_mouse_move(PhysicalPoint::new(330, 560));
+        s.on_left_up(PhysicalPoint::new(330, 560));
+        s.shift_down = false;
+        let (start, end, _) = s.canvas.active_arrow().expect("arrow");
+        assert_eq!(start, PhysicalPoint::new(150, 520));
+        assert_eq!(end, PhysicalPoint::new(330, 560));
+
+        // 拖拽箭头终点时 Shift 仍走既有 45° 吸附（此处吸附为水平方向）。
+        s.shift_down = true;
+        s.on_left_down(end);
+        assert!(matches!(
+            s.drag,
+            DragMode::MovingArrowEndpoint { is_end: true, .. }
+        ));
+        s.on_mouse_move(PhysicalPoint::new(400, 600));
+        s.on_left_up(PhysicalPoint::new(400, 600));
+        s.shift_down = false;
+        let (_, snapped_end, _) = s.canvas.active_arrow().expect("snapped arrow");
+        assert_eq!(snapped_end.y, 520);
+        assert!(snapped_end.x > 330);
     }
 }

@@ -19,8 +19,8 @@ pub(super) use pureshot_ui::canvas::geometry::{
 use crate::text::{measure_canvas_text_metrics_px, rasterize_text_mask};
 
 use super::{
-    label_geometry, text_label_halo_color, Annotation, ArrowStyle, LineStyle, ShapeKind,
-    LABEL_BOX_RADIUS, LABEL_DOT_RADIUS, WHITE,
+    label_geometry, spotlight_dim_alpha, text_label_halo_color, Annotation, ArrowStyle, LineStyle,
+    ShapeKind, LABEL_BOX_RADIUS, LABEL_DOT_RADIUS, WHITE,
 };
 pub(super) fn draw_annotation(
     item: &Annotation,
@@ -89,6 +89,22 @@ pub(super) fn draw_annotation(
                 clip,
             ),
         },
+        Annotation::Spotlight {
+            kind,
+            rect,
+            corner_radius,
+            opacity,
+        } => draw_spotlight(
+            *kind,
+            *rect,
+            *corner_radius,
+            *opacity,
+            bgra,
+            width,
+            height,
+            origin,
+            clip,
+        ),
         Annotation::Arrow {
             start,
             end,
@@ -153,10 +169,24 @@ pub(super) fn draw_annotation(
             bold,
             italic,
             outline,
+            background,
+            underline,
         } => {
             draw_text_label(
-                *pos, text, *color, *font_size, *bold, *italic, *outline, bgra, width, height,
-                origin, clip,
+                *pos,
+                text,
+                *color,
+                *font_size,
+                *bold,
+                *italic,
+                *outline,
+                *background,
+                *underline,
+                bgra,
+                width,
+                height,
+                origin,
+                clip,
             );
         }
         Annotation::Label {
@@ -427,6 +457,152 @@ pub(super) fn draw_watermark_tile(
             row_idx += 1;
         }
     });
+}
+
+/// 聚光灯遮罩参数；同屏多个聚光灯取并集形成一张遮罩，并集外按最高不透明度压暗。
+#[derive(Clone, Copy)]
+pub(super) struct SpotlightMask {
+    pub kind: ShapeKind,
+    pub rect: PhysicalRect,
+    pub corner_radius: f32,
+    pub opacity: u8,
+}
+
+impl SpotlightMask {
+    pub(super) fn from_annotation(item: &Annotation) -> Option<Self> {
+        match item {
+            Annotation::Spotlight {
+                kind,
+                rect,
+                corner_radius,
+                opacity,
+            } => Some(Self {
+                kind: *kind,
+                rect: *rect,
+                corner_radius: *corner_radius,
+                opacity: *opacity,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// 聚光灯联合遮罩：任一聚光灯形状内部保持原像素，所有形状并集外部（限制在 clip 或整幅缓冲内）叠加黑色半透明遮罩。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_spotlight_union(
+    masks: &[SpotlightMask],
+    bgra: &mut [u8],
+    width: usize,
+    height: usize,
+    origin: PhysicalPoint,
+    clip: Option<PhysicalRect>,
+) {
+    let Some(largest) = masks.iter().map(|m| m.opacity).max() else {
+        return;
+    };
+    let canvas_bounds = PhysicalRect::new(origin.x, origin.y, width as u32, height as u32);
+    let Some(region) = clip.map_or(Some(canvas_bounds), |c| c.intersect(&canvas_bounds)) else {
+        return;
+    };
+    let x0 = (region.x - origin.x).clamp(0, width as i32);
+    let y0 = (region.y - origin.y).clamp(0, height as i32);
+    let x1 = (region.right() - origin.x).clamp(0, width as i32);
+    let y1 = (region.bottom() - origin.y).clamp(0, height as i32);
+    let dim = Rgba::new(0x00, 0x00, 0x00, spotlight_dim_alpha(largest));
+    for py in y0..y1 {
+        let global_y = origin.y as f32 + py as f32 + 0.5;
+        for px in x0..x1 {
+            let global_x = origin.x as f32 + px as f32 + 0.5;
+            let mut inside = 0.0f32;
+            for mask in masks {
+                let left = mask.rect.x as f32 - 1.0;
+                let top = mask.rect.y as f32 - 1.0;
+                let right = mask.rect.right() as f32 + 1.0;
+                let bottom = mask.rect.bottom() as f32 + 1.0;
+                if global_x < left || global_x > right || global_y < top || global_y > bottom {
+                    continue;
+                }
+                let coverage = spotlight_inside_coverage(
+                    mask.kind,
+                    mask.rect,
+                    mask.corner_radius,
+                    global_x,
+                    global_y,
+                );
+                if coverage > inside {
+                    inside = coverage;
+                    if inside >= 1.0 {
+                        break;
+                    }
+                }
+            }
+            let outside = 1.0 - inside;
+            if outside > 0.0 {
+                put_pixel(bgra, width, height, px, py, dim, outside, clip, origin);
+            }
+        }
+    }
+}
+
+/// 单个聚光灯高亮：形状内部保持原像素，形状外部（限制在 clip 或整幅缓冲内）叠加黑色半透明遮罩。
+#[allow(clippy::too_many_arguments)]
+fn draw_spotlight(
+    kind: ShapeKind,
+    rect: PhysicalRect,
+    corner_radius: f32,
+    opacity: u8,
+    bgra: &mut [u8],
+    width: usize,
+    height: usize,
+    origin: PhysicalPoint,
+    clip: Option<PhysicalRect>,
+) {
+    let mask = SpotlightMask {
+        kind,
+        rect,
+        corner_radius,
+        opacity,
+    };
+    draw_spotlight_union(&[mask], bgra, width, height, origin, clip);
+}
+
+/// 像素中心落在聚光灯形状内的抗锯齿覆盖率（0=完全在外，1=完全在内）。
+fn spotlight_inside_coverage(
+    kind: ShapeKind,
+    rect: PhysicalRect,
+    corner_radius: f32,
+    x: f32,
+    y: f32,
+) -> f32 {
+    match kind {
+        ShapeKind::Rect => {
+            let half_w = rect.width as f32 * 0.5;
+            let half_h = rect.height as f32 * 0.5;
+            let r = corner_radius.min(half_w.min(half_h));
+            let cx = rect.x as f32 + half_w;
+            let cy = rect.y as f32 + half_h;
+            let dx = (x - cx).abs() - (half_w - r);
+            let dy = (y - cy).abs() - (half_h - r);
+            let signed = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+            (0.5 - signed).clamp(0.0, 1.0)
+        }
+        ShapeKind::Ellipse => {
+            let rx = (rect.width as f32 * 0.5).max(1.0);
+            let ry = (rect.height as f32 * 0.5).max(1.0);
+            let cx = rect.x as f32 + rx;
+            let cy = rect.y as f32 + ry;
+            let nx = (x - cx) / rx;
+            let ny = (y - cy) / ry;
+            let norm = nx.hypot(ny);
+            if norm < 0.0001 {
+                return 1.0;
+            }
+            let gx = nx / rx;
+            let gy = ny / ry;
+            let signed = (norm - 1.0) / gx.hypot(gy);
+            (0.5 - signed).clamp(0.0, 1.0)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1073,7 +1249,86 @@ fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
 
 pub(super) use pureshot_ui::canvas::draw_mosaic_annotation;
 
+/// 文字背景外扩与下划线相对字号的比例，软件与 D2D 两条渲染路径共用同一套几何。
+const TEXT_BG_PAD_X_RATIO: f32 = 0.18;
+const TEXT_BG_PAD_Y_RATIO: f32 = 0.10;
+const TEXT_UNDERLINE_INSET_RATIO: f32 = 0.08;
+const TEXT_UNDERLINE_THICKNESS_RATIO: f32 = 0.07;
+
+/// 计算文字背景矩形：以文字可视区域 `pos` + `(text_w, text_h)` 为基准四周外扩，
+/// 水平/垂直外扩至少 1px。
+pub(super) fn text_background_rect(
+    pos: PhysicalPoint,
+    text_w: i32,
+    text_h: i32,
+    font_size: u32,
+) -> PhysicalRect {
+    let pad_x = ((font_size as f32 * TEXT_BG_PAD_X_RATIO).round() as i32).max(1);
+    let pad_y = ((font_size as f32 * TEXT_BG_PAD_Y_RATIO).round() as i32).max(1);
+    let w = text_w.max(0);
+    let h = text_h.max(0);
+    PhysicalRect::from_ltrb(
+        pos.x - pad_x,
+        pos.y - pad_y,
+        pos.x + w + pad_x,
+        pos.y + h + pad_y,
+    )
+}
+
+/// 计算文字下划线矩形：位于文字可视区域底部内侧，宽度覆盖文字可视宽度，厚度至少 1px。
+pub(super) fn text_underline_rect(
+    pos: PhysicalPoint,
+    text_w: i32,
+    text_h: i32,
+    font_size: u32,
+) -> PhysicalRect {
+    let inset = ((font_size as f32 * TEXT_UNDERLINE_INSET_RATIO).round() as i32).max(1);
+    let thickness = ((font_size as f32 * TEXT_UNDERLINE_THICKNESS_RATIO).round() as i32).max(1);
+    let w = text_w.max(0);
+    let top = pos.y + text_h.max(0) - inset;
+    PhysicalRect::from_ltrb(pos.x, top, pos.x + w, top + thickness)
+}
+
+/// 在目标画布（遵守 `clip` 与 alpha 混合）内填充纯色矩形。
+#[allow(clippy::too_many_arguments)]
+fn fill_rect_clipped(
+    rect: PhysicalRect,
+    color: Rgba,
+    bgra: &mut [u8],
+    width: usize,
+    height: usize,
+    origin: PhysicalPoint,
+    clip: Option<PhysicalRect>,
+) {
+    if rect.width == 0 || rect.height == 0 || color.a == 0 || width == 0 || height == 0 {
+        return;
+    }
+    let x0 = rect.x.saturating_sub(origin.x);
+    let y0 = rect.y.saturating_sub(origin.y);
+    let rw = rect.width.min(i32::MAX as u32) as i32;
+    let rh = rect.height.min(i32::MAX as u32) as i32;
+    let mut px0 = x0.max(0);
+    let mut py0 = y0.max(0);
+    let mut px1 = x0.saturating_add(rw).min(width as i32);
+    let mut py1 = y0.saturating_add(rh).min(height as i32);
+    if let Some(cl) = clip {
+        px0 = px0.max(cl.x.saturating_sub(origin.x));
+        py0 = py0.max(cl.y.saturating_sub(origin.y));
+        px1 = px1.min(cl.right().saturating_sub(origin.x));
+        py1 = py1.min(cl.bottom().saturating_sub(origin.y));
+    }
+    if px1 <= px0 || py1 <= py0 {
+        return;
+    }
+    for py in py0..py1 {
+        for px in px0..px1 {
+            put_pixel(bgra, width, height, px, py, color, 1.0, clip, origin);
+        }
+    }
+}
+
 /// 借助 DirectWrite 离屏灰度抗锯齿渲染中文/英文/罗马数字文本，并生成平滑自适应圆形描边。
+/// 绘制顺序固定为：背景矩形 → 描边 halo → 正文 → 下划线。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_text_label(
     pos: PhysicalPoint,
@@ -1083,6 +1338,8 @@ pub(super) fn draw_text_label(
     bold: bool,
     italic: bool,
     outline: bool,
+    background: Option<Rgba>,
+    underline: bool,
     bgra: &mut [u8],
     width: usize,
     height: usize,
@@ -1099,6 +1356,11 @@ pub(super) fn draw_text_label(
     };
     let lx = pos.x - origin.x;
     let ly = pos.y - origin.y;
+
+    if let Some(bg) = background {
+        let bg_rect = text_background_rect(pos, mw as i32, mh as i32, font_size);
+        fill_rect_clipped(bg_rect, bg, bgra, width, height, origin, clip);
+    }
 
     if outline {
         let halo = text_label_halo_color(color, 0xCC, 0xDC);
@@ -1121,6 +1383,10 @@ pub(super) fn draw_text_label(
     blit_mask(
         &mask, mw, mh, lx, ly, color, bgra, width, height, clip, origin,
     );
+    if underline {
+        let ul_rect = text_underline_rect(pos, mw as i32, mh as i32, font_size);
+        fill_rect_clipped(ul_rect, color, bgra, width, height, origin, clip);
+    }
 }
 
 /// 标签：圆点（跟随标注色）＋三角尾巴＋圆角框（独立底色）＋居中正文（跟随标注色）。
@@ -1582,5 +1848,464 @@ fn draw_ellipse(
             prev, next, color, thickness, style, phase, bgra, width, height, origin, clip,
         );
         prev = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pureshot_ui::canvas::{HIGHLIGHT_DEFAULT_OPACITY, TEXT_BACKGROUND_COLOR};
+
+    use super::*;
+
+    fn solid_bgra(width: usize, height: usize, color: Rgba) -> Vec<u8> {
+        let mut out = Vec::with_capacity(width * height * 4);
+        for _ in 0..width * height {
+            out.extend_from_slice(&[color.b, color.g, color.r, 0xFF]);
+        }
+        out
+    }
+
+    fn read_pixel(pixels: &[u8], width: usize, x: i32, y: i32) -> [u8; 4] {
+        let idx = (y as usize * width + x as usize) * 4;
+        [
+            pixels[idx],
+            pixels[idx + 1],
+            pixels[idx + 2],
+            pixels[idx + 3],
+        ]
+    }
+
+    #[test]
+    fn text_geometry_helpers_match_fixed_formula() {
+        let pos = PhysicalPoint::new(100, 200);
+
+        // font_size = 40: pad_x = round(7.2) = 7, pad_y = round(4.0) = 4,
+        // inset = round(3.2) = 3, thickness = round(2.8) = 3。
+        assert_eq!(
+            text_background_rect(pos, 80, 40, 40),
+            PhysicalRect::new(93, 196, 94, 48)
+        );
+        assert_eq!(
+            text_underline_rect(pos, 80, 40, 40),
+            PhysicalRect::new(100, 237, 80, 3)
+        );
+
+        // font_size = 10: pad_x = round(1.8) = 2, pad_y = round(1.0) = 1,
+        // inset = round(0.8) = 1, thickness = round(0.7) = 1。
+        assert_eq!(
+            text_background_rect(pos, 80, 40, 10),
+            PhysicalRect::new(98, 199, 84, 42)
+        );
+        assert_eq!(
+            text_underline_rect(pos, 80, 40, 10),
+            PhysicalRect::new(100, 239, 80, 1)
+        );
+
+        // 极小字号：所有外扩与厚度保底 1px。
+        assert_eq!(
+            text_background_rect(pos, 0, 0, 2),
+            PhysicalRect::new(99, 199, 2, 2)
+        );
+        assert_eq!(
+            text_underline_rect(pos, 10, 10, 2),
+            PhysicalRect::new(100, 209, 10, 1)
+        );
+    }
+
+    #[test]
+    fn default_text_label_keeps_pixels_outside_mask_unchanged() {
+        let width = 240usize;
+        let height = 160usize;
+        let base = Rgba::new(0x10, 0x20, 0x30, 0xFF);
+        let pos = PhysicalPoint::new(40, 40);
+        let origin = PhysicalPoint::new(0, 0);
+        let font_size = 40u32;
+        let text = "A";
+        let (_, mw, mh) = rasterize_text_mask(text, font_size as i32, false, false, false)
+            .expect("DirectWrite mask should rasterize");
+
+        let mut pixels = solid_bgra(width, height, base);
+        draw_text_label(
+            pos,
+            text,
+            Rgba::new(0xFF, 0x00, 0x00, 0xFF),
+            font_size,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut pixels,
+            width,
+            height,
+            origin,
+            None,
+        );
+
+        for yy in 0..height as i32 {
+            for xx in 0..width as i32 {
+                let inside_mask =
+                    xx >= pos.x && xx < pos.x + mw as i32 && yy >= pos.y && yy < pos.y + mh as i32;
+                if !inside_mask {
+                    assert_eq!(
+                        read_pixel(&pixels, width, xx, yy),
+                        [base.b, base.g, base.r, 0xFF],
+                        "default flags changed pixel outside text mask at ({xx}, {yy})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_background_fills_padded_area_and_respects_clip() {
+        let width = 240usize;
+        let height = 160usize;
+        let base = Rgba::new(0x10, 0x20, 0x30, 0xFF);
+        let bg = Rgba::new(0x11, 0x22, 0x33, 0xFF);
+        let text_color = Rgba::new(0xFF, 0x00, 0x00, 0xFF);
+        let pos = PhysicalPoint::new(40, 40);
+        let origin = PhysicalPoint::new(0, 0);
+        let font_size = 40u32;
+        let text = "A";
+        let (mask, mw, mh) = rasterize_text_mask(text, font_size as i32, false, false, false)
+            .expect("DirectWrite mask should rasterize");
+        let bg_rect = text_background_rect(pos, mw as i32, mh as i32, font_size);
+        assert!(bg_rect.x > 0 && bg_rect.y > 0);
+        assert!(bg_rect.right() < width as i32 && bg_rect.bottom() < height as i32);
+        let probe_x = bg_rect.right() - 1;
+        let probe_y = bg_rect.bottom() - 1;
+
+        // 关闭背景：外扩 padding 区域保持底色。
+        let mut off = solid_bgra(width, height, base);
+        draw_text_label(
+            pos, text, text_color, font_size, false, false, false, None, false, &mut off, width,
+            height, origin, None,
+        );
+        assert_eq!(
+            read_pixel(&off, width, probe_x, probe_y),
+            [base.b, base.g, base.r, 0xFF]
+        );
+
+        // 开启背景：外扩区域填充背景色，背景矩形外保持底色，正文仍为正文色。
+        let mut on = solid_bgra(width, height, base);
+        draw_text_label(
+            pos,
+            text,
+            text_color,
+            font_size,
+            false,
+            false,
+            false,
+            Some(bg),
+            false,
+            &mut on,
+            width,
+            height,
+            origin,
+            None,
+        );
+        assert_eq!(
+            read_pixel(&on, width, probe_x, probe_y),
+            [bg.b, bg.g, bg.r, 0xFF]
+        );
+        assert_eq!(
+            read_pixel(&on, width, bg_rect.x - 1, bg_rect.y - 1),
+            [base.b, base.g, base.r, 0xFF]
+        );
+        let solid = (0..mh)
+            .flat_map(|y| (0..mw).map(move |x| (x, y)))
+            .find(|&(x, y)| mask[y * mw + x] == 255)
+            .expect("mask should contain an opaque glyph pixel");
+        assert_eq!(
+            read_pixel(&on, width, pos.x + solid.0 as i32, pos.y + solid.1 as i32),
+            [text_color.b, text_color.g, text_color.r, 0xFF]
+        );
+
+        // 共享默认背景常量（半透明 0xCC）按现有 put_pixel 混合公式合成。
+        let mut default_bg = solid_bgra(width, height, base);
+        draw_text_label(
+            pos,
+            text,
+            text_color,
+            font_size,
+            false,
+            false,
+            false,
+            Some(TEXT_BACKGROUND_COLOR),
+            false,
+            &mut default_bg,
+            width,
+            height,
+            origin,
+            None,
+        );
+        let a = TEXT_BACKGROUND_COLOR.a as u32;
+        let inv = 255 - a;
+        let expected_bg = [
+            ((TEXT_BACKGROUND_COLOR.b as u32 * a + base.b as u32 * inv) / 255) as u8,
+            ((TEXT_BACKGROUND_COLOR.g as u32 * a + base.g as u32 * inv) / 255) as u8,
+            ((TEXT_BACKGROUND_COLOR.r as u32 * a + base.r as u32 * inv) / 255) as u8,
+            0xFF,
+        ];
+        assert_eq!(
+            read_pixel(&default_bg, width, probe_x, probe_y),
+            expected_bg
+        );
+
+        // clip 外背景不得泄漏；clip 内正文 mask 外的区域仍填充背景色。
+        let clip = PhysicalRect::new(pos.x - 2, pos.y - 2, 6, 6);
+        let mut clipped = solid_bgra(width, height, base);
+        draw_text_label(
+            pos,
+            text,
+            text_color,
+            font_size,
+            false,
+            false,
+            false,
+            Some(bg),
+            false,
+            &mut clipped,
+            width,
+            height,
+            origin,
+            Some(clip),
+        );
+        assert_eq!(
+            read_pixel(&clipped, width, probe_x, probe_y),
+            [base.b, base.g, base.r, 0xFF]
+        );
+        assert_eq!(
+            read_pixel(&clipped, width, pos.x - 1, pos.y - 1),
+            [bg.b, bg.g, bg.r, 0xFF]
+        );
+        assert_eq!(
+            read_pixel(&clipped, width, pos.x - 3, pos.y - 1),
+            [base.b, base.g, base.r, 0xFF]
+        );
+    }
+
+    #[test]
+    fn text_underline_draws_below_body_with_expected_color() {
+        let width = 240usize;
+        let height = 160usize;
+        let base = Rgba::new(0x10, 0x20, 0x30, 0xFF);
+        let color = Rgba::new(0xEE, 0x11, 0x22, 0xFF);
+        let pos = PhysicalPoint::new(40, 40);
+        let origin = PhysicalPoint::new(0, 0);
+        let font_size = 40u32;
+        let text = "A";
+        let (mask, mw, mh) = rasterize_text_mask(text, font_size as i32, false, false, false)
+            .expect("DirectWrite mask should rasterize");
+        let ul = text_underline_rect(pos, mw as i32, mh as i32, font_size);
+        let probe_x = ul.x;
+        let y = ul.y;
+        assert_eq!(
+            mask[(y - pos.y) as usize * mw + (probe_x - pos.x) as usize],
+            0,
+            "probe column must not overlap glyph pixels"
+        );
+
+        // 关闭下划线：预期行保持底色。
+        let mut off = solid_bgra(width, height, base);
+        draw_text_label(
+            pos, text, color, font_size, false, false, false, None, false, &mut off, width, height,
+            origin, None,
+        );
+        assert_eq!(
+            read_pixel(&off, width, probe_x, y),
+            [base.b, base.g, base.r, 0xFF]
+        );
+
+        // 开启下划线：矩形整块为正文色，上下相邻行及左侧保持底色。
+        let mut on = solid_bgra(width, height, base);
+        draw_text_label(
+            pos, text, color, font_size, false, false, false, None, true, &mut on, width, height,
+            origin, None,
+        );
+        for yy in y..y + ul.height as i32 {
+            for xx in ul.x..ul.right() {
+                assert_eq!(
+                    read_pixel(&on, width, xx, yy),
+                    [color.b, color.g, color.r, 0xFF],
+                    "underline pixel mismatch at ({xx}, {yy})"
+                );
+            }
+        }
+        assert_eq!(
+            read_pixel(&on, width, probe_x, y - 1),
+            [base.b, base.g, base.r, 0xFF]
+        );
+        assert_eq!(
+            read_pixel(&on, width, probe_x, y + ul.height as i32),
+            [base.b, base.g, base.r, 0xFF]
+        );
+        assert_eq!(
+            read_pixel(&on, width, ul.x - 1, y),
+            [base.b, base.g, base.r, 0xFF]
+        );
+
+        // 半透明正文色：下划线遵循 alpha 混合。
+        let translucent = Rgba::new(0xEE, 0x11, 0x22, 0x80);
+        let mut soft = solid_bgra(width, height, base);
+        draw_text_label(
+            pos,
+            text,
+            translucent,
+            font_size,
+            false,
+            false,
+            false,
+            None,
+            true,
+            &mut soft,
+            width,
+            height,
+            origin,
+            None,
+        );
+        let a = translucent.a as u32;
+        let inv = 255 - a;
+        let expected = [
+            ((translucent.b as u32 * a + base.b as u32 * inv) / 255) as u8,
+            ((translucent.g as u32 * a + base.g as u32 * inv) / 255) as u8,
+            ((translucent.r as u32 * a + base.r as u32 * inv) / 255) as u8,
+            0xFF,
+        ];
+        assert_eq!(read_pixel(&soft, width, probe_x, y), expected);
+    }
+
+    #[test]
+    fn spotlight_dims_outside_shape_and_keeps_inside_and_clip() {
+        let width = 120usize;
+        let height = 80usize;
+        let base = Rgba::new(0x80, 0xA0, 0xC0, 0xFF);
+        let origin = PhysicalPoint::new(0, 0);
+        let rect = PhysicalRect::new(30, 20, 60, 40);
+        let mut bgra = solid_bgra(width, height, base);
+        let clip = PhysicalRect::new(10, 10, 100, 60);
+        draw_spotlight(
+            ShapeKind::Rect,
+            rect,
+            0.0,
+            HIGHLIGHT_DEFAULT_OPACITY,
+            &mut bgra,
+            width,
+            height,
+            origin,
+            Some(clip),
+        );
+        let inside = read_pixel(&bgra, width, 60, 40);
+        assert_eq!(inside, [base.b, base.g, base.r, 0xFF], "形状内部保持原样");
+        let outside = read_pixel(&bgra, width, 15, 15);
+        let a = spotlight_dim_alpha(HIGHLIGHT_DEFAULT_OPACITY) as u32;
+        assert_eq!(a, 0x80, "默认 50% 不透明度对应 0x80");
+        let inv = 255 - a;
+        let expected = [
+            ((base.b as u32 * inv) / 255) as u8,
+            ((base.g as u32 * inv) / 255) as u8,
+            ((base.r as u32 * inv) / 255) as u8,
+            0xFF,
+        ];
+        assert_eq!(outside, expected, "形状外部应叠加黑色半透明遮罩");
+        let clipped = read_pixel(&bgra, width, 5, 5);
+        assert_eq!(
+            clipped,
+            [base.b, base.g, base.r, 0xFF],
+            "clip 外像素不得被遮罩改写"
+        );
+
+        // 椭圆聚光灯：中心保持原样、角落被压暗。
+        let mut ellipse = solid_bgra(width, height, base);
+        draw_spotlight(
+            ShapeKind::Ellipse,
+            PhysicalRect::new(20, 10, 80, 60),
+            0.0,
+            HIGHLIGHT_DEFAULT_OPACITY,
+            &mut ellipse,
+            width,
+            height,
+            origin,
+            None,
+        );
+        assert_eq!(
+            read_pixel(&ellipse, width, 60, 40),
+            [base.b, base.g, base.r, 0xFF]
+        );
+        assert_eq!(read_pixel(&ellipse, width, 21, 11), expected);
+
+        // 不透明度 100% 时外部完全变黑，5% 时仅轻微压暗。
+        let mut opaque = solid_bgra(width, height, base);
+        draw_spotlight(
+            ShapeKind::Rect,
+            rect,
+            0.0,
+            100,
+            &mut opaque,
+            width,
+            height,
+            origin,
+            None,
+        );
+        assert_eq!(read_pixel(&opaque, width, 15, 15), [0, 0, 0, 0xFF]);
+        let mut faint = solid_bgra(width, height, base);
+        draw_spotlight(
+            ShapeKind::Rect,
+            rect,
+            0.0,
+            5,
+            &mut faint,
+            width,
+            height,
+            origin,
+            None,
+        );
+        let faint_px = read_pixel(&faint, width, 15, 15);
+        assert_ne!(faint_px, [base.b, base.g, base.r, 0xFF]);
+        assert!(
+            faint_px[0] > read_pixel(&bgra, width, 15, 15)[0],
+            "较低不透明度应保留更多原像素"
+        );
+    }
+
+    #[test]
+    fn spotlight_union_keeps_all_regions_and_dims_outside_once() {
+        let width = 140usize;
+        let height = 80usize;
+        let base = Rgba::new(0x80, 0xA0, 0xC0, 0xFF);
+        let origin = PhysicalPoint::new(0, 0);
+        let masks = [
+            SpotlightMask {
+                kind: ShapeKind::Rect,
+                rect: PhysicalRect::new(10, 10, 40, 40),
+                corner_radius: 0.0,
+                opacity: 50,
+            },
+            SpotlightMask {
+                kind: ShapeKind::Rect,
+                rect: PhysicalRect::new(80, 10, 40, 40),
+                corner_radius: 0.0,
+                opacity: 80,
+            },
+        ];
+        let mut bgra = solid_bgra(width, height, base);
+        draw_spotlight_union(&masks, &mut bgra, width, height, origin, None);
+        let original = [base.b, base.g, base.r, 0xFF];
+        // 第一个高亮区域不得被后画的第二个遮罩覆盖。
+        assert_eq!(read_pixel(&bgra, width, 30, 30), original);
+        assert_eq!(read_pixel(&bgra, width, 100, 30), original);
+
+        // 并集外只压暗一次，取最高的 80% 不透明度。
+        let a = spotlight_dim_alpha(80) as u32;
+        let inv = 255 - a;
+        let expected = [
+            ((base.b as u32 * inv) / 255) as u8,
+            ((base.g as u32 * inv) / 255) as u8,
+            ((base.r as u32 * inv) / 255) as u8,
+            0xFF,
+        ];
+        assert_eq!(read_pixel(&bgra, width, 70, 70), expected);
+        assert_eq!(read_pixel(&bgra, width, 70, 30), expected);
     }
 }

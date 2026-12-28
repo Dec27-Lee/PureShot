@@ -100,6 +100,8 @@ pub struct OverlayIvars {
     annotation_dragged: Cell<bool>,
     /// 标注交互的按下点（视图点坐标），用于给「点击」留出轻微抖动阈值。
     annotation_start: Cell<Option<(f64, f64)>>,
+    /// 最近指针位置（视图点坐标）；Delete 删除指针下最上层图元时使用。
+    pointer: Cell<Option<(f64, f64)>>,
     /// 工具栏当前形状镜像：编辑器未暴露 `shape_kind` 读取接口，用于高亮矩形/椭圆按钮。
     shape_kind: Cell<ShapeKind>,
     /// 确认后的选区裁剪结果槽位；由壳层轮询取走，取消时保持为空。
@@ -199,6 +201,7 @@ define_class!(
         fn mouse_down(&self, event: &NSEvent) {
             let point = self.view_point(event);
             let ivars = self.ivars();
+            ivars.pointer.set(Some((point.x, point.y)));
             if let Some(selection) = ivars.selection.get() {
                 // 工具栏优先于选区/标注：命中按钮执行动作，命中空白也吞掉本次点击。
                 if !selection.is_empty() && self.handle_toolbar_click(selection, point) {
@@ -228,13 +231,16 @@ define_class!(
         // 无拖拽的鼠标移动：更新窗口吸附高亮。
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
-            self.update_hover(self.view_point(event));
+            let point = self.view_point(event);
+            self.ivars().pointer.set(Some((point.x, point.y)));
+            self.update_hover(point);
         }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
             let point = self.view_point(event);
             let ivars = self.ivars();
+            ivars.pointer.set(Some((point.x, point.y)));
             if ivars.annotating.get() {
                 // 超过 3pt 才算拖拽，触控板轻微抖动仍按点击处理。
                 if let Some((sx, sy)) = ivars.annotation_start.get() {
@@ -242,7 +248,11 @@ define_class!(
                         ivars.annotation_dragged.set(true);
                     }
                 }
-                ivars.editor.borrow_mut().drag_to(point.x, point.y);
+                let shift = event.modifierFlags().contains(NSEventModifierFlags::Shift);
+                ivars
+                    .editor
+                    .borrow_mut()
+                    .drag_to_with_modifier(point.x, point.y, shift);
                 self.setNeedsDisplay(true);
                 return;
             }
@@ -352,6 +362,17 @@ define_class!(
             let command_like = NSEventModifierFlags::Command
                 | NSEventModifierFlags::Control
                 | NSEventModifierFlags::Option;
+            if !modifiers.intersects(command_like) && matches!(event.keyCode(), 51 | 117) {
+                // macOS 无独立选中态：Delete / Forward Delete 删除指针下最上层图元，
+                // 复用编辑器的快照撤销（Cmd+Z 可恢复）；文本输入弹窗是同步 NSAlert，不回调 keyDown。
+                let ivars = self.ivars();
+                if let Some((x, y)) = ivars.pointer.get() {
+                    if ivars.editor.borrow_mut().erase_at(x, y) {
+                        self.setNeedsDisplay(true);
+                    }
+                }
+                return;
+            }
             if !modifiers.intersects(command_like) && self.handle_tool_shortcut(event.keyCode()) {
                 return;
             }
@@ -394,6 +415,7 @@ impl OverlayView {
             annotating: Cell::new(false),
             annotation_dragged: Cell::new(false),
             annotation_start: Cell::new(None),
+            pointer: Cell::new(None),
             shape_kind: Cell::new(ShapeKind::Rect),
             result,
         });
@@ -411,7 +433,7 @@ impl OverlayView {
             19 => (ToolKind::Shape, Some(ShapeKind::Ellipse)),
             20 => (ToolKind::Arrow, None),
             21 => (ToolKind::Line, None),
-            23 => (ToolKind::Pen, None), // 高亮
+            23 => (ToolKind::Highlight, None), // 高亮
             22 => (ToolKind::Mosaic, None),
             26 => (ToolKind::Text, None),
             28 => (ToolKind::Step, None),
@@ -493,7 +515,7 @@ impl OverlayView {
             ToolbarButton::Ellipse => self.select_tool(ToolKind::Shape, Some(ShapeKind::Ellipse)),
             ToolbarButton::Arrow => self.select_tool(ToolKind::Arrow, None),
             ToolbarButton::Line => self.select_tool(ToolKind::Line, None),
-            ToolbarButton::Highlight => self.select_tool(ToolKind::Pen, None),
+            ToolbarButton::Highlight => self.select_tool(ToolKind::Highlight, None),
             ToolbarButton::Mosaic => self.select_tool(ToolKind::Mosaic, None),
             ToolbarButton::Text => self.select_tool(ToolKind::Text, None),
             ToolbarButton::Step => self.select_tool(ToolKind::Step, None),
@@ -1053,7 +1075,7 @@ fn toolbar_button_active(button: ToolbarButton, tool: ToolKind, shape: ShapeKind
         ToolbarButton::Ellipse => tool == ToolKind::Shape && shape == ShapeKind::Ellipse,
         ToolbarButton::Arrow => tool == ToolKind::Arrow,
         ToolbarButton::Line => tool == ToolKind::Line,
-        ToolbarButton::Highlight => tool == ToolKind::Pen,
+        ToolbarButton::Highlight => tool == ToolKind::Highlight,
         ToolbarButton::Mosaic => tool == ToolKind::Mosaic,
         ToolbarButton::Text => tool == ToolKind::Text,
         ToolbarButton::Step => tool == ToolKind::Step,
@@ -1129,34 +1151,40 @@ fn property_item_width(item: PropertyItem) -> f64 {
 fn property_items(tool: ToolKind, shape: ShapeKind) -> Option<Vec<PropertyItem>> {
     if !matches!(
         tool,
-        ToolKind::Shape | ToolKind::Line | ToolKind::Arrow | ToolKind::Pen
+        ToolKind::Shape | ToolKind::Line | ToolKind::Arrow | ToolKind::Pen | ToolKind::Highlight
     ) {
         return None;
     }
     let mut items = Vec::new();
-    for index in 0..COLOR_PALETTE.len() {
-        items.push(PropertyItem::Color(index));
+    if tool != ToolKind::Highlight {
+        // 聚光灯高亮只有形状与圆角，不显示颜色、线宽和线型控件。
+        for index in 0..COLOR_PALETTE.len() {
+            items.push(PropertyItem::Color(index));
+        }
+        for value in THICKNESS_CHOICES {
+            items.push(PropertyItem::Thickness(value));
+        }
+        items.push(PropertyItem::LineStyle(LineStyle::Solid));
+        items.push(PropertyItem::LineStyle(LineStyle::Dash));
     }
-    for value in THICKNESS_CHOICES {
-        items.push(PropertyItem::Thickness(value));
-    }
-    items.push(PropertyItem::LineStyle(LineStyle::Solid));
-    items.push(PropertyItem::LineStyle(LineStyle::Dash));
     if tool == ToolKind::Arrow {
         // 三档：实心单向、空心单向、双向（实心双向）。
         items.push(PropertyItem::Arrow(ArrowStyle::FilledSingle));
         items.push(PropertyItem::Arrow(ArrowStyle::OpenSingle));
         items.push(PropertyItem::Arrow(ArrowStyle::FilledDouble));
     }
-    if tool == ToolKind::Shape {
-        items.push(PropertyItem::Filled);
+    if matches!(tool, ToolKind::Shape | ToolKind::Highlight) {
+        if tool == ToolKind::Shape {
+            // 聚光灯高亮不提供填充开关。
+            items.push(PropertyItem::Filled);
+        }
         if shape == ShapeKind::Rect {
             for value in CORNER_CHOICES {
                 items.push(PropertyItem::Corner(value));
             }
         }
     }
-    Some(items)
+    (!items.is_empty()).then_some(items)
 }
 
 /// 属性行背景与各控件命中矩形（视图点坐标）。
@@ -1458,9 +1486,12 @@ fn draw_toolbar_icon(button: ToolbarButton, rect: Rect, color_index: usize) {
             stroke_segment((cx - 8.0, cy + 7.0), (cx + 8.0, cy - 7.0), &ink, 1.8);
         }
         ToolbarButton::Highlight => {
-            // 高亮：半透明黄色粗横线，对应画布上的高亮描边。
-            let highlight = srgb_color(1.0, 0.83, 0.28, 0.9);
-            stroke_segment((cx - 8.0, cy), (cx + 8.0, cy), &highlight, 5.0);
+            // 区域高亮：半透明黄色填充矩形 + 边框，对应画布上的高亮区域。
+            let frame = NSRect::new(NSPoint::new(cx - 8.0, cy - 6.0), NSSize::new(16.0, 12.0));
+            let path = NSBezierPath::bezierPathWithRect(frame);
+            srgb_color(1.0, 0.83, 0.28, 0.45).setFill();
+            path.fill();
+            stroke_path(&path, &srgb_color(1.0, 0.83, 0.28, 0.95), 1.4);
         }
         ToolbarButton::Mosaic => draw_mosaic_icon(cx, cy),
         ToolbarButton::Text => draw_centered_glyph("T", rect, 15.0, &ink),

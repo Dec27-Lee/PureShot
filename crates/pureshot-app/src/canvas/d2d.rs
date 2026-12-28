@@ -35,7 +35,10 @@ use crate::text::{
     create_canvas_text_layout, measure_canvas_text_metrics_with_factory, with_canvas_d2d,
 };
 
-use super::draw::{draw_annotation, draw_mosaic_annotation, draw_text_label, draw_watermark_tile};
+use super::draw::{
+    draw_annotation, draw_mosaic_annotation, draw_spotlight_union, draw_text_label,
+    draw_watermark_tile, text_background_rect, text_underline_rect, SpotlightMask,
+};
 use super::{
     canvas_text_is_clipped, label_geometry, text_edit_is_clipped, text_label_halo_color,
     Annotation, AnnotationCanvas, ArrowStyle, LineStyle, ShapeKind, StrokeMode, LABEL_BOX_RADIUS,
@@ -231,6 +234,8 @@ fn annotation_needs_software(item: &Annotation) -> bool {
             )
             .clipped
         }
+        // 聚光灯高亮需要逐像素读取底图并压暗形状外区域，按软件像素特效穿插合成。
+        Annotation::Spotlight { .. } => true,
         _ => false,
     }
 }
@@ -321,9 +326,30 @@ pub(super) fn render_canvas_d2d(
             .iter()
             .map(|item| annotation_needs_software(item))
             .collect();
+        // 多个聚光灯共用一张联合遮罩，在首个聚光灯处一次性绘制，避免后画遮罩覆盖先前高亮区域。
+        let spotlight_masks: Vec<SpotlightMask> = all_items
+            .iter()
+            .filter_map(|item| SpotlightMask::from_annotation(item))
+            .collect();
+        let mut spotlight_drawn = false;
         let mut cursor = 0usize;
         while cursor < all_items.len() {
             if software_items[cursor] {
+                if matches!(all_items[cursor], Annotation::Spotlight { .. }) {
+                    if !spotlight_drawn {
+                        draw_spotlight_union(
+                            &spotlight_masks,
+                            dib.pixels_mut(),
+                            dib_stride,
+                            rh,
+                            sub_origin,
+                            sub_clip,
+                        );
+                        spotlight_drawn = true;
+                    }
+                    cursor += 1;
+                    continue;
+                }
                 draw_annotation(
                     all_items[cursor],
                     dib.pixels_mut(),
@@ -522,6 +548,8 @@ pub(super) fn render_canvas_d2d(
                             edit.bold,
                             edit.italic,
                             edit.outline,
+                            edit.background,
+                            edit.underline,
                             sub_origin,
                         );
                     }
@@ -568,6 +596,8 @@ pub(super) fn render_canvas_d2d(
                     edit.bold,
                     edit.italic,
                     edit.outline,
+                    edit.background,
+                    edit.underline,
                     dib.pixels_mut(),
                     dib_stride,
                     rh,
@@ -797,6 +827,8 @@ unsafe fn draw_vector_item_d2d(
             bold,
             italic,
             outline,
+            background,
+            underline,
         } => {
             draw_text_d2d(
                 dwrite,
@@ -810,6 +842,8 @@ unsafe fn draw_vector_item_d2d(
                 *bold,
                 *italic,
                 *outline,
+                *background,
+                *underline,
                 origin,
             );
         }
@@ -835,6 +869,8 @@ unsafe fn draw_vector_item_d2d(
             );
         }
         Annotation::Mosaic { .. } | Annotation::Watermark { .. } => {}
+        // Spotlight 走软件像素路径（annotation_needs_software 返回 true），不会进入矢量批次。
+        Annotation::Spotlight { .. } => {}
     }
 }
 
@@ -1282,9 +1318,22 @@ unsafe fn draw_pen_smooth_d2d(
     dc_rt.DrawGeometry(&path, brush, thickness, stroke.as_ref());
 }
 
+/// 将物理坐标矩形换算为 Direct2D 本地坐标矩形（减 origin，不做 0.5 偏移以对齐整数像素网格）。
+fn rect_to_d2d(rect: PhysicalRect, origin: PhysicalPoint) -> D2D_RECT_F {
+    let left = (rect.x - origin.x) as f32;
+    let top = (rect.y - origin.y) as f32;
+    D2D_RECT_F {
+        left,
+        top,
+        right: left + rect.width as f32,
+        bottom: top + rect.height as f32,
+    }
+}
+
 /// Direct2D 直接渲染画布标注文字：
 /// - 无描边：直接合成到底图，利用 DirectWrite 原生伽马抗锯齿，零发糊灰边；
-/// - 带描边：通过 `PushLayer` 统一透明度层 + 16 向亚像素圆周偏置绘制丝滑圆润外描边，再叠加锐利正文。
+/// - 带描边：通过 `PushLayer` 统一透明度层 + 16 向亚像素圆周偏置绘制丝滑圆润外描边，再叠加锐利正文；
+/// - 背景与下划线使用与软件路径相同的几何辅助函数，绘制顺序固定为背景 → 描边 → 正文 → 下划线。
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_text_d2d(
     dwrite: &IDWriteFactory,
@@ -1298,9 +1347,11 @@ unsafe fn draw_text_d2d(
     bold: bool,
     italic: bool,
     outline: bool,
+    background: Option<Rgba>,
+    underline: bool,
     origin: PhysicalPoint,
 ) {
-    if text.is_empty() {
+    if text.is_empty() || color.a == 0 {
         return;
     }
     let text_color = color;
@@ -1317,7 +1368,19 @@ unsafe fn draw_text_d2d(
     let draw_x = ((pos.x - origin.x) as f32 + pad_left - left).round();
     let draw_y = ((pos.y - origin.y) as f32 + pad_top - top).round();
 
+    // 与软件路径 `rasterize_text_mask` 的 mask 宽高同口径，确保两路背景/下划线矩形完全一致。
+    let text_metrics =
+        measure_canvas_text_metrics_with_factory(dwrite, text, font_px, bold, italic);
+    let text_w = text_metrics.mask_width;
+    let text_h = text_metrics.mask_height;
+
     set_text_mode(font_px);
+
+    if let Some(bg) = background {
+        let bg_rect = text_background_rect(pos, text_w, text_h, font_size);
+        brush.SetColor(&rgba_to_d2d(bg));
+        dc_rt.FillRectangle(&rect_to_d2d(bg_rect, origin), brush);
+    }
 
     if outline {
         let halo_rgb = text_label_halo_color(text_color, 0xFF, 0xFF);
@@ -1364,6 +1427,12 @@ unsafe fn draw_text_d2d(
         brush,
         D2D1_DRAW_TEXT_OPTIONS_NONE,
     );
+
+    if underline {
+        let ul_rect = text_underline_rect(pos, text_w, text_h, font_size);
+        brush.SetColor(&rgba_to_d2d(text_color));
+        dc_rt.FillRectangle(&rect_to_d2d(ul_rect, origin), brush);
+    }
 }
 
 /// Direct2D 标签：深色圆角框＋三角尾巴＋彩色圆点＋居中正文，几何与软件路径完全共享。

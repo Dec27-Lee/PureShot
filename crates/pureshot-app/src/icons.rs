@@ -262,6 +262,9 @@ pub(crate) fn draw_toolbar_icon_sized(
                 sd_rounded_box(p, center, 7.5, 7.5, 2.5).abs() - hs
             });
         }
+        ToolbarAction::Tool(ToolKind::Highlight) => {
+            draw_highlight_icon(surface, cx, cy, box_px, color);
+        }
         ToolbarAction::Tool(ToolKind::Pen) => {
             // 45° 圆帽铅笔：局部坐标系下严格对称、平滑笔帽圆角 + 笔帽分隔线 + 清晰三角笔尖。
             let origin = Vec2::new(12.3, 11.7);
@@ -554,6 +557,26 @@ pub(crate) fn draw_toolbar_icon_sized(
 // 二级样式条、长截图栏与录屏栏复用图标
 // ============================================================================
 
+/// 主工具栏：区域高亮图标（半透明填充圆角矩形 + 清晰描边，与空心形状图标区分）。
+pub(crate) fn draw_highlight_icon(
+    surface: &mut Surface<'_>,
+    cx: f32,
+    cy: f32,
+    box_px: f32,
+    color: Rgba,
+) {
+    let hs = stroke_half(box_px, SW);
+    let fill_color = Rgba::new(
+        color.r,
+        color.g,
+        color.b,
+        (color.a as f32 * 0.42).round().clamp(0.0, 255.0) as u8,
+    );
+    let shape = |p: Vec2| sd_rounded_box(p, Vec2::new(12.0, 12.0), 7.2, 6.0, 2.2);
+    rasterize_sdf(surface, cx, cy, box_px, fill_color, shape);
+    rasterize_sdf(surface, cx, cy, box_px, color, |p| shape(p).abs() - hs);
+}
+
 /// 二级样式条：圆角矩形图标。
 pub(crate) fn draw_shape_rect_icon(
     surface: &mut Surface<'_>,
@@ -724,6 +747,62 @@ pub(crate) fn draw_text_outline_icon(
         d = d.min(sd_segment(p, apex, br));
         d = d.min(sd_segment(p, Vec2::new(9.5, 13.8), Vec2::new(14.5, 13.8)));
         d - hs_letter
+    });
+}
+
+/// 二级样式条：文字背景填充图标（半透明圆角底色块 + 居中文字字母 `A`）。
+pub(crate) fn draw_text_background_icon(
+    surface: &mut Surface<'_>,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    color: Rgba,
+) {
+    let box_px = ui_icon_box_px(scale);
+    let hs_letter = stroke_half(box_px, SW_DETAIL);
+    let fill_color = Rgba::new(
+        color.r,
+        color.g,
+        color.b,
+        (color.a as f32 * 0.42).round().clamp(0.0, 255.0) as u8,
+    );
+    // 底层半透明填充底色块
+    rasterize_sdf(surface, cx, cy, box_px, fill_color, |p| {
+        sd_rounded_box(p, Vec2::new(12.0, 12.0), 8.2, 8.2, 2.8)
+    });
+    // 居中锐利几何字母 A，与粗体/斜体/描边图标保持统一视觉体量
+    rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+        let apex = Vec2::new(12.0, 7.6);
+        let bl = Vec2::new(8.6, 16.4);
+        let br = Vec2::new(15.4, 16.4);
+        let mut d = sd_segment(p, apex, bl);
+        d = d.min(sd_segment(p, apex, br));
+        d = d.min(sd_segment(p, Vec2::new(9.8, 13.8), Vec2::new(14.2, 13.8)));
+        d - hs_letter
+    });
+}
+
+/// 二级样式条：文字下划线图标（上方文字字母 `A` + 下方基线横线）。
+pub(crate) fn draw_text_underline_icon(
+    surface: &mut Surface<'_>,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    color: Rgba,
+) {
+    let box_px = ui_icon_box_px(scale);
+    let hs_line = stroke_half(box_px, SW);
+    let hs_letter = stroke_half(box_px, SW_DETAIL);
+    rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+        let apex = Vec2::new(12.0, 6.4);
+        let bl = Vec2::new(8.6, 15.2);
+        let br = Vec2::new(15.4, 15.2);
+        let mut d = sd_segment(p, apex, bl);
+        d = d.min(sd_segment(p, apex, br));
+        d = d.min(sd_segment(p, Vec2::new(9.8, 12.6), Vec2::new(14.2, 12.6)));
+        let letter = d - hs_letter;
+        let underline = sd_segment(p, Vec2::new(4.8, 19.2), Vec2::new(19.2, 19.2)) - hs_line;
+        letter.min(underline)
     });
 }
 
@@ -2223,6 +2302,12 @@ mod tests {
             }),
             ("text_outline", |s| {
                 draw_text_outline_icon(s, 24.0, 24.0, 1.5, ACCENT)
+            }),
+            ("text_background", |s| {
+                draw_text_background_icon(s, 24.0, 24.0, 1.5, TOOLBAR_ICON)
+            }),
+            ("text_underline", |s| {
+                draw_text_underline_icon(s, 24.0, 24.0, 1.5, TOOLBAR_ICON)
             }),
             ("mode_rect", |s| {
                 draw_mode_rect_icon(s, 24.0, 24.0, 1.5, TOOLBAR_ICON)

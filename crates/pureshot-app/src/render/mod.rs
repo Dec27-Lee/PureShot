@@ -150,6 +150,10 @@ enum LayerKey {
     LabelSelection {
         selection: PhysicalRect,
     },
+    StepSelection {
+        center: PhysicalPoint,
+        size: u32,
+    },
     Toolbar {
         bar_rect: PhysicalRect,
         active_tool: Option<ToolKind>,
@@ -178,12 +182,15 @@ enum LayerKey {
         shape_kind: ShapeKind,
         shape_filled: bool,
         shape_corner_radius: u32,
+        highlight_opacity: u8,
         line_style: LineStyle,
         arrow_style: ArrowStyle,
         text_size: u32,
         text_bold: bool,
         text_italic: bool,
         text_outline: bool,
+        text_background: bool,
+        text_underline: bool,
         label_font_pt: u32,
         watermark_text: String,
         watermark_size: u32,
@@ -551,6 +558,20 @@ pub fn render_monitor_incremental(
                 ),
                 mon_local,
             );
+        } else if let Some((center, size)) = session.canvas.active_step() {
+            curr_keys[LAYER_SHAPE_HANDLES] = LayerKey::StepSelection { center, size };
+            let radius = size as f32 * 0.5 + (8.0 * scale).max(6.0);
+            let pad = radius.ceil() as i32 + 2;
+            push_clamped(
+                &mut curr_rects[LAYER_SHAPE_HANDLES],
+                PhysicalRect::new(
+                    center.x - mb.x - pad,
+                    center.y - mb.y - pad,
+                    (pad * 2).max(1) as u32,
+                    (pad * 2).max(1) as u32,
+                ),
+                mon_local,
+            );
         }
     }
 
@@ -638,12 +659,15 @@ pub fn render_monitor_incremental(
                         shape_kind: c.shape_kind,
                         shape_filled: c.shape_filled,
                         shape_corner_radius: c.shape_corner_radius,
+                        highlight_opacity: c.highlight_opacity,
                         line_style: c.line_style,
                         arrow_style: c.arrow_style,
                         text_size: c.text_size,
                         text_bold: c.text_bold,
                         text_italic: c.text_italic,
                         text_outline: c.text_outline,
+                        text_background: c.text_background,
+                        text_underline: c.text_underline,
                         label_font_pt: c.label_font_pt,
                         watermark_text: c.watermark_text.clone(),
                         watermark_size: c.watermark_size,

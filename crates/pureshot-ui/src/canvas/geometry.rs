@@ -111,6 +111,19 @@ pub fn snap_45_degrees(anchor: PhysicalPoint, pt: PhysicalPoint) -> PhysicalPoin
     )
 }
 
+/// 按住 Shift 绘制矩形/椭圆时，把拖拽终点约束为等宽高等效点（正方形/正圆）。
+///
+/// 边长取两轴较大位移，方向按各轴符号决定；某轴为 0 时按非负方向处理，
+/// 两点重合时返回锚点本身。
+pub fn constrain_square(anchor: PhysicalPoint, pt: PhysicalPoint) -> PhysicalPoint {
+    let dx = pt.x - anchor.x;
+    let dy = pt.y - anchor.y;
+    let side = dx.abs().max(dy.abs());
+    let sign_x = if dx < 0 { -1 } else { 1 };
+    let sign_y = if dy < 0 { -1 } else { 1 };
+    PhysicalPoint::new(anchor.x + sign_x * side, anchor.y + sign_y * side)
+}
+
 /// 返回点到有限线段的最短距离，退化线段按其单一端点处理。
 pub fn dist_to_segment(pt: PhysicalPoint, a: PhysicalPoint, b: PhysicalPoint) -> f32 {
     let ax = a.x as f32;
@@ -235,5 +248,22 @@ mod tests {
         assert_eq!(snap_45_degrees(p(0, 0), p(3, 2)), p(3, 3));
         assert_eq!(snap_45_degrees(p(0, 0), p(-3, -2)), p(-3, -3));
         assert_eq!(snap_45_degrees(p(2, 3), p(2, 3)), p(2, 3));
+    }
+
+    #[test]
+    fn constrain_square_covers_quadrants_axes_and_zero_delta() {
+        let anchor = p(10, 10);
+        // 四象限：边长取两轴绝对位移的较大值。
+        assert_eq!(constrain_square(anchor, p(30, 20)), p(30, 30));
+        assert_eq!(constrain_square(anchor, p(20, 30)), p(30, 30));
+        assert_eq!(constrain_square(anchor, p(-10, 20)), p(-10, 30));
+        assert_eq!(constrain_square(anchor, p(20, -10)), p(30, -10));
+        assert_eq!(constrain_square(anchor, p(-10, -10)), p(-10, -10));
+        // 某轴为 0 按非负方向；零增量返回锚点。
+        assert_eq!(constrain_square(anchor, p(10, 35)), p(35, 35));
+        assert_eq!(constrain_square(anchor, p(25, 10)), p(25, 25));
+        assert_eq!(constrain_square(anchor, anchor), anchor);
+        // 负坐标锚点同样成立。
+        assert_eq!(constrain_square(p(-50, -40), p(-30, -60)), p(-30, -60));
     }
 }

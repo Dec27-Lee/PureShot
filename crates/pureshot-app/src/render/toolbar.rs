@@ -10,8 +10,9 @@ use crate::floating_ui::{draw_tooltip_card, measure_tooltip};
 use crate::icons::{
     draw_checkmark_icon, draw_chevron_icon, draw_corner_radius_icon, draw_external_link_icon,
     draw_mode_brush_icon, draw_mode_rect_icon, draw_opacity_icon, draw_shape_ellipse_icon,
-    draw_shape_rect_icon, draw_spacing_icon, draw_text_bold_icon, draw_text_italic_icon,
-    draw_text_outline_icon, draw_thickness_icon, draw_toolbar_icon, fill_triangle_aa,
+    draw_shape_rect_icon, draw_spacing_icon, draw_text_background_icon, draw_text_bold_icon,
+    draw_text_italic_icon, draw_text_outline_icon, draw_text_underline_icon, draw_thickness_icon,
+    draw_toolbar_icon, fill_triangle_aa,
 };
 use crate::session::{
     ArrowHit, CaptureSession, DragMode, PolylineHit, PopupLayout, ResizeHandle, ShapeHit,
@@ -1209,6 +1210,32 @@ pub(super) fn draw_style_bar(
                 };
                 draw_text_outline_icon(surface, cx, cy, scale, c);
             }
+            StyleWidget::TextBackground => {
+                let active = session.canvas.text_background;
+                let c = if active {
+                    surface.fill_rounded_rect(local, 6.0 * scale, TOOLBAR_ACTIVE);
+                    ACCENT
+                } else {
+                    if is_hovered {
+                        surface.fill_rounded_rect(local, 6.0 * scale, TOOLBAR_HOVER);
+                    }
+                    TOOLBAR_ICON
+                };
+                draw_text_background_icon(surface, cx, cy, scale, c);
+            }
+            StyleWidget::TextUnderline => {
+                let active = session.canvas.text_underline;
+                let c = if active {
+                    surface.fill_rounded_rect(local, 6.0 * scale, TOOLBAR_ACTIVE);
+                    ACCENT
+                } else {
+                    if is_hovered {
+                        surface.fill_rounded_rect(local, 6.0 * scale, TOOLBAR_HOVER);
+                    }
+                    TOOLBAR_ICON
+                };
+                draw_text_underline_icon(surface, cx, cy, scale, c);
+            }
             StyleWidget::FontSizeBtn => {
                 let active = session.style_popover == StylePopover::Slider(SliderTarget::MainSize);
                 surface.fill_rounded_rect(
@@ -1308,9 +1335,19 @@ pub(super) fn draw_style_bar(
                     },
                 });
             }
-            StyleWidget::WatermarkOpacityBtn => {
-                let active =
-                    session.style_popover == StylePopover::Slider(SliderTarget::WatermarkOpacity);
+            StyleWidget::WatermarkOpacityBtn | StyleWidget::HighlightOpacityBtn => {
+                let (target, opacity) = if item.widget == StyleWidget::HighlightOpacityBtn {
+                    (
+                        SliderTarget::HighlightOpacity,
+                        session.canvas.highlight_opacity,
+                    )
+                } else {
+                    (
+                        SliderTarget::WatermarkOpacity,
+                        session.canvas.watermark_opacity,
+                    )
+                };
+                let active = session.style_popover == StylePopover::Slider(target);
                 let icon_color = if active || is_hovered {
                     ACCENT
                 } else {
@@ -1340,7 +1377,7 @@ pub(super) fn draw_style_bar(
                     y: vrc.y,
                     width: vrc.width as i32,
                     height: vrc.height as i32,
-                    text: format!("{}%", session.canvas.watermark_opacity),
+                    text: format!("{opacity}%"),
                     style: TextStyle::UiCaption,
                     align: TextAlign::Center,
                     color: if active { ACCENT } else { TOOLBAR_ICON },
@@ -2108,6 +2145,14 @@ pub(super) fn draw_active_shape_handles(
                 crate::canvas::LABEL_SELECTION_COLOR,
             );
         }
+        return;
+    }
+    if let Some((center, size)) = session.canvas.active_step() {
+        // 序号选中环：提示当前 Delete 将删除该序号。
+        let lx = (center.x - mb.x) as f32;
+        let ly = (center.y - mb.y) as f32;
+        let r = size as f32 * 0.5 + (6.0 * scale).max(4.0);
+        surface.stroke_circle(lx, ly, r, (2.0 * scale).max(1.6), ACCENT);
         return;
     }
     let Some((kind, rect, corner_radius)) = session.canvas.active_shape() else {

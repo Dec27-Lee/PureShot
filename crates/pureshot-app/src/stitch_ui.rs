@@ -355,6 +355,8 @@ enum StitchNotice {
     CaptureRetrying,
     /// 连续抓屏失败达到阈值，需要用户检查后重试。
     CaptureFailed,
+    /// 新帧与已拼接画面无重叠（通常为滚动过快），已停止自动滚动并提示回到原位置。
+    ScrollTooFast,
 }
 
 impl StitchNotice {
@@ -363,22 +365,27 @@ impl StitchNotice {
             Self::ScrollIdle => "未检测到页面滚动，已停止",
             Self::CaptureRetrying => "画面抓取失败，正在重试",
             Self::CaptureFailed => "画面抓取失败，请检查后重试",
+            Self::ScrollTooFast => "滚动速度过快，请回到原位置继续截图",
         }
     }
 
     /// 该提示出现时自动滚轮必须停止；`CaptureRetrying` 仍继续尝试，不停止。
     const fn stops_auto_scroll(self) -> bool {
-        matches!(self, Self::ScrollIdle | Self::CaptureFailed)
+        matches!(
+            self,
+            Self::ScrollIdle | Self::CaptureFailed | Self::ScrollTooFast
+        )
     }
 }
 
-/// 纯状态机：把抓屏成功/失败、自动滚动空闲超时与用户重新开始映射为提示状态。
+/// 纯状态机：把抓屏成功/失败、自动滚动空闲超时、无重叠停止与用户重新开始映射为提示状态。
 ///
-/// 优先级：连续抓屏失败（终止）> 抓屏重试 > 空闲停止；抓屏成功只清除重试提示，
-/// 终止提示保留到用户重新开始自动滚动/切换方向或关闭会话。
+/// 优先级：连续抓屏失败（终止）> 抓屏重试 > 滚动过快无重叠 > 空闲停止；抓屏成功只清除重试提示，
+/// 终止提示、滚动过快提示与空闲提示保留到用户重新开始自动滚动/切换方向或关闭会话。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct StitchNoticeState {
     idle_stopped: bool,
+    no_overlap_stopped: bool,
     consecutive_capture_failures: u32,
     capture_failed: bool,
 }
@@ -389,6 +396,8 @@ impl StitchNoticeState {
             Some(StitchNotice::CaptureFailed)
         } else if self.consecutive_capture_failures > 0 {
             Some(StitchNotice::CaptureRetrying)
+        } else if self.no_overlap_stopped {
+            Some(StitchNotice::ScrollTooFast)
         } else if self.idle_stopped {
             Some(StitchNotice::ScrollIdle)
         } else {
@@ -396,7 +405,7 @@ impl StitchNoticeState {
         }
     }
 
-    /// 任一帧抓屏成功：清除重试提示并清零连续失败计数；终止提示与空闲提示不受影响。
+    /// 任一帧抓屏成功：清除重试提示并清零连续失败计数；终止提示、滚动过快提示与空闲提示不受影响。
     fn on_capture_success(&mut self) {
         self.consecutive_capture_failures = 0;
     }
@@ -411,6 +420,11 @@ impl StitchNoticeState {
 
     fn on_idle_timeout(&mut self) {
         self.idle_stopped = true;
+    }
+
+    /// 新帧与已拼接画面无重叠：锁定“滚动过快”提示并停止自动滚动。
+    fn on_no_overlap(&mut self) {
+        self.no_overlap_stopped = true;
     }
 
     /// 用户主动重新开始自动滚动或切换拼接方向：清除所有提示与失败计数。
@@ -1791,6 +1805,14 @@ unsafe extern "system" fn bar_wnd_proc(
                                         let _ = InvalidateRect(state.bar_hwnd, None, false);
                                         sync_preview_window(state);
                                     }
+                                    StitchUpdate::NoOverlap => {
+                                        if state.auto_scroll.is_active() {
+                                            state.auto_scroll.stop();
+                                            let _ = KillTimer(state.bar_hwnd, TIMER_ANIM);
+                                            let _ = InvalidateRect(state.bar_hwnd, None, false);
+                                        }
+                                        state.notice.on_no_overlap();
+                                    }
                                     _ if state.auto_scroll.is_idle_timeout(now) => {
                                         state.auto_scroll.stop();
                                         let _ = KillTimer(state.bar_hwnd, TIMER_ANIM);
@@ -1960,6 +1982,54 @@ mod tests {
 
         notice.on_capture_success();
         assert_eq!(notice.notice(), Some(StitchNotice::ScrollIdle));
+    }
+
+    #[test]
+    fn stitch_notice_no_overlap_shows_scroll_too_fast_and_stops_auto_scroll() {
+        let mut notice = StitchNoticeState::default();
+        assert_eq!(notice.notice(), None);
+
+        notice.on_no_overlap();
+        assert_eq!(notice.notice(), Some(StitchNotice::ScrollTooFast));
+        assert!(StitchNotice::ScrollTooFast.stops_auto_scroll());
+        assert_eq!(
+            StitchNotice::ScrollTooFast.label(),
+            "滚动速度过快，请回到原位置继续截图"
+        );
+
+        // 与 ScrollIdle 相遇时“滚动过快”优先，避免被静默空闲提示覆盖。
+        notice.on_idle_timeout();
+        assert_eq!(notice.notice(), Some(StitchNotice::ScrollTooFast));
+    }
+
+    #[test]
+    fn stitch_notice_no_overlap_priority_below_capture_notices_and_survives_success() {
+        let mut notice = StitchNoticeState::default();
+        notice.on_no_overlap();
+        // 抓屏重试优先于滚动过快；抓屏成功清除重试后回到滚动过快提示。
+        notice.on_capture_failure();
+        assert_eq!(notice.notice(), Some(StitchNotice::CaptureRetrying));
+        notice.on_capture_success();
+        assert_eq!(notice.notice(), Some(StitchNotice::ScrollTooFast));
+
+        // 连续抓屏失败（终止）优先于滚动过快。
+        notice.on_capture_failure();
+        notice.on_capture_failure();
+        notice.on_capture_failure();
+        assert_eq!(notice.notice(), Some(StitchNotice::CaptureFailed));
+        notice.on_capture_success();
+        assert_eq!(notice.notice(), Some(StitchNotice::CaptureFailed));
+
+        // 用户重新开始后清除提示，回到无提示状态。
+        notice.on_user_restart();
+        assert_eq!(notice.notice(), None);
+
+        // 单独的滚动过快提示也会被用户重新开始清除。
+        notice.on_no_overlap();
+        notice.on_capture_success();
+        assert_eq!(notice.notice(), Some(StitchNotice::ScrollTooFast));
+        notice.on_user_restart();
+        assert_eq!(notice.notice(), None);
     }
 
     #[test]

@@ -22,11 +22,12 @@ use pureshot_core::{CapturedFrame, PhysicalPoint, PhysicalRect, Rgba};
 use crate::text::CanvasTextMetrics;
 
 use self::draw::{
-    dist_to_segment, draw_annotation, draw_styled_segment, draw_text_label, quad_bezier_bounds,
+    dist_to_segment, draw_annotation, draw_spotlight_union, draw_styled_segment, draw_text_label,
+    quad_bezier_bounds, SpotlightMask,
 };
 const DEFAULT_COLOR: Rgba = Rgba::new(0xD9, 0x4B, 0x38, 0xFF);
 const DEFAULT_WATERMARK_COLOR: Rgba = Rgba::new(0x88, 0x90, 0x9E, 0xFF);
-const PEN_HIGHLIGHT_ALPHA: u8 = 0x59;
+const PEN_HIGHLIGHT_ALPHA: u8 = HIGHLIGHT_ALPHA;
 const PEN_HIGHLIGHT_THICKNESS: f32 = 20.0;
 pub(super) const WHITE: Rgba = Rgba::new(0xFF, 0xFF, 0xFF, 0xFF);
 /// 标签几何全部取自飞书 8.12.4 截图实测（1636×970 原图），单位为物理像素。
@@ -147,7 +148,7 @@ pub(super) fn text_label_halo_color(color: Rgba, dark_alpha: u8, light_alpha: u8
 fn annotation_hit_test(item: &Annotation, pt: PhysicalPoint, radius: f32) -> bool {
     let pad = radius.round().max(8.0) as i32;
     match item {
-        Annotation::Shape { rect, .. } => {
+        Annotation::Shape { rect, .. } | Annotation::Spotlight { rect, .. } => {
             pt.x >= rect.x - pad
                 && pt.x <= rect.right() + pad
                 && pt.y >= rect.y - pad
@@ -231,7 +232,9 @@ fn annotation_hit_test(item: &Annotation, pt: PhysicalPoint, radius: f32) -> boo
 /// 判断标注是否与矩形区域相交；文字与标签按可测量正文范围判定。
 fn annotation_intersects_rect(item: &Annotation, area: PhysicalRect) -> bool {
     match item {
-        Annotation::Shape { rect, .. } => rect.intersect(&area).is_some(),
+        Annotation::Shape { rect, .. } | Annotation::Spotlight { rect, .. } => {
+            rect.intersect(&area).is_some()
+        }
         Annotation::Mosaic {
             mode, rect, points, ..
         } => match mode {
@@ -294,7 +297,9 @@ fn annotation_intersects_rect(item: &Annotation, area: PhysicalRect) -> bool {
 
 pub struct AnnotationCanvas {
     pub items: Vec<Annotation>,
-    pub redo_stack: Vec<Annotation>,
+    /// 快照式重做栈：每项保存一份 items 快照与当时的 next_step。
+    pub redo_stack: Vec<(Vec<Annotation>, u32)>,
+    undo_history: Vec<(Vec<Annotation>, u32)>,
     pub active_tool: Option<ToolKind>,
     pub draft: Option<Annotation>,
     pub polyline_draft: Option<PolylineDraft>,
@@ -310,12 +315,16 @@ pub struct AnnotationCanvas {
     pub shape_kind: ShapeKind,
     pub shape_filled: bool,
     pub shape_corner_radius: u32,
+    /// 区域高亮聚光灯遮罩不透明度（百分比，5–100）。
+    pub highlight_opacity: u8,
     pub line_style: LineStyle,
     pub arrow_style: ArrowStyle,
     pub text_size: u32,
     pub text_bold: bool,
     pub text_italic: bool,
     pub text_outline: bool,
+    pub text_background: bool,
+    pub text_underline: bool,
     /// 标签字号以 pt 为源，按 `label_scale`（点击/选中所在显示器缩放）换算成物理像素。
     pub label_font_pt: u32,
     /// 标签文字框底色，独立于主颜色记忆。
@@ -346,6 +355,7 @@ impl Default for AnnotationCanvas {
         Self {
             items: Vec::new(),
             redo_stack: Vec::new(),
+            undo_history: Vec::new(),
             active_tool: None,
             draft: None,
             polyline_draft: None,
@@ -361,12 +371,15 @@ impl Default for AnnotationCanvas {
             shape_kind: ShapeKind::Rect,
             shape_filled: false,
             shape_corner_radius: 0,
+            highlight_opacity: HIGHLIGHT_DEFAULT_OPACITY,
             line_style: LineStyle::Solid,
             arrow_style: ArrowStyle::OpenSingle,
             text_size: 50,
             text_bold: true,
             text_italic: false,
             text_outline: true,
+            text_background: false,
+            text_underline: false,
             label_font_pt: LABEL_DEFAULT_FONT_PT,
             label_box_color: LABEL_BOX_COLOR,
             label_scale: 1.0,
@@ -448,7 +461,7 @@ impl AnnotationCanvas {
         {
             return;
         }
-        self.redo_stack.clear();
+        self.push_snapshot();
         self.items.push(Annotation::Watermark {
             text: self.watermark_text.clone(),
             color: self.watermark_color,
@@ -813,7 +826,7 @@ impl AnnotationCanvas {
             return false;
         };
         if d.points.len() >= 2 {
-            self.redo_stack.clear();
+            self.push_snapshot();
             let seg_count = d.points.len() - 1;
             self.items.push(Annotation::Polyline {
                 points: d.points,
@@ -860,10 +873,11 @@ impl AnnotationCanvas {
 
     pub fn set_shape_kind(&mut self, kind: ShapeKind) {
         self.shape_kind = kind;
-        if let Some(Annotation::Shape { kind: k, .. }) =
-            self.last_drawn_index.and_then(|i| self.items.get_mut(i))
-        {
-            *k = kind;
+        let highlight = self.active_tool == Some(ToolKind::Highlight);
+        match self.last_drawn_index.and_then(|i| self.items.get_mut(i)) {
+            Some(Annotation::Shape { kind: k, .. }) if !highlight => *k = kind,
+            Some(Annotation::Spotlight { kind: k, .. }) if highlight => *k = kind,
+            _ => {}
         }
     }
 
@@ -879,10 +893,32 @@ impl AnnotationCanvas {
     pub fn set_corner_radius(&mut self, value: u32) {
         let next = value.min(200);
         self.shape_corner_radius = next;
-        if let Some(Annotation::Shape { corner_radius, .. }) =
-            self.last_drawn_index.and_then(|i| self.items.get_mut(i))
-        {
-            *corner_radius = next as f32;
+        let highlight = self.active_tool == Some(ToolKind::Highlight);
+        match self.last_drawn_index.and_then(|i| self.items.get_mut(i)) {
+            Some(Annotation::Shape { corner_radius, .. }) if !highlight => {
+                *corner_radius = next as f32;
+            }
+            Some(Annotation::Spotlight { corner_radius, .. }) if highlight => {
+                *corner_radius = next as f32;
+            }
+            _ => {}
+        }
+    }
+
+    /// 设置区域高亮聚光灯遮罩不透明度（百分比，5–100）；高亮工具激活时同步全部聚光灯。
+    pub fn set_highlight_opacity(&mut self, value: u32) {
+        let next = value.clamp(5, 100) as u8;
+        self.highlight_opacity = next;
+        if self.active_tool == Some(ToolKind::Highlight) {
+            // 所有聚光灯共用一张联合遮罩，调整不透明度时同步全部聚光灯与草稿。
+            for item in &mut self.items {
+                if let Annotation::Spotlight { opacity, .. } = item {
+                    *opacity = next;
+                }
+            }
+            if let Some(Annotation::Spotlight { opacity, .. }) = self.draft.as_mut() {
+                *opacity = next;
+            }
         }
     }
 
@@ -914,9 +950,14 @@ impl AnnotationCanvas {
         changed
     }
 
-    /// 返回当前工具为图形且刚刚绘制的活动图形（用于叠加 8 点缩放控点与画布内圆角拖拽控点）。
+    /// 返回当前工具为图形/区域高亮且刚刚绘制的活动图形（用于叠加 8 点缩放控点与画布内圆角拖拽控点）。
     pub fn active_shape(&self) -> Option<(ShapeKind, PhysicalRect, f32)> {
-        if self.active_tool != Some(ToolKind::Shape) || self.draft.is_some() {
+        let highlight = match self.active_tool {
+            Some(ToolKind::Shape) => false,
+            Some(ToolKind::Highlight) => true,
+            _ => return None,
+        };
+        if self.draft.is_some() {
             return None;
         }
         match self.last_drawn_index.and_then(|i| self.items.get(i)) {
@@ -925,33 +966,67 @@ impl AnnotationCanvas {
                 rect,
                 corner_radius,
                 ..
-            }) => Some((*kind, *rect, *corner_radius)),
+            }) if !highlight => Some((*kind, *rect, *corner_radius)),
+            Some(Annotation::Spotlight {
+                kind,
+                rect,
+                corner_radius,
+                ..
+            }) if highlight => Some((*kind, *rect, *corner_radius)),
             _ => None,
         }
     }
 
     /// 更新当前活动图形的外接矩形（供画布拖拽移动或 8 点控点缩放）。
     pub fn update_active_shape_rect(&mut self, next_rect: PhysicalRect) {
-        if let Some(Annotation::Shape { rect, .. }) =
-            self.last_drawn_index.and_then(|i| self.items.get_mut(i))
-        {
-            *rect = next_rect;
+        let highlight = self.active_tool == Some(ToolKind::Highlight);
+        match self.last_drawn_index.and_then(|i| self.items.get_mut(i)) {
+            Some(Annotation::Shape { rect, .. }) if !highlight => *rect = next_rect,
+            Some(Annotation::Spotlight { rect, .. }) if highlight => *rect = next_rect,
+            _ => {}
         }
     }
 
-    /// 点击画布上任意已有形状（实心/紧凑图形命中内部，大型空心框命中边框附近）将其重新选中并同步样式。
+    /// 点击画布上任意已有形状/聚光灯高亮将其重新选中并同步样式。
     pub fn select_shape_at(&mut self, pt: PhysicalPoint) -> Option<PhysicalRect> {
-        let idx = self.items.iter().rposition(|item| match item {
-            Annotation::Shape {
-                kind,
-                rect,
-                thickness,
-                filled,
-                ..
-            } => shape_hit_for_select(*kind, *rect, *thickness, *filled, pt),
-            _ => false,
+        let highlight = self.active_tool == Some(ToolKind::Highlight);
+        let idx = self.items.iter().rposition(|item| {
+            if highlight {
+                match item {
+                    Annotation::Spotlight { kind, rect, .. } => {
+                        shape_hit_for_select(*kind, *rect, 0.0, true, pt)
+                    }
+                    _ => false,
+                }
+            } else {
+                match item {
+                    Annotation::Shape {
+                        kind,
+                        rect,
+                        thickness,
+                        filled,
+                        ..
+                    } => shape_hit_for_select(*kind, *rect, *thickness, *filled, pt),
+                    _ => false,
+                }
+            }
         })?;
         self.set_last_drawn_index(Some(idx));
+        if highlight {
+            if let Annotation::Spotlight {
+                kind,
+                rect,
+                corner_radius,
+                opacity,
+            } = &self.items[idx]
+            {
+                self.shape_kind = *kind;
+                self.shape_corner_radius = corner_radius.round().clamp(0.0, 200.0) as u32;
+                self.highlight_opacity = *opacity;
+                return Some(*rect);
+            }
+            return None;
+        }
         if let Annotation::Shape {
             kind,
             rect,
@@ -1161,16 +1236,14 @@ impl AnnotationCanvas {
     /// 矩形顺序即 Z 序；空矩形或空列表不产生图元，也不改动撤销/重做状态。
     /// 成功追加时清空 redo 并断开最近图元的样式追溯（与手绘提交一致）。
     pub fn add_mosaic_rects(&mut self, rects: &[PhysicalRect]) -> usize {
-        if rects.is_empty() {
+        let valid: Vec<PhysicalRect> = rects.iter().copied().filter(|r| !r.is_empty()).collect();
+        if valid.is_empty() {
             return 0;
         }
         let brush_radius = self.mosaic_brush_size as f32 * 0.5;
         let strength = self.mosaic_strength;
-        let mut added = 0;
-        for &rect in rects {
-            if rect.is_empty() {
-                continue;
-            }
+        self.push_snapshot();
+        for &rect in &valid {
             self.items.push(Annotation::Mosaic {
                 mode: StrokeMode::Rect,
                 rect,
@@ -1179,13 +1252,9 @@ impl AnnotationCanvas {
                 effect: MosaicEffect::Pixelate,
                 strength,
             });
-            added += 1;
         }
-        if added > 0 {
-            self.redo_stack.clear();
-            self.set_last_drawn_index(None);
-        }
-        added
+        self.set_last_drawn_index(None);
+        valid.len()
     }
 
     fn text_style_fits(&self, font_size: u32, bold: bool, italic: bool) -> bool {
@@ -1224,15 +1293,37 @@ impl AnnotationCanvas {
         self.sync_active_text();
     }
 
+    pub fn toggle_text_background(&mut self) {
+        self.text_background = !self.text_background;
+        self.sync_active_text();
+    }
+
+    pub fn toggle_text_underline(&mut self) {
+        self.text_underline = !self.text_underline;
+        self.sync_active_text();
+    }
+
+    fn active_text_background(&self) -> Option<Rgba> {
+        if self.text_background {
+            Some(TEXT_BACKGROUND_COLOR)
+        } else {
+            None
+        }
+    }
+
     fn sync_active_text(&mut self) {
         // 颜色、描边等入口也会同步整组样式；防御 crate 内直接预设写入，不能借此产生裁剪态。
         if !self.text_style_fits(self.text_size, self.text_bold, self.text_italic) {
             return;
         }
+        let background = self.active_text_background();
+        let underline = self.text_underline;
         if let Some(edit) = self.editing_text.as_mut() {
             edit.bold = self.text_bold;
             edit.italic = self.text_italic;
             edit.outline = self.text_outline;
+            edit.background = background;
+            edit.underline = underline;
             edit.font_size = self.text_size;
             edit.color = self.color;
             edit.pos = compute_text_edit_pos(edit.anchor, edit.font_size, edit.bold, edit.italic);
@@ -1240,6 +1331,8 @@ impl AnnotationCanvas {
             bold,
             italic,
             outline,
+            background: item_background,
+            underline: item_underline,
             font_size,
             color,
             ..
@@ -1248,6 +1341,8 @@ impl AnnotationCanvas {
             *bold = self.text_bold;
             *italic = self.text_italic;
             *outline = self.text_outline;
+            *item_background = background;
+            *item_underline = underline;
             *font_size = self.text_size;
             *color = self.color;
         }
@@ -1379,6 +1474,7 @@ impl AnnotationCanvas {
             }
             Some(
                 ToolKind::Shape
+                | ToolKind::Highlight
                 | ToolKind::Pen
                 | ToolKind::Arrow
                 | ToolKind::Line
@@ -1396,6 +1492,11 @@ impl AnnotationCanvas {
             self.watermark_color = color;
             self.ensure_watermark();
             self.sync_active_watermark();
+            return;
+        }
+        if self.active_tool == Some(ToolKind::Highlight) {
+            // 聚光灯高亮只使用形状与圆角，颜色控件不影响遮罩；保留普通工具基准色。
+            self.color = Rgba::new(color.r, color.g, color.b, 0xFF);
             return;
         }
         self.color = color;
@@ -1423,7 +1524,9 @@ impl AnnotationCanvas {
                 | Annotation::Text { color: c, .. }
                 | Annotation::Label { color: c, .. }
                 | Annotation::Step { color: c, .. } => *c = color,
-                Annotation::Mosaic { .. } | Annotation::Watermark { .. } => {}
+                Annotation::Spotlight { .. }
+                | Annotation::Mosaic { .. }
+                | Annotation::Watermark { .. } => {}
             }
         }
     }
@@ -1483,6 +1586,7 @@ impl AnnotationCanvas {
             }
             Some(
                 ToolKind::Shape
+                | ToolKind::Highlight
                 | ToolKind::Pen
                 | ToolKind::Arrow
                 | ToolKind::Line
@@ -1564,7 +1668,31 @@ impl AnnotationCanvas {
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.items.is_empty() || self.polyline_draft.is_some()
+        !self.undo_history.is_empty() || !self.items.is_empty() || self.polyline_draft.is_some()
+    }
+
+    fn push_snapshot(&mut self) {
+        self.undo_history.push((self.items.clone(), self.next_step));
+        self.redo_stack.clear();
+    }
+
+    /// 删除当前选中（最近绘制或点击选中）的已提交图元，可撤销/重做。
+    /// 正在编辑文字/标签/水印或存在未提交草稿/折线/橡皮擦框时忽略。
+    pub fn delete_selected(&mut self) -> bool {
+        if self.is_editing_text()
+            || self.draft.is_some()
+            || self.polyline_draft.is_some()
+            || self.eraser_rect.is_some()
+        {
+            return false;
+        }
+        let Some(idx) = self.last_drawn_index.filter(|&idx| idx < self.items.len()) else {
+            return false;
+        };
+        self.push_snapshot();
+        self.items.remove(idx);
+        self.set_last_drawn_index(None);
+        true
     }
 
     pub fn undo(&mut self) -> bool {
@@ -1585,28 +1713,43 @@ impl AnnotationCanvas {
         self.draft = None;
         self.draft_pen_highlight = false;
         self.set_last_drawn_index(None);
+        if let Some((prev_items, prev_next_step)) = self.undo_history.pop() {
+            let current_items = std::mem::replace(&mut self.items, prev_items);
+            let current_next_step = self.next_step;
+            self.next_step = prev_next_step;
+            self.redo_stack.push((current_items, current_next_step));
+            return true;
+        }
+        // 兼容直接写 items 的旧调用/测试：无快照时退化为弹出最后一项。
         let Some(item) = self.items.pop() else {
             return false;
         };
-        if matches!(item, Annotation::Step { .. }) {
+        let was_step = matches!(item, Annotation::Step { .. });
+        let mut redo_items = self.items.clone();
+        redo_items.push(item);
+        self.redo_stack.push((redo_items, self.next_step));
+        if was_step {
             self.next_step = self.next_step.saturating_sub(1).max(1);
         }
-        self.redo_stack.push(item);
         true
     }
 
     pub fn redo(&mut self) -> bool {
         self.set_last_drawn_index(None);
-        let Some(item) = self.redo_stack.pop() else {
+        let Some((next_items, next_next_step)) = self.redo_stack.pop() else {
             return false;
         };
-        if matches!(item, Annotation::Step { .. }) {
-            self.next_step += 1;
-        }
-        self.items.push(item);
+        let current_items = std::mem::replace(&mut self.items, next_items);
+        let current_next_step = self.next_step;
+        self.next_step = next_next_step;
+        self.undo_history.push((current_items, current_next_step));
         true
     }
 
+    /// 清空全部标注并重置撤销/重做历史。
+    ///
+    /// 该方法是“重置画布”语义（如图片编辑器裁切后重置），本身不进入撤销栈；
+    /// 删除选中元素请使用 [`Self::delete_selected`]。
     pub fn clear_annotations(&mut self) {
         self.editing_text = None;
         self.label_edit = None;
@@ -1616,6 +1759,7 @@ impl AnnotationCanvas {
         self.polyline_draft = None;
         self.eraser_rect = None;
         self.items.clear();
+        self.undo_history.clear();
         self.redo_stack.clear();
         self.set_last_drawn_index(None);
         self.next_step = 1;
@@ -1687,7 +1831,7 @@ impl AnnotationCanvas {
             return;
         };
         if !edit.text.trim().is_empty() {
-            self.redo_stack.clear();
+            self.push_snapshot();
             self.items.push(Annotation::Text {
                 pos: edit.pos,
                 text: edit.text,
@@ -1696,6 +1840,8 @@ impl AnnotationCanvas {
                 bold: edit.bold,
                 italic: edit.italic,
                 outline: edit.outline,
+                background: edit.background,
+                underline: edit.underline,
             });
             self.set_last_drawn_index(Some(self.items.len() - 1));
         }
@@ -1859,6 +2005,43 @@ impl AnnotationCanvas {
         Some(label_geometry(*dot, text, *font_px, &measure))
     }
 
+    /// 当前序号工具下选中的序号标注（中心与直径）。
+    pub fn active_step(&self) -> Option<(PhysicalPoint, u32)> {
+        if self.active_tool != Some(ToolKind::Step) || self.draft.is_some() {
+            return None;
+        }
+        match self.last_drawn_index.and_then(|i| self.items.get(i)) {
+            Some(Annotation::Step { center, size, .. }) => Some((*center, *size)),
+            _ => None,
+        }
+    }
+
+    /// 序号工具点击到已有 Step 时选中它（同步样式），返回下标；未命中返回 None。
+    pub fn select_step_at(&mut self, pt: PhysicalPoint) -> Option<usize> {
+        let idx = self.items.iter().rposition(|item| match item {
+            Annotation::Step { center, size, .. } => {
+                let r = *size as f32 * 0.5 + 6.0;
+                let dx = (pt.x - center.x) as f32;
+                let dy = (pt.y - center.y) as f32;
+                dx * dx + dy * dy <= r * r
+            }
+            _ => false,
+        })?;
+        if let Annotation::Step {
+            format,
+            size,
+            color,
+            ..
+        } = &self.items[idx]
+        {
+            self.step_format = *format;
+            self.step_size = *size;
+            self.color = *color;
+        }
+        self.set_last_drawn_index(Some(idx));
+        Some(idx)
+    }
+
     fn push_label_char(&mut self, ch: char) -> bool {
         if ch == '\r' || ch == '\n' {
             self.commit_text();
@@ -1891,7 +2074,7 @@ impl AnnotationCanvas {
             }
             return;
         }
-        self.redo_stack.clear();
+        self.push_snapshot();
         let annotation = Annotation::Label {
             dot: edit.dot,
             text: edit.text,
@@ -1935,6 +2118,14 @@ impl AnnotationCanvas {
                     corner_radius: self.shape_corner_radius as f32,
                 });
             }
+            ToolKind::Highlight => {
+                self.draft = Some(Annotation::Spotlight {
+                    kind: self.shape_kind,
+                    rect: PhysicalRect::new(pt.x, pt.y, 1, 1),
+                    corner_radius: self.shape_corner_radius as f32,
+                    opacity: self.highlight_opacity,
+                });
+            }
             ToolKind::Arrow => {
                 self.draft = Some(Annotation::Arrow {
                     start: pt,
@@ -1971,6 +2162,8 @@ impl AnnotationCanvas {
                     bold: self.text_bold,
                     italic: self.text_italic,
                     outline: self.text_outline,
+                    background: self.active_text_background(),
+                    underline: self.text_underline,
                 });
             }
             ToolKind::Label => {
@@ -1981,8 +2174,8 @@ impl AnnotationCanvas {
             }
             ToolKind::Step => {
                 let number = self.next_step;
+                self.push_snapshot();
                 self.next_step += 1;
-                self.redo_stack.clear();
                 self.items.push(Annotation::Step {
                     center: pt,
                     number,
@@ -2025,7 +2218,7 @@ impl AnnotationCanvas {
             return;
         };
         match draft {
-            Annotation::Shape { rect, .. } => {
+            Annotation::Shape { rect, .. } | Annotation::Spotlight { rect, .. } => {
                 *rect = PhysicalRect::from_points(anchor, pt);
             }
             Annotation::Arrow { end, .. } => {
@@ -2067,8 +2260,15 @@ impl AnnotationCanvas {
         self.draft_pen_highlight = false;
         if let Some(area) = self.eraser_rect.take() {
             if area.width >= 4 && area.height >= 4 {
-                self.items
-                    .retain(|item| !annotation_intersects_rect(item, area));
+                if self
+                    .items
+                    .iter()
+                    .any(|item| annotation_intersects_rect(item, area))
+                {
+                    self.push_snapshot();
+                    self.items
+                        .retain(|item| !annotation_intersects_rect(item, area));
+                }
                 self.set_last_drawn_index(None);
             }
             return;
@@ -2077,7 +2277,9 @@ impl AnnotationCanvas {
             return;
         };
         let valid = match &draft {
-            Annotation::Shape { rect, .. } => rect.width >= 4 && rect.height >= 4,
+            Annotation::Shape { rect, .. } | Annotation::Spotlight { rect, .. } => {
+                rect.width >= 4 && rect.height >= 4
+            }
             Annotation::Mosaic {
                 mode, rect, points, ..
             } => match mode {
@@ -2097,7 +2299,7 @@ impl AnnotationCanvas {
         };
         if valid {
             let is_highlight = draft_pen_highlight && matches!(&draft, Annotation::Pen { .. });
-            self.redo_stack.clear();
+            self.push_snapshot();
             self.items.push(draft);
             self.set_last_drawn_index(Some(self.items.len() - 1));
             self.last_drawn_highlight = is_highlight;
@@ -2114,8 +2316,8 @@ impl AnnotationCanvas {
             .iter()
             .rposition(|item| annotation_hit_test(item, pt, r))
         {
-            let removed = self.items.remove(idx);
-            self.redo_stack.push(removed);
+            self.push_snapshot();
+            self.items.remove(idx);
             self.set_last_drawn_index(None);
         }
     }
@@ -2156,6 +2358,14 @@ impl AnnotationCanvas {
         if let Some(e) = &self.editing_text {
             (e.pos.x, e.pos.y, e.font_size, e.bold, e.italic, e.outline).hash(&mut h);
             (e.color.r, e.color.g, e.color.b, e.color.a).hash(&mut h);
+            match e.background {
+                Some(bg) => {
+                    1u8.hash(&mut h);
+                    (bg.r, bg.g, bg.b, bg.a).hash(&mut h);
+                }
+                None => 0u8.hash(&mut h),
+            }
+            e.underline.hash(&mut h);
             e.text.hash(&mut h);
         }
         self.label_edit.is_some().hash(&mut h);
@@ -2188,14 +2398,35 @@ impl AnnotationCanvas {
             return;
         }
         let editing_label = self.label_edit.as_ref().and_then(|edit| edit.editing_index);
+        // 多个聚光灯共用一张联合遮罩：在首个聚光灯的 Z 位置一次性绘制，避免后画的遮罩覆盖先前高亮区域。
+        let spotlight_masks: Vec<SpotlightMask> = self
+            .items
+            .iter()
+            .filter_map(SpotlightMask::from_annotation)
+            .chain(self.draft.as_ref().and_then(SpotlightMask::from_annotation))
+            .collect();
+        let mut spotlight_drawn = false;
         for (index, item) in self.items.iter().enumerate() {
             if Some(index) == editing_label {
+                continue;
+            }
+            if matches!(item, Annotation::Spotlight { .. }) {
+                if !spotlight_drawn {
+                    draw_spotlight_union(&spotlight_masks, bgra, width, height, origin, clip);
+                    spotlight_drawn = true;
+                }
                 continue;
             }
             draw_annotation(item, bgra, width, height, origin, clip, watermark_origin);
         }
         if let Some(item) = self.draft.as_ref() {
-            draw_annotation(item, bgra, width, height, origin, clip, watermark_origin);
+            if matches!(item, Annotation::Spotlight { .. }) {
+                if !spotlight_drawn {
+                    draw_spotlight_union(&spotlight_masks, bgra, width, height, origin, clip);
+                }
+            } else {
+                draw_annotation(item, bgra, width, height, origin, clip, watermark_origin);
+            }
         }
         // 框选拖拽打码过程中实时绘制高对比度虚线引导框线（导出合成时 draft 为 None，不会写入成图）。
         if let Some(Annotation::Mosaic {
@@ -2313,6 +2544,8 @@ impl AnnotationCanvas {
                 edit.bold,
                 edit.italic,
                 edit.outline,
+                edit.background,
+                edit.underline,
                 bgra,
                 width,
                 height,
@@ -2490,6 +2723,18 @@ fn hash_annotation(item: &Annotation, h: &mut DefaultHasher) {
             filled.hash(h);
             corner_radius.to_bits().hash(h);
         }
+        Annotation::Spotlight {
+            kind,
+            rect,
+            corner_radius,
+            opacity,
+        } => {
+            9u8.hash(h);
+            (*kind as u8).hash(h);
+            (rect.x, rect.y, rect.width, rect.height).hash(h);
+            corner_radius.to_bits().hash(h);
+            opacity.hash(h);
+        }
         Annotation::Arrow {
             start,
             end,
@@ -2548,10 +2793,20 @@ fn hash_annotation(item: &Annotation, h: &mut DefaultHasher) {
             bold,
             italic,
             outline,
+            background,
+            underline,
         } => {
             3u8.hash(h);
             (pos.x, pos.y, font_size, bold, italic, outline).hash(h);
             (color.r, color.g, color.b, color.a).hash(h);
+            match background {
+                Some(bg) => {
+                    1u8.hash(h);
+                    (bg.r, bg.g, bg.b, bg.a).hash(h);
+                }
+                None => 0u8.hash(h),
+            }
+            underline.hash(h);
             text.hash(h);
         }
         Annotation::Label {
@@ -3120,6 +3375,8 @@ mod tests {
             bold: false,
             italic: false,
             outline: false,
+            background: None,
+            underline: false,
         };
 
         assert!(!annotation_hit_test(
@@ -3721,6 +3978,8 @@ mod tests {
             false,
             false,
             true,
+            None,
+            false,
             &mut pixels,
             160,
             120,
@@ -3738,6 +3997,8 @@ mod tests {
             false,
             false,
             true,
+            None,
+            false,
             &mut control,
             160,
             120,
@@ -3859,6 +4120,8 @@ mod tests {
             bold: false,
             italic: false,
             outline: true,
+            background: None,
+            underline: false,
         };
         let short_shape = Annotation::Shape {
             kind: ShapeKind::Rect,
@@ -4015,6 +4278,41 @@ mod tests {
         assert!(canvas.items.is_empty());
         assert_eq!(canvas.redo_stack.len(), 1);
         assert_eq!(canvas.last_drawn_index, Some(0));
+    }
+
+    #[test]
+    fn composite_onto_frame_keeps_multiple_spotlights_bright_as_union() {
+        let mut canvas = AnnotationCanvas {
+            items: vec![
+                Annotation::Spotlight {
+                    kind: ShapeKind::Rect,
+                    rect: PhysicalRect::new(20, 20, 40, 40),
+                    corner_radius: 0.0,
+                    opacity: HIGHLIGHT_DEFAULT_OPACITY,
+                },
+                Annotation::Spotlight {
+                    kind: ShapeKind::Rect,
+                    rect: PhysicalRect::new(100, 20, 40, 40),
+                    corner_radius: 0.0,
+                    opacity: HIGHLIGHT_DEFAULT_OPACITY,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut frame = gradient_frame(200, 100);
+        let before = frame.bgra.clone();
+        canvas.composite_onto_frame(&mut frame);
+        let pixel = |x: usize, y: usize| {
+            let off = (y * 200 + x) * 4;
+            &frame.bgra[off..off + 3]
+        };
+        let original = |x: usize, y: usize| {
+            let off = (y * 200 + x) * 4;
+            &before[off..off + 3]
+        };
+        assert_eq!(pixel(40, 40), original(40, 40), "第一个高亮区域不得被覆盖");
+        assert_eq!(pixel(120, 40), original(120, 40), "第二个高亮区域保持原样");
+        assert_ne!(pixel(80, 80), original(80, 80), "并集外区域应被压暗");
     }
 
     fn gradient_frame(width: u32, height: u32) -> CapturedFrame {
@@ -4175,5 +4473,248 @@ mod tests {
         assert!(canvas.items.is_empty());
         assert!(canvas.draft.is_none());
         assert!(canvas.eraser_rect.is_none());
+    }
+
+    #[test]
+    fn highlight_tool_creates_spotlight_shape_and_supports_select_move() {
+        let mut canvas = AnnotationCanvas::default();
+        canvas.select_tool(ToolKind::Highlight);
+        canvas.shape_kind = ShapeKind::Ellipse;
+        canvas.shape_corner_radius = 12;
+        canvas.begin_draw(PhysicalPoint::new(10, 10));
+        canvas.update_draw(PhysicalPoint::new(10, 10), PhysicalPoint::new(70, 50));
+        canvas.finish_draw();
+
+        match &canvas.items[0] {
+            Annotation::Spotlight {
+                kind,
+                rect,
+                corner_radius,
+                opacity,
+            } => {
+                assert_eq!(*kind, ShapeKind::Ellipse);
+                assert_eq!(*rect, PhysicalRect::new(10, 10, 60, 40));
+                assert_eq!(*corner_radius, 12.0);
+                assert_eq!(*opacity, HIGHLIGHT_DEFAULT_OPACITY);
+            }
+            other => panic!("expected spotlight annotation, got {other:?}"),
+        }
+        assert_eq!(
+            canvas.active_shape(),
+            Some((ShapeKind::Ellipse, PhysicalRect::new(10, 10, 60, 40), 12.0))
+        );
+
+        // 点击聚光灯内部可重新选中并支持平移。
+        canvas.set_last_drawn_index(None);
+        assert_eq!(
+            canvas.select_shape_at(PhysicalPoint::new(40, 30)),
+            Some(PhysicalRect::new(10, 10, 60, 40))
+        );
+        canvas.update_active_shape_rect(PhysicalRect::new(20, 20, 60, 40));
+        match &canvas.items[0] {
+            Annotation::Spotlight { rect, .. } => {
+                assert_eq!(*rect, PhysicalRect::new(20, 20, 60, 40));
+            }
+            other => panic!("expected spotlight annotation, got {other:?}"),
+        }
+        // 切换形状/圆角会同步到当前选中的聚光灯。
+        canvas.set_shape_kind(ShapeKind::Rect);
+        canvas.set_corner_radius(24);
+        match &canvas.items[0] {
+            Annotation::Spotlight {
+                kind,
+                corner_radius,
+                ..
+            } => {
+                assert_eq!(*kind, ShapeKind::Rect);
+                assert_eq!(*corner_radius, 24.0);
+            }
+            other => panic!("expected spotlight annotation, got {other:?}"),
+        }
+        // 聚光灯激活时颜色控件不影响遮罩。
+        canvas.set_color(Rgba::new(0x00, 0xFF, 0x00, 0xFF));
+        assert!(matches!(canvas.items[0], Annotation::Spotlight { .. }));
+        // 点击已有聚光灯时同步其不透明度。
+        canvas.set_highlight_opacity(80);
+        assert_eq!(canvas.highlight_opacity, 80);
+        assert!(matches!(
+            canvas.items[0],
+            Annotation::Spotlight { opacity: 80, .. }
+        ));
+        canvas.highlight_opacity = 20;
+        canvas.set_last_drawn_index(None);
+        assert_eq!(
+            canvas.select_shape_at(PhysicalPoint::new(40, 30)),
+            Some(PhysicalRect::new(20, 20, 60, 40))
+        );
+        assert_eq!(canvas.highlight_opacity, 80);
+        // 调整遮罩不透明度会同步当前选中聚光灯，并用于后续新建聚光灯。
+        canvas.set_highlight_opacity(200);
+        assert_eq!(canvas.highlight_opacity, 100, "不透明度上限 100");
+        assert!(matches!(
+            canvas.items[0],
+            Annotation::Spotlight { opacity: 100, .. }
+        ));
+        canvas.begin_draw(PhysicalPoint::new(100, 100));
+        canvas.update_draw(PhysicalPoint::new(100, 100), PhysicalPoint::new(160, 140));
+        canvas.finish_draw();
+        assert!(matches!(
+            canvas.items[1],
+            Annotation::Spotlight { opacity: 100, .. }
+        ));
+    }
+
+    #[test]
+    fn text_background_and_underline_sync_edit_commit_and_fingerprint() {
+        let mut canvas = AnnotationCanvas::default();
+        canvas.select_tool(ToolKind::Text);
+        canvas.begin_draw(PhysicalPoint::new(20, 20));
+        canvas.push_text_char('A');
+        let edit = canvas.editing_text.as_ref().expect("editing text");
+        assert_eq!(edit.background, None);
+        assert!(!edit.underline);
+
+        canvas.toggle_text_background();
+        canvas.toggle_text_underline();
+        let edit = canvas.editing_text.as_ref().expect("editing text");
+        assert_eq!(edit.background, Some(TEXT_BACKGROUND_COLOR));
+        assert!(edit.underline);
+
+        canvas.commit_text();
+        match &canvas.items[0] {
+            Annotation::Text {
+                background,
+                underline,
+                ..
+            } => {
+                assert_eq!(*background, Some(TEXT_BACKGROUND_COLOR));
+                assert!(*underline);
+            }
+            other => panic!("expected text annotation, got {other:?}"),
+        }
+
+        // 最近提交的文本仍可被样式条追溯修改，且指纹必须变化以触发增量重绘。
+        let before = canvas.render_fingerprint();
+        canvas.toggle_text_underline();
+        assert_ne!(canvas.render_fingerprint(), before);
+        match &canvas.items[0] {
+            Annotation::Text { underline, .. } => assert!(!underline),
+            other => panic!("expected text annotation, got {other:?}"),
+        }
+        canvas.toggle_text_background();
+        match &canvas.items[0] {
+            Annotation::Text { background, .. } => assert_eq!(*background, None),
+            other => panic!("expected text annotation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn delete_selected_removes_middle_item_and_undo_redo_restore_exact_order() {
+        let mut canvas = AnnotationCanvas::default();
+        canvas.select_tool(ToolKind::Shape);
+        for (x, y) in [(10, 10), (100, 10), (200, 10)] {
+            canvas.begin_draw(PhysicalPoint::new(x, y));
+            canvas.update_draw(PhysicalPoint::new(x, y), PhysicalPoint::new(x + 40, y + 40));
+            canvas.finish_draw();
+        }
+        assert_eq!(canvas.items.len(), 3);
+        assert!(canvas
+            .select_shape_at(PhysicalPoint::new(120, 30))
+            .is_some());
+        assert!(canvas.delete_selected());
+        assert_eq!(canvas.items.len(), 2);
+        let xs = |c: &AnnotationCanvas| -> Vec<i32> {
+            c.items
+                .iter()
+                .map(|item| match item {
+                    Annotation::Shape { rect, .. } => rect.x,
+                    other => panic!("expected shape, got {other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(xs(&canvas), vec![10, 200]);
+
+        assert!(canvas.undo());
+        assert_eq!(xs(&canvas), vec![10, 100, 200]);
+        assert!(canvas.redo());
+        assert_eq!(xs(&canvas), vec![10, 200]);
+
+        // 新操作清空重做栈。
+        canvas.select_tool(ToolKind::Shape);
+        canvas.begin_draw(PhysicalPoint::new(300, 10));
+        canvas.update_draw(PhysicalPoint::new(300, 10), PhysicalPoint::new(340, 50));
+        canvas.finish_draw();
+        assert!(canvas.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn delete_selected_is_ignored_while_editing_or_drawing_and_keeps_step_numbers_unique() {
+        let mut canvas = AnnotationCanvas::default();
+        canvas.select_tool(ToolKind::Text);
+        canvas.begin_draw(PhysicalPoint::new(20, 20));
+        canvas.push_text_char('x');
+        assert!(!canvas.delete_selected(), "文字编辑中不应删除图元");
+        canvas.commit_text();
+
+        let mut steps = AnnotationCanvas::default();
+        steps.select_tool(ToolKind::Step);
+        steps.begin_draw(PhysicalPoint::new(30, 30));
+        steps.begin_draw(PhysicalPoint::new(60, 30));
+        assert_eq!(steps.items.len(), 2);
+        assert_eq!(steps.next_step, 3);
+        assert!(steps.delete_selected());
+        assert_eq!(steps.items.len(), 1);
+        steps.begin_draw(PhysicalPoint::new(90, 30));
+        let numbers: Vec<u32> = steps
+            .items
+            .iter()
+            .map(|item| match item {
+                Annotation::Step { number, .. } => *number,
+                other => panic!("expected step, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(numbers, vec![1, 3], "删除后新建序号不得重复");
+
+        // 草稿进行中忽略 Delete。
+        steps.select_tool(ToolKind::Shape);
+        steps.begin_draw(PhysicalPoint::new(10, 10));
+        assert!(!steps.delete_selected());
+    }
+
+    #[test]
+    fn select_step_at_selects_existing_without_adding_and_delete_keeps_next_number_unique() {
+        let mut canvas = AnnotationCanvas::default();
+        canvas.select_tool(ToolKind::Step);
+        canvas.begin_draw(PhysicalPoint::new(60, 60));
+        canvas.begin_draw(PhysicalPoint::new(160, 60));
+        assert_eq!(canvas.items.len(), 2);
+        assert_eq!(
+            canvas.active_step(),
+            Some((PhysicalPoint::new(160, 60), 36))
+        );
+
+        // 点击已有序号 2：只选中，不新增序号。
+        assert_eq!(canvas.select_step_at(PhysicalPoint::new(160, 60)), Some(1));
+        assert_eq!(canvas.items.len(), 2, "点击已有序号不得新增图元");
+        assert_eq!(
+            canvas.active_step(),
+            Some((PhysicalPoint::new(160, 60), 36))
+        );
+
+        // 选中后 Delete 删除序号 2，再创建的新序号为 3。
+        assert!(canvas.delete_selected());
+        assert_eq!(canvas.items.len(), 1);
+        canvas.begin_draw(PhysicalPoint::new(260, 60));
+        let numbers: Vec<u32> = canvas
+            .items
+            .iter()
+            .map(|item| match item {
+                Annotation::Step { number, .. } => *number,
+                other => panic!("expected step, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(numbers, vec![1, 3]);
+        // 点击空白位置（未命中任何序号）仍可继续选中或新建。
+        assert_eq!(canvas.select_step_at(PhysicalPoint::new(30, 200)), None);
     }
 }

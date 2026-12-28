@@ -10,6 +10,30 @@ use super::{MosaicEffect, StrokeMode};
 /// 12pt 在 96 DPI 下对应 16 物理像素；按点击所在显示器缩放换算，上限对应 48pt@300%。
 pub const LABEL_DEFAULT_FONT_PT: u32 = 12;
 
+/// 区域高亮默认半透明 alpha（与画笔高亮一致）。
+pub const HIGHLIGHT_ALPHA: u8 = 0x59;
+
+/// 区域高亮遮罩默认不透明度（百分比，5–100）。
+pub const HIGHLIGHT_DEFAULT_OPACITY: u8 = 50;
+
+/// 把聚光灯遮罩不透明度百分比（5–100）换算为 alpha；默认 50 对应 `0x80`。
+pub const fn spotlight_dim_alpha(opacity: u8) -> u8 {
+    let pct = if opacity < 5 {
+        5
+    } else if opacity > 100 {
+        100
+    } else {
+        opacity
+    } as u32;
+    ((pct * 255 + 50) / 100) as u8
+}
+
+/// 区域高亮默认遮罩 alpha：聚光灯选中区域保持原样，其余区域叠加黑色半透明遮罩。
+pub const HIGHLIGHT_DIM_ALPHA: u8 = spotlight_dim_alpha(HIGHLIGHT_DEFAULT_OPACITY);
+
+/// 文字背景填充默认底色：深色半透明，与标签深色底一致，保证默认主色可读。
+pub const TEXT_BACKGROUND_COLOR: Rgba = Rgba::new(0x00, 0x00, 0x00, 0xCC);
+
 /// pt → 物理像素。范围与配置、滑块保持一致（8–48pt，10–192px）。
 pub fn label_pt_to_px(pt: u32, scale: f32) -> u32 {
     ((pt.clamp(8, 48) as f32) * 4.0 / 3.0 * scale.clamp(1.0, 3.0))
@@ -36,6 +60,8 @@ pub const COLOR_PALETTE: [Rgba; 6] = [
 pub enum ToolKind {
     Shape,
     Pen,
+    /// 区域高亮：聚光灯遮罩，形状内保持原样、形状外黑色半透明压暗。
+    Highlight,
     Arrow,
     /// 直线：拖拽两个端点即提交，不进入连续折线态。
     Line,
@@ -203,6 +229,9 @@ pub struct TextEdit {
     pub bold: bool,
     pub italic: bool,
     pub outline: bool,
+    /// 文字背景填充颜色；`None` 表示不填充。
+    pub background: Option<Rgba>,
+    pub underline: bool,
 }
 
 impl TextEdit {
@@ -260,6 +289,13 @@ pub enum Annotation {
         filled: bool,
         corner_radius: f32,
     },
+    /// 聚光灯高亮：形状内部保持原样，形状外部覆盖黑色半透明遮罩；`opacity` 为遮罩不透明度（5–100）。
+    Spotlight {
+        kind: ShapeKind,
+        rect: PhysicalRect,
+        corner_radius: f32,
+        opacity: u8,
+    },
     Arrow {
         start: PhysicalPoint,
         end: PhysicalPoint,
@@ -290,6 +326,8 @@ pub enum Annotation {
         bold: bool,
         italic: bool,
         outline: bool,
+        background: Option<Rgba>,
+        underline: bool,
     },
     /// 圆点＋三角尾巴＋圆角文字框的标签；`dot` 为圆点中心。
     Label {

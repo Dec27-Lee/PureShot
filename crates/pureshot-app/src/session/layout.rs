@@ -99,7 +99,7 @@ impl CaptureSession {
         let mut buttons = [ToolbarButton {
             action: ToolbarAction::Pin,
             rect: PhysicalRect::default(),
-        }; 17];
+        }; 18];
         let mut qr_button = None;
         let mut dividers = [0i32; 2];
         let mut arrow_chevron_rect = PhysicalRect::default();
@@ -109,10 +109,10 @@ impl CaptureSession {
         let mut cx = bar_x + m.pad_x + m.grip_w;
         let by = bar_y + m.pad_y;
         for (i, &raw_action) in ToolbarAction::ALL.iter().enumerate() {
-            if i == 8 {
+            if i == 9 {
                 dividers[0] = cx + div_w / 2;
                 cx += div_w;
-            } else if i == 9 {
+            } else if i == 10 {
                 dividers[1] = cx + div_w / 2;
                 cx += div_w;
             }
@@ -124,9 +124,9 @@ impl CaptureSession {
             {
                 continue;
             }
-            let action = if i == 2 {
+            let action = if i == 3 {
                 ToolbarAction::Tool(self.arrow_group_tool)
-            } else if i == 3 {
+            } else if i == 4 {
                 ToolbarAction::Tool(self.text_group_tool)
             } else {
                 raw_action
@@ -136,10 +136,10 @@ impl CaptureSession {
                 rect: PhysicalRect::new(cx, by, m.btn_size as u32, m.btn_size as u32),
             };
             cx += m.btn_size;
-            if i == 2 {
+            if i == 3 {
                 arrow_chevron_rect = PhysicalRect::new(cx, by, chevron_w as u32, m.btn_size as u32);
                 cx += chevron_w;
-            } else if i == 3 {
+            } else if i == 4 {
                 text_chevron_rect = PhysicalRect::new(cx, by, chevron_w as u32, m.btn_size as u32);
                 cx += chevron_w;
             } else if raw_action == ToolbarAction::Translate {
@@ -231,8 +231,8 @@ impl CaptureSession {
         let gap_y = (8.0 * scale).round() as i32;
 
         let anchor_btn = match self.toolbar_menu {
-            ToolbarMenu::ArrowGroup => bar.buttons[2].rect,
-            ToolbarMenu::TextGroup => bar.buttons[3].rect,
+            ToolbarMenu::ArrowGroup => bar.buttons[3].rect,
+            ToolbarMenu::TextGroup => bar.buttons[4].rect,
             ToolbarMenu::TranslateLang => bar
                 .buttons
                 .iter()
@@ -479,6 +479,22 @@ impl CaptureSession {
                 specs.push(None);
                 push_colors(&mut specs);
             }
+            ToolKind::Highlight => {
+                // 聚光灯高亮使用形状、圆角与遮罩不透明度，不提供填充/描边/颜色控件。
+                specs.push(Some((StyleWidget::ShapeRect, sq)));
+                specs.push(Some((StyleWidget::ShapeEllipse, sq)));
+                if self.canvas.shape_kind == ShapeKind::Rect {
+                    specs.push(Some((
+                        StyleWidget::CornerRadiusBtn,
+                        (68.0 * scale).round() as i32,
+                    )));
+                }
+                specs.push(None);
+                specs.push(Some((
+                    StyleWidget::HighlightOpacityBtn,
+                    (70.0 * scale).round() as i32,
+                )));
+            }
             ToolKind::Pen | ToolKind::Line | ToolKind::Polyline => {
                 specs.push(Some((
                     StyleWidget::LineStylePill,
@@ -513,6 +529,8 @@ impl CaptureSession {
                 specs.push(Some((StyleWidget::TextBold, sq)));
                 specs.push(Some((StyleWidget::TextItalic, sq)));
                 specs.push(Some((StyleWidget::TextOutline, sq)));
+                specs.push(Some((StyleWidget::TextBackground, sq)));
+                specs.push(Some((StyleWidget::TextUnderline, sq)));
                 specs.push(None);
                 specs.push(Some((
                     StyleWidget::FontSizeBtn,
@@ -782,6 +800,13 @@ impl CaptureSession {
                         self.canvas.shape_corner_radius.min(100),
                         StyleWidget::CornerRadiusBtn,
                     ),
+                    SliderTarget::HighlightOpacity => (
+                        "遮罩",
+                        5,
+                        100,
+                        self.canvas.highlight_opacity as u32,
+                        StyleWidget::HighlightOpacityBtn,
+                    ),
                     SliderTarget::MosaicStrength => (
                         "强度",
                         4,
@@ -999,6 +1024,9 @@ impl CaptureSession {
             let value = min as f32 + t * (max - min) as f32;
             match target {
                 SliderTarget::CornerRadius => self.canvas.set_corner_radius(value.round() as u32),
+                SliderTarget::HighlightOpacity => {
+                    self.canvas.set_highlight_opacity(value.round() as u32)
+                }
                 SliderTarget::MainSize if self.canvas.active_tool == Some(ToolKind::Label) => {
                     self.canvas.set_label_font_pt(value.round() as u32);
                 }
@@ -1144,9 +1172,15 @@ impl CaptureSession {
                     &mut self.style_popover,
                     StylePopover::Slider(SliderTarget::CornerRadius),
                 ),
+                StyleWidget::HighlightOpacityBtn => toggle_pop(
+                    &mut self.style_popover,
+                    StylePopover::Slider(SliderTarget::HighlightOpacity),
+                ),
                 StyleWidget::TextBold => self.canvas.toggle_text_bold(),
                 StyleWidget::TextItalic => self.canvas.toggle_text_italic(),
                 StyleWidget::TextOutline => self.canvas.toggle_text_outline(),
+                StyleWidget::TextBackground => self.canvas.toggle_text_background(),
+                StyleWidget::TextUnderline => self.canvas.toggle_text_underline(),
                 StyleWidget::WatermarkTextPill => {
                     self.canvas.ensure_watermark();
                     self.canvas.editing_watermark = !self.canvas.editing_watermark;
@@ -1429,6 +1463,10 @@ impl CaptureSession {
                 self.style_popover = StylePopover::Slider(SliderTarget::CornerRadius);
                 return;
             }
+            Some(StyleWidget::HighlightOpacityBtn) => {
+                self.style_popover = StylePopover::Slider(SliderTarget::HighlightOpacity);
+                return;
+            }
             Some(StyleWidget::WatermarkOpacityBtn) => {
                 self.style_popover = StylePopover::Slider(SliderTarget::WatermarkOpacity);
                 return;
@@ -1444,6 +1482,7 @@ impl CaptureSession {
             let trigger_rect = bar.items.iter().find_map(|it| {
                 let matched = match target {
                     SliderTarget::CornerRadius => it.widget == StyleWidget::CornerRadiusBtn,
+                    SliderTarget::HighlightOpacity => it.widget == StyleWidget::HighlightOpacityBtn,
                     SliderTarget::MainSize => matches!(
                         it.widget,
                         StyleWidget::ThicknessBtn

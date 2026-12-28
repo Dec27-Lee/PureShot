@@ -546,14 +546,13 @@ impl Delegate {
                     Some(path) => format!("已保存：{}", path.display()),
                     None => "已保存：写入文件失败，图片仅贴到屏幕".to_string(),
                 };
-                show_info_alert(
-                    mtm,
-                    "长截图完成",
-                    &format!(
-                        "共 {} 帧，合成高度 {} 像素。\n{}",
-                        capture.frames, capture.stitched_height, saved_text
-                    ),
+                let (title, message) = long_capture::result_message(
+                    capture.frames,
+                    capture.stitched_height,
+                    capture.no_overlap,
+                    &saved_text,
                 );
+                show_info_alert(mtm, title, &message);
             }
             // 通道被主动清空或线程异常退出都按失败提示。
             _ => show_info_alert(

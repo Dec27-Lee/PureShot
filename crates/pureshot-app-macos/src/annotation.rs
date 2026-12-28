@@ -4,7 +4,7 @@
 //! - 矩形 / 椭圆：`ToolKind::Shape`，通过 [`AnnotationEditor::set_shape_kind`] 切换；
 //! - 直线：`ToolKind::Line`，落为两点折线；
 //! - 箭头：`ToolKind::Arrow`，实心三角箭头；
-//! - 高亮：`ToolKind::Pen`，本批用半透明粗描边矩形近似自由手绘高亮；
+//! - 高亮：`ToolKind::Highlight`，聚光灯语义——按形状与圆角保持内部原样、外部叠加黑色半透明遮罩；`ToolKind::Pen` 保留兼容的半透明粗描边近似；
 //! - 矩形马赛克：`ToolKind::Mosaic`，直接复用共享纯算法 `draw_mosaic_annotation`；
 //! - 文字：`ToolKind::Text`，点击位置经 [`AnnotationEditor::add_text`] 提交；
 //! - 序号：`ToolKind::Step`，点击位置经 [`AnnotationEditor::add_step`] 自动编号提交；
@@ -18,9 +18,11 @@
 //! 若调用方已持有物理像素坐标，用 `scale = 1.0` 构造。
 
 use pureshot_core::{PhysicalPoint, PhysicalRect, Rgba};
+use pureshot_ui::canvas::geometry::constrain_square;
 use pureshot_ui::canvas::{
-    draw_mosaic_annotation, label_pt_to_px, Annotation, ArrowStyle, LineStyle, MosaicEffect,
-    ShapeKind, StepFormat, StrokeMode, ToolKind, COLOR_PALETTE, LABEL_DEFAULT_FONT_PT,
+    draw_mosaic_annotation, label_pt_to_px, spotlight_dim_alpha, Annotation, ArrowStyle, LineStyle,
+    MosaicEffect, ShapeKind, StepFormat, StrokeMode, ToolKind, COLOR_PALETTE, HIGHLIGHT_ALPHA,
+    HIGHLIGHT_DEFAULT_OPACITY, LABEL_DEFAULT_FONT_PT,
 };
 use pureshot_ui::text::TextStyle;
 
@@ -29,10 +31,8 @@ use crate::render::text::TextEngine;
 
 /// 形状与直线的基础线宽（物理像素 @1x），随编辑器 `scale` 放大。
 const BASE_THICKNESS: f32 = 6.0;
-/// 高亮粗描边宽度（物理像素 @1x），对齐 Windows 画布的高亮线宽。
+/// 画笔高亮兼容近似的粗描边宽度（物理像素 @1x），对齐 Windows 画布的高亮线宽。
 const HIGHLIGHT_THICKNESS: f32 = 20.0;
-/// 高亮颜色 alpha，沿用 Windows 画布的 0x59。
-const HIGHLIGHT_ALPHA: u8 = 0x59;
 /// 矩形马赛克块大小，取 Windows 配置默认值（合法范围 4..=48）。
 const MOSAIC_STRENGTH: u32 = 14;
 /// 有效拖拽的最小边长（物理像素），小于该值视为误触，不产生图元。
@@ -188,7 +188,12 @@ impl AnnotationEditor {
     pub fn begin_drag(&mut self, x: f64, y: f64) {
         if !matches!(
             self.tool,
-            ToolKind::Shape | ToolKind::Pen | ToolKind::Arrow | ToolKind::Line | ToolKind::Mosaic
+            ToolKind::Shape
+                | ToolKind::Pen
+                | ToolKind::Highlight
+                | ToolKind::Arrow
+                | ToolKind::Line
+                | ToolKind::Mosaic
         ) {
             // 文字/序号/橡皮擦走点击提交；标签、水印与折线后续批次。
             return;
@@ -205,11 +210,23 @@ impl AnnotationEditor {
 
     /// 更新拖拽终点；没有进行中的拖拽时忽略。
     pub fn drag_to(&mut self, x: f64, y: f64) {
+        self.drag_to_with_modifier(x, y, false);
+    }
+
+    /// 更新拖拽终点并按修饰键约束形状（等价于 `drag_to` 的宽松入口）。
+    ///
+    /// 按住 Shift 拖拽矩形/椭圆或区域高亮时，终点在物理像素坐标下经
+    /// [`constrain_square`] 约束为等宽高等效点，得到正方形/正圆。
+    pub fn drag_to_with_modifier(&mut self, x: f64, y: f64, shift: bool) {
         let Some(point) = self.to_pixel(x, y) else {
             return;
         };
         if let Some(drag) = &mut self.drag {
-            drag.current = point;
+            drag.current = if shift && matches!(drag.tool, ToolKind::Shape | ToolKind::Highlight) {
+                constrain_square(drag.start, point)
+            } else {
+                point
+            };
         }
     }
 
@@ -244,10 +261,12 @@ impl AnnotationEditor {
             text,
             color: self.color,
             font_size: label_pt_to_px(LABEL_DEFAULT_FONT_PT, self.scale),
-            // 文字样式（粗体/斜体/描边）后续接入工具栏后再开放。
+            // 文字样式（粗体/斜体/描边、背景与下划线）后续接入工具栏后再开放。
             bold: false,
             italic: false,
             outline: false,
+            background: None,
+            underline: false,
         });
         true
     }
@@ -351,12 +370,35 @@ impl AnnotationEditor {
     /// 草稿只做实时预览，不进入历史；马赛克会直接改写位图像素。
     /// `engine` 只用于文字与序号数字，字体缓存由覆盖层持有。
     pub fn render(&self, bitmap: &mut Bitmap, engine: &mut TextEngine) {
+        let draft = self
+            .drag
+            .as_ref()
+            .and_then(|drag| self.build_annotation(drag));
+        // 多个聚光灯共用一张联合遮罩：在首个聚光灯的位置一次性绘制，避免后画遮罩覆盖先前高亮区域。
+        let masks: Vec<SpotlightMask> = self
+            .items
+            .iter()
+            .chain(draft.iter())
+            .filter_map(SpotlightMask::from_annotation)
+            .collect();
+        let mut masks_drawn = false;
         for item in &self.items {
+            if matches!(item, Annotation::Spotlight { .. }) {
+                if !masks_drawn {
+                    draw_spotlight_union(bitmap, &masks);
+                    masks_drawn = true;
+                }
+                continue;
+            }
             draw_annotation(bitmap, engine, item);
         }
-        if let Some(drag) = &self.drag {
-            if let Some(draft) = self.build_annotation(drag) {
-                draw_annotation(bitmap, engine, &draft);
+        if let Some(draft) = &draft {
+            if matches!(draft, Annotation::Spotlight { .. }) {
+                if !masks_drawn {
+                    draw_spotlight_union(bitmap, &masks);
+                }
+            } else {
+                draw_annotation(bitmap, engine, draft);
             }
         }
     }
@@ -389,8 +431,15 @@ impl AnnotationEditor {
                 filled: self.filled,
                 corner_radius: self.corner_radius * self.scale,
             }),
+            ToolKind::Highlight => long_enough(&rect).then_some(Annotation::Spotlight {
+                // 区域高亮：聚光灯图元，形状内保持原样、外部压暗；macOS 暂无遮罩不透明度控件，用默认值。
+                kind: self.shape_kind,
+                rect,
+                corner_radius: self.corner_radius * self.scale,
+                opacity: HIGHLIGHT_DEFAULT_OPACITY,
+            }),
             ToolKind::Pen => long_enough(&rect).then_some(Annotation::Shape {
-                // 高亮：本批用半透明粗描边矩形近似自由手绘高亮，厚度与实线固定。
+                // 兼容旧入口：保留半透明粗描边矩形近似，厚度与实线固定。
                 kind: ShapeKind::Rect,
                 rect,
                 color: Rgba::new(self.color.r, self.color.g, self.color.b, HIGHLIGHT_ALPHA),
@@ -468,6 +517,19 @@ fn hit_test(item: &Annotation, point: PhysicalPoint) -> bool {
                 }
             }
         }
+        Annotation::Spotlight { kind, rect, .. } => match kind {
+            ShapeKind::Rect => rect_contains_padded(*rect, px, py, 0.0),
+            ShapeKind::Ellipse => {
+                let rx = rect.width as f32 * 0.5;
+                let ry = rect.height as f32 * 0.5;
+                if rx < 0.5 || ry < 0.5 {
+                    return false;
+                }
+                let nx = (px - (rect.x as f32 + rx)) / rx;
+                let ny = (py - (rect.y as f32 + ry)) / ry;
+                (nx * nx + ny * ny).sqrt() <= 1.0
+            }
+        },
         Annotation::Arrow {
             start,
             end,
@@ -565,6 +627,12 @@ fn draw_annotation(bitmap: &mut Bitmap, engine: &mut TextEngine, item: &Annotati
             *filled,
             *corner_radius,
         ),
+        Annotation::Spotlight {
+            kind,
+            rect,
+            corner_radius,
+            opacity,
+        } => draw_spotlight(bitmap, *kind, *rect, *corner_radius, *opacity),
         Annotation::Arrow {
             start,
             end,
@@ -630,10 +698,38 @@ fn draw_annotation(bitmap: &mut Bitmap, engine: &mut TextEngine, item: &Annotati
             bold: _,
             italic: _,
             outline: _,
+            background,
+            underline,
         } => {
             let style = TextStyle::UiBody;
-            let scale = font_scale(style, *font_size as f32);
+            let font_px = *font_size as f32;
+            let scale = font_scale(style, font_px);
+            let width = engine.measure_width(text, style, scale);
+            let line_height = engine.line_height(style, scale);
+            let text_width = width.ceil().max(0.0) as i32;
+            let text_height = line_height.ceil().max(1.0) as i32;
+            // 顺序与 Windows 画布一致：背景矩形 → 正文 → 下划线；
+            // `fill_rect` 自带越界裁剪，半透明背景走 source-over 混合。
+            if let Some(background) = background {
+                if text_width > 0 {
+                    let pad_x = ((font_px * 0.18).round() as i32).max(1);
+                    let pad_y = ((font_px * 0.10).round() as i32).max(1);
+                    bitmap.fill_rect(
+                        pos.x.saturating_sub(pad_x),
+                        pos.y.saturating_sub(pad_y),
+                        text_width.saturating_add(pad_x.saturating_mul(2)),
+                        text_height.saturating_add(pad_y.saturating_mul(2)),
+                        *background,
+                    );
+                }
+            }
             engine.draw_text(bitmap, text, pos.x, pos.y, style, scale, *color);
+            if *underline && text_width > 0 {
+                let thickness = ((font_px * 0.07).round() as i32).max(1);
+                let offset = ((font_px * 0.08).round() as i32).max(1);
+                let y = pos.y.saturating_add(text_height).saturating_sub(offset);
+                bitmap.fill_rect(pos.x, y, text_width, thickness, *color);
+            }
         }
         Annotation::Step {
             center,
@@ -644,6 +740,124 @@ fn draw_annotation(bitmap: &mut Bitmap, engine: &mut TextEngine, item: &Annotati
         } => draw_step(bitmap, engine, *center, *number, *format, *color, *size),
         // 标签、画笔、水印：本批不绘制，留待后续批次。
         _ => {}
+    }
+}
+
+/// 聚光灯遮罩参数；同屏多个聚光灯取并集形成一张遮罩，并集外按最高不透明度压暗。
+#[derive(Clone, Copy)]
+struct SpotlightMask {
+    kind: ShapeKind,
+    rect: PhysicalRect,
+    corner_radius: f32,
+    opacity: u8,
+}
+
+impl SpotlightMask {
+    fn from_annotation(item: &Annotation) -> Option<Self> {
+        match item {
+            Annotation::Spotlight {
+                kind,
+                rect,
+                corner_radius,
+                opacity,
+            } => Some(Self {
+                kind: *kind,
+                rect: *rect,
+                corner_radius: *corner_radius,
+                opacity: *opacity,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// 聚光灯联合遮罩：任一形状内部保持原像素，所有形状并集外部叠加黑色半透明遮罩。
+fn draw_spotlight_union(bitmap: &mut Bitmap, masks: &[SpotlightMask]) {
+    let Some(largest) = masks.iter().map(|m| m.opacity).max() else {
+        return;
+    };
+    let dim = Rgba::new(0x00, 0x00, 0x00, spotlight_dim_alpha(largest));
+    for py in 0..bitmap.height as i32 {
+        for px in 0..bitmap.width as i32 {
+            let x = px as f32 + 0.5;
+            let y = py as f32 + 0.5;
+            let mut inside = 0.0f32;
+            for mask in masks {
+                let left = mask.rect.x as f32 - 1.0;
+                let top = mask.rect.y as f32 - 1.0;
+                let right = mask.rect.right() as f32 + 1.0;
+                let bottom = mask.rect.bottom() as f32 + 1.0;
+                if x < left || x > right || y < top || y > bottom {
+                    continue;
+                }
+                let coverage =
+                    spotlight_inside_coverage(mask.kind, mask.rect, mask.corner_radius, x, y);
+                if coverage > inside {
+                    inside = coverage;
+                    if inside >= 1.0 {
+                        break;
+                    }
+                }
+            }
+            let outside = 1.0 - inside;
+            if outside > 0.0 {
+                blend_coverage(bitmap, px, py, dim, outside);
+            }
+        }
+    }
+}
+
+/// 单个聚光灯高亮：形状内部保持原像素，形状外部叠加黑色半透明遮罩。
+fn draw_spotlight(
+    bitmap: &mut Bitmap,
+    kind: ShapeKind,
+    rect: PhysicalRect,
+    corner_radius: f32,
+    opacity: u8,
+) {
+    let mask = SpotlightMask {
+        kind,
+        rect,
+        corner_radius,
+        opacity,
+    };
+    draw_spotlight_union(bitmap, &[mask]);
+}
+
+/// 像素中心落在聚光灯形状内的抗锯齿覆盖率（0=完全在外，1=完全在内）。
+fn spotlight_inside_coverage(
+    kind: ShapeKind,
+    rect: PhysicalRect,
+    corner_radius: f32,
+    x: f32,
+    y: f32,
+) -> f32 {
+    match kind {
+        ShapeKind::Rect => {
+            let half_w = rect.width as f32 * 0.5;
+            let half_h = rect.height as f32 * 0.5;
+            let r = corner_radius.min(half_w.min(half_h));
+            let cx = rect.x as f32 + half_w;
+            let cy = rect.y as f32 + half_h;
+            let d = rounded_rect_distance(x, y, cx, cy, half_w, half_h, r);
+            (0.5 - d).clamp(0.0, 1.0)
+        }
+        ShapeKind::Ellipse => {
+            let rx = (rect.width as f32 * 0.5).max(1.0);
+            let ry = (rect.height as f32 * 0.5).max(1.0);
+            let cx = rect.x as f32 + rx;
+            let cy = rect.y as f32 + ry;
+            let nx = (x - cx) / rx;
+            let ny = (y - cy) / ry;
+            let norm = nx.hypot(ny);
+            if norm < 0.0001 {
+                return 1.0;
+            }
+            let gx = nx / rx;
+            let gy = ny / ry;
+            let signed = (norm - 1.0) / gx.hypot(gy);
+            (0.5 - signed).clamp(0.0, 1.0)
+        }
     }
 }
 
@@ -1308,6 +1522,17 @@ mod tests {
         editor.end_drag();
     }
 
+    fn drag_with_modifier(
+        editor: &mut AnnotationEditor,
+        from: (f64, f64),
+        to: (f64, f64),
+        shift: bool,
+    ) {
+        editor.begin_drag(from.0, from.1);
+        editor.drag_to_with_modifier(to.0, to.1, shift);
+        editor.end_drag();
+    }
+
     #[test]
     fn shape_rect_drag_draws_four_corners_and_keeps_center_clear() {
         let mut editor = AnnotationEditor::new(1.0);
@@ -1526,6 +1751,163 @@ mod tests {
     }
 
     #[test]
+    fn highlight_tool_builds_spotlight_and_dims_outside_only() {
+        let mut editor = AnnotationEditor::new(1.0);
+        editor.set_tool(ToolKind::Highlight);
+        editor.set_shape_kind(ShapeKind::Rect);
+        editor.set_corner_radius(8.0);
+        drag(&mut editor, (10.0, 10.0), (80.0, 60.0));
+        match &editor.items()[0] {
+            Annotation::Spotlight {
+                kind,
+                rect,
+                corner_radius,
+                opacity,
+            } => {
+                assert_eq!(*kind, ShapeKind::Rect);
+                assert_eq!(*rect, PhysicalRect::new(10, 10, 70, 50));
+                assert_eq!(*corner_radius, 8.0);
+                assert_eq!(*opacity, HIGHLIGHT_DEFAULT_OPACITY);
+            }
+            other => panic!("期望聚光灯高亮区域，实际 {other:?}"),
+        }
+
+        // 白色底图上验证：形状内部保持原像素，外部被黑色半透明遮罩压暗。
+        let mut bitmap = Bitmap::new(100, 80, WHITE);
+        let mut engine = TextEngine::new();
+        editor.render(&mut bitmap, &mut engine);
+        assert_eq!(bitmap.get(45, 35), Some(WHITE), "聚光灯内部保持原像素");
+        let outside = bitmap.get(5, 5).expect("外部像素");
+        let dim_alpha = spotlight_dim_alpha(HIGHLIGHT_DEFAULT_OPACITY) as u32;
+        let expected_dim = (WHITE.r as u32 * (255 - dim_alpha) + 127) / 255;
+        assert_eq!(outside.r, expected_dim as u8, "外部应叠加黑色半透明遮罩");
+        assert_eq!(outside.a, 255);
+        // 圆角外侧的包围盒角落同样属于形状外部，应被压暗。
+        assert_eq!(bitmap.get(10, 10).map(|p| p.r < WHITE.r), Some(true));
+
+        // 高亮沿用当前形状种类与圆角设置。
+        editor.set_shape_kind(ShapeKind::Ellipse);
+        drag(&mut editor, (10.0, 10.0), (80.0, 60.0));
+        assert!(matches!(
+            editor.items()[1],
+            Annotation::Spotlight {
+                kind: ShapeKind::Ellipse,
+                ..
+            }
+        ));
+
+        // 橡皮擦按形状区域命中聚光灯图元（椭圆：中心命中、包围盒角落不命中）。
+        let ellipse = &editor.items()[1];
+        assert!(
+            hit_test(ellipse, PhysicalPoint::new(45, 35)),
+            "椭圆聚光灯内部应可命中"
+        );
+        assert!(
+            !hit_test(ellipse, PhysicalPoint::new(12, 12)),
+            "椭圆聚光灯包围盒角落不应命中"
+        );
+        assert!(editor.erase_at(45.0, 35.0), "命中聚光灯后应可删除");
+        assert_eq!(editor.items().len(), 1);
+    }
+
+    #[test]
+    fn multiple_spotlights_form_union_without_covering_earlier_regions() {
+        let mut editor = AnnotationEditor::new(1.0);
+        editor.set_tool(ToolKind::Highlight);
+        drag(&mut editor, (10.0, 10.0), (50.0, 50.0));
+        drag(&mut editor, (80.0, 10.0), (120.0, 50.0));
+        let mut bitmap = Bitmap::new(140, 80, WHITE);
+        let mut engine = TextEngine::new();
+        editor.render(&mut bitmap, &mut engine);
+        assert_eq!(bitmap.get(30, 30), Some(WHITE), "第一个高亮区域不得被覆盖");
+        assert_eq!(bitmap.get(100, 30), Some(WHITE), "第二个高亮区域保持原样");
+        let outside = bitmap.get(70, 70).expect("并集外像素");
+        let dim_alpha = spotlight_dim_alpha(HIGHLIGHT_DEFAULT_OPACITY) as u32;
+        let expected_dim = (WHITE.r as u32 * (255 - dim_alpha) + 127) / 255;
+        assert_eq!(outside.r, expected_dim as u8, "并集外只压暗一次");
+    }
+
+    #[test]
+    fn shift_drag_constrains_shape_and_highlight_to_square() {
+        let mut editor = AnnotationEditor::new(1.0);
+        editor.set_tool(ToolKind::Shape);
+        editor.set_shape_kind(ShapeKind::Rect);
+        drag_with_modifier(&mut editor, (10.0, 10.0), (90.0, 40.0), true);
+        match &editor.items()[0] {
+            Annotation::Shape { rect, .. } => {
+                assert_eq!(*rect, PhysicalRect::new(10, 10, 80, 80));
+            }
+            other => panic!("期望矩形标注，实际 {other:?}"),
+        }
+
+        editor.set_shape_kind(ShapeKind::Ellipse);
+        drag_with_modifier(&mut editor, (10.0, 10.0), (30.0, 70.0), true);
+        match &editor.items()[1] {
+            Annotation::Shape {
+                kind: ShapeKind::Ellipse,
+                rect,
+                ..
+            } => {
+                assert_eq!(*rect, PhysicalRect::new(10, 10, 60, 60));
+            }
+            other => panic!("期望椭圆标注，实际 {other:?}"),
+        }
+
+        editor.set_tool(ToolKind::Highlight);
+        drag_with_modifier(&mut editor, (60.0, 60.0), (20.0, 40.0), true);
+        match &editor.items()[2] {
+            Annotation::Spotlight { rect, .. } => {
+                assert_eq!(*rect, PhysicalRect::new(20, 20, 40, 40));
+            }
+            other => panic!("期望聚光灯高亮标注，实际 {other:?}"),
+        }
+
+        // 约束在物理像素坐标下进行：Retina 视图点先换算再取等宽高。
+        let mut retina = AnnotationEditor::new(2.0);
+        retina.set_tool(ToolKind::Shape);
+        drag_with_modifier(&mut retina, (5.0, 5.0), (25.0, 20.0), true);
+        match &retina.items()[0] {
+            Annotation::Shape { rect, .. } => {
+                assert_eq!(*rect, PhysicalRect::new(10, 10, 40, 40));
+            }
+            other => panic!("期望矩形标注，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drag_without_shift_keeps_free_dimensions_and_ignores_arrow_constraint() {
+        let mut editor = AnnotationEditor::new(1.0);
+        editor.set_tool(ToolKind::Shape);
+        drag_with_modifier(&mut editor, (10.0, 10.0), (90.0, 40.0), false);
+        match &editor.items()[0] {
+            Annotation::Shape { rect, .. } => {
+                assert_eq!(*rect, PhysicalRect::new(10, 10, 80, 30));
+            }
+            other => panic!("期望矩形标注，实际 {other:?}"),
+        }
+
+        editor.set_tool(ToolKind::Highlight);
+        drag_with_modifier(&mut editor, (10.0, 10.0), (90.0, 40.0), false);
+        match &editor.items()[1] {
+            Annotation::Spotlight { rect, .. } => {
+                assert_eq!(*rect, PhysicalRect::new(10, 10, 80, 30));
+            }
+            other => panic!("期望聚光灯高亮标注，实际 {other:?}"),
+        }
+
+        // 箭头不应用正方形约束：端点保持原拖拽点。
+        editor.set_tool(ToolKind::Arrow);
+        drag_with_modifier(&mut editor, (10.0, 10.0), (90.0, 40.0), true);
+        match &editor.items()[2] {
+            Annotation::Arrow { start, end, .. } => {
+                assert_eq!(*start, PhysicalPoint::new(10, 10));
+                assert_eq!(*end, PhysicalPoint::new(90, 40));
+            }
+            other => panic!("期望箭头标注，实际 {other:?}"),
+        }
+    }
+
+    #[test]
     fn unsupported_tools_are_ignored_this_batch() {
         for tool in [
             ToolKind::Label,
@@ -1563,12 +1945,16 @@ mod tests {
                 bold,
                 italic,
                 outline,
+                background,
+                underline,
             } => {
                 assert_eq!(*pos, PhysicalPoint::new(10, 12));
                 assert_eq!(text, "Hi");
                 assert_eq!(*color, PALETTE_RED);
                 assert_eq!(*font_size, label_pt_to_px(LABEL_DEFAULT_FONT_PT, 1.0));
                 assert!(!bold && !italic && !outline);
+                assert_eq!(*background, None);
+                assert!(!*underline);
             }
             other => panic!("期望文字标注，实际 {other:?}"),
         }
@@ -1591,6 +1977,96 @@ mod tests {
             }
         }
         assert!(changed > 0, "文字区域没有出现非背景像素");
+    }
+
+    #[test]
+    fn text_background_and_underline_render_and_default_stays_unchanged() {
+        use pureshot_ui::canvas::TEXT_BACKGROUND_COLOR;
+
+        let font_size = 16u32;
+        let pos = PhysicalPoint::new(20, 15);
+        let style = TextStyle::UiBody;
+        let scale = font_scale(style, font_size as f32);
+        let mut metrics = TextEngine::new();
+        let width = metrics.measure_width("Hi", style, scale);
+        let line_height = metrics.line_height(style, scale).ceil() as i32;
+        let pad_x = ((font_size as f32 * 0.18).round() as i32).max(1);
+        let pad_y = ((font_size as f32 * 0.10).round() as i32).max(1);
+        let underline_offset = ((font_size as f32 * 0.08).round() as i32).max(1);
+        let underline_y = pos.y + line_height - underline_offset;
+        let text = "Hi".to_string();
+
+        // 默认（None/false）：背景外扩容区保持白底，下划线位置不出现主色条。
+        let mut plain = AnnotationEditor::new(1.0);
+        plain.items.push(Annotation::Text {
+            pos,
+            text: text.clone(),
+            color: PALETTE_RED,
+            font_size,
+            bold: false,
+            italic: false,
+            outline: false,
+            background: None,
+            underline: false,
+        });
+        let mut bitmap = Bitmap::new(200, 60, WHITE);
+        let mut engine = TextEngine::new();
+        plain.render(&mut bitmap, &mut engine);
+        assert_eq!(
+            bitmap.get(pos.x - pad_x, pos.y - pad_y),
+            Some(WHITE),
+            "未启用背景时外扩容区应保持底色"
+        );
+        assert_ne!(
+            bitmap.get(pos.x + 1, underline_y),
+            Some(PALETTE_RED),
+            "未启用下划线时不应出现下划线条"
+        );
+
+        // 开启深色半透明背景与下划线：按共享默认底色与文字色绘制。
+        let mut styled = AnnotationEditor::new(1.0);
+        styled.items.push(Annotation::Text {
+            pos,
+            text,
+            color: PALETTE_RED,
+            font_size,
+            bold: false,
+            italic: false,
+            outline: false,
+            background: Some(TEXT_BACKGROUND_COLOR),
+            underline: true,
+        });
+        let mut bitmap = Bitmap::new(200, 60, WHITE);
+        let mut engine = TextEngine::new();
+        styled.render(&mut bitmap, &mut engine);
+        // TEXT_BACKGROUND_COLOR (0,0,0,0xCC) 在白色底上 source-over 混合得 51。
+        let blended_bg = Rgba::new(51, 51, 51, 255);
+        assert_eq!(
+            bitmap.get(pos.x - pad_x, pos.y - pad_y),
+            Some(blended_bg),
+            "背景填充应覆盖文字外扩容区并做半透明混合"
+        );
+        assert_eq!(
+            bitmap.get(pos.x - pad_x - 1, pos.y - pad_y),
+            Some(WHITE),
+            "背景填充不应超出外扩容区"
+        );
+        assert_eq!(
+            bitmap.get(pos.x + 1, underline_y),
+            Some(PALETTE_RED),
+            "下划线应使用文字色绘制在行框下方"
+        );
+        let mut has_text_ink = false;
+        for y in pos.y..underline_y {
+            for x in pos.x..pos.x + width.ceil() as i32 {
+                if let Some(pixel) = bitmap.get(x, y) {
+                    if pixel.r > pixel.g {
+                        has_text_ink = true;
+                    }
+                }
+            }
+        }
+        assert!(has_text_ink, "文字正文应绘制在背景之上");
     }
 
     #[test]

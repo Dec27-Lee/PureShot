@@ -37,12 +37,16 @@ pub struct AnnotationPrefs {
     pub shape_kind: ShapeKind,
     pub shape_filled: bool,
     pub shape_corner_radius: u32,
+    /// 区域高亮聚光灯遮罩不透明度（百分比，5–100）。
+    pub highlight_opacity: u8,
     pub line_style: LineStyle,
     pub arrow_style: ArrowStyle,
     pub text_size: u32,
     pub text_bold: bool,
     pub text_italic: bool,
     pub text_outline: bool,
+    pub text_background: bool,
+    pub text_underline: bool,
     pub label_font_pt: u32,
     /// 标签文字框底色，与主颜色独立记忆，避免红字落在深底上难以辨认。
     pub label_box_color: Rgba,
@@ -73,12 +77,15 @@ impl Default for AnnotationPrefs {
             shape_kind: ShapeKind::Rect,
             shape_filled: false,
             shape_corner_radius: 0,
+            highlight_opacity: 50,
             line_style: LineStyle::Solid,
             arrow_style: ArrowStyle::OpenSingle,
             text_size: 50,
             text_bold: true,
             text_italic: false,
             text_outline: true,
+            text_background: false,
+            text_underline: false,
             label_font_pt: 12,
             label_box_color: LABEL_BOX_COLOR,
             step_format: StepFormat::Arabic,
@@ -109,6 +116,7 @@ impl AnnotationPrefs {
     pub fn clamp_numeric_fields(&mut self) {
         self.thickness = self.thickness.clamp(1, 100);
         self.shape_corner_radius = self.shape_corner_radius.min(200);
+        self.highlight_opacity = self.highlight_opacity.clamp(5, 100);
         self.text_size = self.text_size.clamp(12, 80);
         self.label_font_pt = self.label_font_pt.clamp(8, 48);
         self.step_size = self.step_size.clamp(18, 90);
@@ -320,6 +328,7 @@ mod tests {
         assert_eq!(prefs.step_format, StepFormat::Arabic);
         assert_eq!(prefs.mosaic_effect, MosaicEffect::Pixelate);
         assert_eq!(prefs.watermark_text, "仅供内部使用");
+        assert_eq!(prefs.highlight_opacity, 50);
         assert_eq!(prefs.watermark_opacity, 28);
         assert_eq!(prefs.watermark_angle, -30);
         assert_eq!(prefs.arrow_group_tool, "arrow");
@@ -410,6 +419,7 @@ mod tests {
         let mut prefs = AnnotationPrefs {
             thickness: 0,
             shape_corner_radius: 999,
+            highlight_opacity: 0,
             text_size: 1,
             label_font_pt: 200,
             step_size: 1,
@@ -424,6 +434,7 @@ mod tests {
         prefs.clamp_numeric_fields();
         assert_eq!(prefs.thickness, 1);
         assert_eq!(prefs.shape_corner_radius, 200);
+        assert_eq!(prefs.highlight_opacity, 5);
         assert_eq!(prefs.text_size, 12);
         assert_eq!(prefs.label_font_pt, 48);
         assert_eq!(prefs.step_size, 18);

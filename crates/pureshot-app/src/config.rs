@@ -780,6 +780,10 @@ impl AppConfig {
             a.shape_corner_radius
         ));
         out.push_str(&format!(
+            "anno_highlight_opacity = {}\n",
+            a.highlight_opacity
+        ));
+        out.push_str(&format!(
             "anno_line_style = \"{}\"\n",
             line_style_key(a.line_style)
         ));
@@ -791,6 +795,8 @@ impl AppConfig {
         out.push_str(&format!("anno_text_bold = {}\n", a.text_bold));
         out.push_str(&format!("anno_text_italic = {}\n", a.text_italic));
         out.push_str(&format!("anno_text_outline = {}\n", a.text_outline));
+        out.push_str(&format!("anno_text_background = {}\n", a.text_background));
+        out.push_str(&format!("anno_text_underline = {}\n", a.text_underline));
         out.push_str(&format!("anno_label_font_pt = {}\n", a.label_font_pt));
         out.push_str(&format!(
             "anno_label_box_color = \"{}\"\n",
@@ -1156,6 +1162,11 @@ impl AppConfig {
                         cfg.annotation.shape_corner_radius = n;
                     }
                 }
+                "anno_highlight_opacity" => {
+                    if let Ok(n) = val.parse::<u8>() {
+                        cfg.annotation.highlight_opacity = n;
+                    }
+                }
                 "anno_line_style" => {
                     cfg.annotation.line_style = parse_line_style(&unescape_toml(val));
                 }
@@ -1180,6 +1191,16 @@ impl AppConfig {
                 "anno_text_outline" => {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.annotation.text_outline = b;
+                    }
+                }
+                "anno_text_background" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.annotation.text_background = b;
+                    }
+                }
+                "anno_text_underline" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.annotation.text_underline = b;
                     }
                 }
                 "anno_label_font_pt" => {
@@ -1769,12 +1790,15 @@ mod tests {
                 shape_kind: ShapeKind::Ellipse,
                 shape_filled: true,
                 shape_corner_radius: 18,
+                highlight_opacity: 65,
                 line_style: LineStyle::DashDot,
                 arrow_style: ArrowStyle::FilledDouble,
                 text_size: 32,
                 text_bold: false,
                 text_italic: true,
                 text_outline: false,
+                text_background: true,
+                text_underline: true,
                 label_font_pt: 20,
                 label_box_color: Rgba::new(0x12, 0x34, 0x56, 0xFF),
                 step_format: StepFormat::Roman,
@@ -2133,6 +2157,46 @@ mod tests {
         cfg.annotation.arrow_group_tool = "line".into();
         let parsed = AppConfig::from_toml_str(&cfg.to_toml_string());
         assert_eq!(parsed.annotation.arrow_group_tool, "line");
+        assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn annotation_text_background_and_underline_default_false_and_roundtrip() {
+        // 缺省或旧配置里没有这两个键时保持 false，旧行为不变。
+        let defaults = AppConfig::from_toml_str("");
+        assert!(!defaults.annotation.text_background);
+        assert!(!defaults.annotation.text_underline);
+        let legacy = AppConfig::from_toml_str("anno_text_outline = true\n");
+        assert!(!legacy.annotation.text_background);
+        assert!(!legacy.annotation.text_underline);
+
+        // true 时能完整写入并读回。
+        let mut cfg = AppConfig::default();
+        cfg.annotation.text_background = true;
+        cfg.annotation.text_underline = true;
+        let toml = cfg.to_toml_string();
+        assert!(toml.contains("anno_text_background = true\n"));
+        assert!(toml.contains("anno_text_underline = true\n"));
+        let parsed = AppConfig::from_toml_str(&toml);
+        assert!(parsed.annotation.text_background);
+        assert!(parsed.annotation.text_underline);
+        assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn annotation_highlight_opacity_defaults_to_50_and_roundtrips() {
+        // 缺省或旧配置没有该键时保持默认 50%，与聚光灯默认 alpha 0x80 一致。
+        let defaults = AppConfig::from_toml_str("");
+        assert_eq!(defaults.annotation.highlight_opacity, 50);
+        let legacy = AppConfig::from_toml_str("anno_shape_kind = \"rect\"\n");
+        assert_eq!(legacy.annotation.highlight_opacity, 50);
+
+        let mut cfg = AppConfig::default();
+        cfg.annotation.highlight_opacity = 80;
+        let toml = cfg.to_toml_string();
+        assert!(toml.contains("anno_highlight_opacity = 80\n"));
+        let parsed = AppConfig::from_toml_str(&toml);
+        assert_eq!(parsed.annotation.highlight_opacity, 80);
         assert_eq!(parsed, cfg);
     }
 }

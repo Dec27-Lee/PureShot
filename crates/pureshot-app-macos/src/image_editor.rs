@@ -263,7 +263,7 @@ fn shortcut_action(key_code: u16, shift: bool) -> Option<ShortcutAction> {
         )),
         20 => Some(ShortcutAction::Annotate(ToolKind::Arrow, None)),
         21 => Some(ShortcutAction::Annotate(ToolKind::Line, None)),
-        23 => Some(ShortcutAction::Annotate(ToolKind::Pen, None)), // 高亮
+        23 => Some(ShortcutAction::Annotate(ToolKind::Highlight, None)), // 高亮
         22 => Some(ShortcutAction::Annotate(ToolKind::Mosaic, None)),
         26 => Some(ShortcutAction::Annotate(ToolKind::Text, None)),
         28 => Some(ShortcutAction::Annotate(ToolKind::Step, None)),
@@ -977,7 +977,11 @@ define_class!(
             }
             // 拖出图片区域时保留最后一个有效终点，不把越界坐标写进图元。
             if let Some((x, y)) = self.image_point(event) {
-                ivars.editor.borrow_mut().drag_to(x, y);
+                let shift = event.modifierFlags().contains(NSEventModifierFlags::Shift);
+                ivars
+                    .editor
+                    .borrow_mut()
+                    .drag_to_with_modifier(x, y, shift);
                 self.refresh();
             }
         }
@@ -1435,7 +1439,7 @@ impl EditorView {
             ToolbarButton::Ellipse => self.select_tool(ToolKind::Shape, Some(ShapeKind::Ellipse)),
             ToolbarButton::Arrow => self.select_tool(ToolKind::Arrow, None),
             ToolbarButton::Line => self.select_tool(ToolKind::Line, None),
-            ToolbarButton::Highlight => self.select_tool(ToolKind::Pen, None),
+            ToolbarButton::Highlight => self.select_tool(ToolKind::Highlight, None),
             ToolbarButton::Mosaic => self.select_tool(ToolKind::Mosaic, None),
             ToolbarButton::Text => self.select_tool(ToolKind::Text, None),
             ToolbarButton::Step => self.select_tool(ToolKind::Step, None),
@@ -1483,6 +1487,7 @@ impl EditorView {
                 editor.tool(),
                 ToolKind::Shape
                     | ToolKind::Pen
+                    | ToolKind::Highlight
                     | ToolKind::Arrow
                     | ToolKind::Line
                     | ToolKind::Mosaic
@@ -1751,7 +1756,7 @@ fn toolbar_button_active(
         ToolbarButton::Ellipse => tool == ToolKind::Shape && shape == ShapeKind::Ellipse,
         ToolbarButton::Arrow => tool == ToolKind::Arrow,
         ToolbarButton::Line => tool == ToolKind::Line,
-        ToolbarButton::Highlight => tool == ToolKind::Pen,
+        ToolbarButton::Highlight => tool == ToolKind::Highlight,
         ToolbarButton::Mosaic => tool == ToolKind::Mosaic,
         ToolbarButton::Text => tool == ToolKind::Text,
         ToolbarButton::Step => tool == ToolKind::Step,
@@ -1798,9 +1803,12 @@ fn draw_toolbar_icon(
             stroke_segment((cx - 8.0, cy + 7.0), (cx + 8.0, cy - 7.0), &ink, 1.8);
         }
         ToolbarButton::Highlight => {
-            // 高亮：半透明黄色粗横线，对应画布上的高亮描边。
-            let highlight = srgb_color(1.0, 0.83, 0.28, 0.9);
-            stroke_segment((cx - 8.0, cy), (cx + 8.0, cy), &highlight, 5.0);
+            // 区域高亮：半透明黄色填充矩形 + 边框，对应画布上的高亮区域。
+            let frame = NSRect::new(NSPoint::new(cx - 8.0, cy - 6.0), NSSize::new(16.0, 12.0));
+            let path = NSBezierPath::bezierPathWithRect(frame);
+            srgb_color(1.0, 0.83, 0.28, 0.45).setFill();
+            path.fill();
+            stroke_path(&path, &srgb_color(1.0, 0.83, 0.28, 0.95), 1.4);
         }
         ToolbarButton::Mosaic => draw_mosaic_icon(cx, cy),
         ToolbarButton::Text => draw_centered_glyph("T", rect, 15.0, &ink),
@@ -2177,7 +2185,7 @@ mod tests {
         );
         assert_eq!(
             shortcut_action(23, false),
-            Some(ShortcutAction::Annotate(ToolKind::Pen, None))
+            Some(ShortcutAction::Annotate(ToolKind::Highlight, None))
         );
         assert_eq!(
             shortcut_action(22, false),

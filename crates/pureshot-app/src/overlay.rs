@@ -1527,6 +1527,16 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
         }
     }
 
+    // 删除当前选中的已提交标注图元（Delete 与 Backspace 等价）；
+    // 文本输入、尺寸编辑与连续折线守卫分支已在前面优先拦截，Backspace 在折线绘制中仍用于撤回折点。
+    if (vk == VK_DELETE.0 || vk == VK_BACK.0)
+        && !ctrl_down
+        && shared.session.canvas.delete_selected()
+    {
+        shared.invalidate_all();
+        return;
+    }
+
     match vk {
         x if x == VK_ESCAPE.0 => {
             if shared.session.toolbar_menu != ToolbarMenu::None {

@@ -159,6 +159,37 @@ pub struct ScrollCapture {
     pub frames: usize,
     /// 合成图高度（像素）。
     pub stitched_height: u32,
+    /// 是否因画面无重叠（滚动过快）提前结束；仍保留已拼接部分。
+    pub no_overlap: bool,
+}
+
+/// 生成长截图完成提示的标题与正文（纯函数，便于单测）。
+///
+/// `no_overlap` 为真时使用滚动过快的区分文案，提醒用户结果只保留了已拼接部分；
+/// 正常到底或达到帧数上限时保持原有文案。`saved_text` 由壳层按保存结果生成。
+pub fn result_message(
+    frames: usize,
+    stitched_height: u32,
+    no_overlap: bool,
+    saved_text: &str,
+) -> (&'static str, String) {
+    if no_overlap {
+        (
+            "长截图完成（滚动过快）",
+            format!(
+                "滚动过快或画面无重叠，已保留已拼接部分（共 {} 帧，合成高度 {} 像素）。\n{}",
+                frames, stitched_height, saved_text
+            ),
+        )
+    } else {
+        (
+            "长截图完成",
+            format!(
+                "共 {} 帧，合成高度 {} 像素。\n{}",
+                frames, stitched_height, saved_text
+            ),
+        )
+    }
 }
 
 /// 在指定显示器的局部选区内执行滚动长截图。
@@ -166,7 +197,9 @@ pub struct ScrollCapture {
 /// `region` 为显示器局部点坐标 `(x, y, width, height)`，`max_frames` 为帧数上限
 /// （含首帧，超过 [`MAX_CAPTURE_FRAMES`] 会被收紧）。无辅助功能/屏幕录制权限、
 /// 显示器不存在、选区非法、首帧抓取失败、帧尺寸中途变化或合成图导出失败时
-/// 返回 `None`；画面不再变化（已到底或无可滚动内容）时正常结束并返回已拼接结果。
+/// 返回 `None`；画面不再变化（已到底或无可滚动内容）时正常结束并返回已拼接结果；
+/// 画面无重叠（滚动过快）时同样返回已拼接结果，并把 [`ScrollCapture::no_overlap`]
+/// 置为 `true`。
 pub fn capture_scrolling(
     display_id: u32,
     region: (f64, f64, f64, f64),
@@ -188,6 +221,7 @@ pub fn capture_scrolling(
     let first_bitmap = Bitmap::from_cg_image(&first.image)?;
     let mut stitcher = ScrollStitcher::new(&frame_from_bitmap(first_bitmap));
     let settle = Duration::from_millis(clamp_settle_ms(SCROLL_SETTLE_MS));
+    let mut no_overlap = false;
 
     while stitcher.stitched_frames() < max_frames {
         scroll_down(SCROLL_LINES_PER_STEP);
@@ -203,8 +237,13 @@ pub fn capture_scrolling(
         match stitcher.add_frame(&frame_from_bitmap(bitmap)) {
             // 有新内容进入画面，继续滚动。
             StitchUpdate::Appended { .. } => {}
-            // 画面没动（已到底或光标不在可滚动区域）或滚动幅度过大无重叠，正常结束。
-            StitchUpdate::Unchanged | StitchUpdate::NoOverlap => break,
+            // 画面没动（已到底或光标不在可滚动区域）：正常结束。
+            StitchUpdate::Unchanged => break,
+            // 滚动幅度过大或画面无重叠：提前结束并保留已拼接部分，由壳层区分提示。
+            StitchUpdate::NoOverlap => {
+                no_overlap = true;
+                break;
+            }
             // 帧尺寸在采集过程中变化（如切换分辨率/显示器），视为拼接失败。
             StitchUpdate::SizeMismatch => return None,
         }
@@ -223,6 +262,7 @@ pub fn capture_scrolling(
         image,
         frames: stitcher.stitched_frames(),
         stitched_height: height,
+        no_overlap,
     })
 }
 
@@ -273,6 +313,25 @@ mod tests {
             capture_rect_from_region((1320.0, 680.0, 600.0, 400.0), 1920.0, 1080.0),
             Some((1320, 680, 600, 400))
         );
+    }
+
+    #[test]
+    fn result_message_distinguishes_no_overlap_and_keeps_saved_text() {
+        let saved = "已保存：/tmp/shot.png";
+        let (normal_title, normal_body) = result_message(4, 1200, false, saved);
+        assert_eq!(normal_title, "长截图完成");
+        assert!(normal_body.contains("共 4 帧，合成高度 1200 像素。"));
+        assert!(normal_body.contains(saved));
+        assert!(!normal_body.contains("滚动过快"));
+
+        let (no_overlap_title, no_overlap_body) = result_message(4, 1200, true, saved);
+        assert_eq!(no_overlap_title, "长截图完成（滚动过快）");
+        assert!(no_overlap_body.contains("滚动过快或画面无重叠"));
+        assert!(no_overlap_body.contains("已保留已拼接部分"));
+        assert!(no_overlap_body.contains("共 4 帧，合成高度 1200 像素"));
+        assert!(no_overlap_body.contains(saved));
+        assert_ne!(normal_title, no_overlap_title);
+        assert_ne!(normal_body, no_overlap_body);
     }
 
     #[test]
