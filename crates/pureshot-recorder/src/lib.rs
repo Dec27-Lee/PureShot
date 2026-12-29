@@ -18,11 +18,15 @@ use pureshot_core::CapturedFrame;
 pub use trim::{export_trim, TrimProgress, TrimRequest};
 
 /// 录屏音频来源与设备选择；设备 ID 为空表示跟随系统默认。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AudioSelection {
     pub source: AudioSource,
     pub speaker_id: Option<String>,
     pub microphone_id: Option<String>,
+    /// 系统声音增益（dB，-24..=24），默认 0。
+    pub system_gain_db: f32,
+    /// 麦克风增益（dB，-24..=24），默认 0。
+    pub mic_gain_db: f32,
 }
 
 impl AudioSelection {
@@ -31,7 +35,16 @@ impl AudioSelection {
             source,
             speaker_id: None,
             microphone_id: None,
+            system_gain_db: 0.0,
+            mic_gain_db: 0.0,
         }
+    }
+
+    /// 设置系统声音与麦克风增益（dB）。
+    pub fn with_gains(mut self, system_gain_db: f32, mic_gain_db: f32) -> Self {
+        self.system_gain_db = system_gain_db;
+        self.mic_gain_db = mic_gain_db;
+        self
     }
 }
 
@@ -69,6 +82,189 @@ impl RecordFormat {
         match self {
             Self::Mp4 => "mp4",
             Self::Gif => "gif",
+        }
+    }
+}
+
+/// 录屏视频编码器：H.264（兼容性最好，默认）或 H.265（HEVC，体积更小）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    H265,
+}
+
+impl VideoCodec {
+    pub const ALL: [Self; 2] = [Self::H264, Self::H265];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::H265 => "H.265",
+        }
+    }
+
+    /// 配置文件中保存的字符串键。
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::H265 => "h265",
+        }
+    }
+
+    /// 从配置字符串解析；非法值回落到 H.264。
+    pub fn from_key(key: &str) -> Self {
+        let k = key.trim();
+        if k.eq_ignore_ascii_case("h265") || k.eq_ignore_ascii_case("hevc") {
+            Self::H265
+        } else {
+            Self::H264
+        }
+    }
+}
+
+/// 录屏画质档位（映射目标码率倍率）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EncodeQuality {
+    Low,
+    #[default]
+    Balanced,
+    High,
+}
+
+impl EncodeQuality {
+    pub const ALL: [Self; 3] = [Self::Low, Self::Balanced, Self::High];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Low => "低",
+            Self::Balanced => "标准",
+            Self::High => "高",
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Balanced => "balanced",
+            Self::High => "high",
+        }
+    }
+
+    /// 从配置字符串解析；非法值回落到 balanced。
+    pub fn from_key(key: &str) -> Self {
+        let k = key.trim();
+        if k.eq_ignore_ascii_case("low") {
+            Self::Low
+        } else if k.eq_ignore_ascii_case("high") {
+            Self::High
+        } else {
+            Self::Balanced
+        }
+    }
+
+    /// 目标码率倍率：低 0.5× / 标准 1× / 高 2×。
+    pub const fn bitrate_scale(self) -> f64 {
+        match self {
+            Self::Low => 0.5,
+            Self::Balanced => 1.0,
+            Self::High => 2.0,
+        }
+    }
+}
+
+/// 录屏编码预设（映射目标码率倍率）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EncodingPreset {
+    Speed,
+    #[default]
+    Balanced,
+    Quality,
+}
+
+impl EncodingPreset {
+    pub const ALL: [Self; 3] = [Self::Speed, Self::Balanced, Self::Quality];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Speed => "速度",
+            Self::Balanced => "均衡",
+            Self::Quality => "质量",
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Speed => "speed",
+            Self::Balanced => "balanced",
+            Self::Quality => "quality",
+        }
+    }
+
+    /// 从配置字符串解析；非法值回落到 balanced。
+    pub fn from_key(key: &str) -> Self {
+        let k = key.trim();
+        if k.eq_ignore_ascii_case("speed") {
+            Self::Speed
+        } else if k.eq_ignore_ascii_case("quality") {
+            Self::Quality
+        } else {
+            Self::Balanced
+        }
+    }
+
+    /// 目标码率倍率：速度 0.8× / 均衡 1× / 质量 1.25×。
+    pub const fn bitrate_scale(self) -> f64 {
+        match self {
+            Self::Speed => 0.8,
+            Self::Balanced => 1.0,
+            Self::Quality => 1.25,
+        }
+    }
+}
+
+/// MP4 录屏编码选项（纯配置，不涉及平台调用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mp4Options {
+    /// 视频编码器：H.264（默认）或 H.265（HEVC）。
+    pub codec: VideoCodec,
+    /// 是否允许 Media Foundation 硬件编码器；关闭时强制软件编码。
+    pub hardware: bool,
+    /// 画质档位（映射目标码率倍率）。
+    pub quality: EncodeQuality,
+    /// 最大输出边长（像素）；0 表示保持原尺寸，超限时等比缩小。
+    pub max_size: u32,
+    /// 编码预设（映射目标码率倍率）。
+    pub preset: EncodingPreset,
+}
+
+impl Default for Mp4Options {
+    fn default() -> Self {
+        Self {
+            codec: VideoCodec::H264,
+            hardware: true,
+            quality: EncodeQuality::Balanced,
+            max_size: 0,
+            preset: EncodingPreset::Balanced,
+        }
+    }
+}
+
+impl Mp4Options {
+    /// 由配置字符串与布尔/整数值构造编码选项；非法字符串回落到默认档位。
+    pub fn from_config_values(
+        codec: &str,
+        hardware: bool,
+        quality: &str,
+        max_size: u32,
+        preset: &str,
+    ) -> Self {
+        Self {
+            codec: VideoCodec::from_key(codec),
+            hardware,
+            quality: EncodeQuality::from_key(quality),
+            max_size,
+            preset: EncodingPreset::from_key(preset),
         }
     }
 }
@@ -600,6 +796,23 @@ mod tests {
     use pureshot_core::PhysicalRect;
 
     #[test]
+    fn audio_selection_defaults_to_zero_gain_and_accepts_gains() {
+        let default = AudioSelection::default();
+        assert_eq!(default.source, AudioSource::System);
+        assert_eq!(default.system_gain_db, 0.0);
+        assert_eq!(default.mic_gain_db, 0.0);
+
+        let selection = AudioSelection::new(AudioSource::Both).with_gains(6.0, -6.0);
+        assert_eq!(selection.source, AudioSource::Both);
+        assert_eq!(selection.system_gain_db, 6.0);
+        assert_eq!(selection.mic_gain_db, -6.0);
+        assert_eq!(
+            selection.with_gains(0.0, 0.0),
+            AudioSelection::new(AudioSource::Both)
+        );
+    }
+
+    #[test]
     fn encodes_valid_gif89a_animation() {
         let w = 32u32;
         let h = 24u32;
@@ -672,5 +885,48 @@ mod tests {
         assert!(rec.push_frame(&frame3, 100));
         assert_eq!(rec.frames.len(), 2);
         assert_eq!(rec.frames[1].delay_cs, 20);
+    }
+
+    #[test]
+    fn encoding_option_keys_round_trip_and_invalid_values_fall_back() {
+        assert_eq!(VideoCodec::default(), VideoCodec::H264);
+        for codec in VideoCodec::ALL {
+            assert_eq!(VideoCodec::from_key(codec.key()), codec);
+        }
+        assert_eq!(VideoCodec::from_key("H265"), VideoCodec::H265);
+        assert_eq!(VideoCodec::from_key("hevc"), VideoCodec::H265);
+        assert_eq!(VideoCodec::from_key("vp9"), VideoCodec::H264);
+
+        assert_eq!(EncodeQuality::default(), EncodeQuality::Balanced);
+        for quality in EncodeQuality::ALL {
+            assert_eq!(EncodeQuality::from_key(quality.key()), quality);
+        }
+        assert_eq!(EncodeQuality::from_key("ultra"), EncodeQuality::Balanced);
+        assert_eq!(EncodeQuality::Low.bitrate_scale(), 0.5);
+        assert_eq!(EncodeQuality::Balanced.bitrate_scale(), 1.0);
+        assert_eq!(EncodeQuality::High.bitrate_scale(), 2.0);
+
+        assert_eq!(EncodingPreset::default(), EncodingPreset::Balanced);
+        for preset in EncodingPreset::ALL {
+            assert_eq!(EncodingPreset::from_key(preset.key()), preset);
+        }
+        assert_eq!(EncodingPreset::from_key("turbo"), EncodingPreset::Balanced);
+        assert_eq!(EncodingPreset::Speed.bitrate_scale(), 0.8);
+        assert_eq!(EncodingPreset::Balanced.bitrate_scale(), 1.0);
+        assert_eq!(EncodingPreset::Quality.bitrate_scale(), 1.25);
+
+        let defaults = Mp4Options::default();
+        assert_eq!(defaults.codec, VideoCodec::H264);
+        assert!(defaults.hardware);
+        assert_eq!(defaults.quality, EncodeQuality::Balanced);
+        assert_eq!(defaults.max_size, 0);
+        assert_eq!(defaults.preset, EncodingPreset::Balanced);
+
+        let parsed = Mp4Options::from_config_values("h265", false, "high", 1920, "quality");
+        assert_eq!(parsed.codec, VideoCodec::H265);
+        assert!(!parsed.hardware);
+        assert_eq!(parsed.quality, EncodeQuality::High);
+        assert_eq!(parsed.max_size, 1920);
+        assert_eq!(parsed.preset, EncodingPreset::Quality);
     }
 }

@@ -29,7 +29,15 @@
 
 - 写图片：单次事务同时写 `CF_DIBV5`（兼容传统软件）与注册格式 `"PNG"`（保留透明通道）。
 - 写文本：`CF_UNICODETEXT`（UTF-16）。
+- 写文件：`CF_HDROP`（`DROPFILES` + UTF-16 双 NUL 结尾路径列表），由 `write_files_to_clipboard` 构造，用于历史批量「复制文件」与静默保存后复制文件；引用原路径而非副本。
 - 读图片：优先 `CF_DIBV5`，回退 `CF_DIB`（`CF_DIB = 8`、`CF_DIBV5 = 17`）。
+
+## 5.1 图片编解码与拖放
+
+- JPEG 编码/解码走 WIC（`CLSID_WICImagingFactory`，`pureshot-platform` 已启用 `windows` crate 的 `Win32_Graphics_Imaging`、`Win32_System_Com_StructuredStorage`、`Win32_System_Variant` feature）；JPEG 透明像素按白底合成，质量 clamp 1..=100。
+- `decode_image_file` 用 WIC 解码 PNG/JPEG/BMP，限制宽高 ≤16384、总像素 ≤1 亿；WIC 解码失败且文件为 PNG 时回退 `CapturedFrame::decode_png`。
+- 图片编辑器窗口 `DragAcceptFiles` + `WM_DROPFILES`（`DragQueryFileW` 取 NUL 分隔的 UTF-16 路径，双 NUL 结尾）导入本地图片；多文件只打开首个可解码图片。
+- BMP 编码为纯 Rust 24 位、自底向上、行 4 字节对齐；PNG 压缩级别映射 `png` crate `Compression`（Fast/Balanced/High），解码像素一致。
 
 ## 6. 抓屏
 
@@ -37,6 +45,7 @@
   **注意**：向 `DuplicateOutput1` 声明支持 FP16 时，即便是 SDR 显示器，DWM 也可能返回不同色彩空间；格式声明要保守。
 - DXGI 不可用（远程桌面、受保护内容、驱动异常）时回退 GDI `BitBlt`。
 - 截图前 `DwmFlush`，避免取到尚未提交的合成帧（例如关闭 toast 后立即截图）。
+- DXGI 帧不含系统光标：`capture_desktop_with_cursor(monitors, true)` 在帧返回后用 32bpp 自顶向下 DIB 分别以纯黑/纯白底 `DrawIconEx(DI_NORMAL)` 渲染两遍重建直通 alpha，再软件 source-over 合成；单色/异或掩码光标无固定 alpha，按不透明处理（避免透明空洞）。GDI 回退路径复用 `draw_system_cursor`。
 
 ## 7. 渲染
 
@@ -63,5 +72,7 @@
 
 ## 10. 数据目录
 
-- 默认 `%APPDATA%\PureShot`（`config.toml`、`history/`、`error.log`）。
+- 默认 `%APPDATA%\PureShot`（`config.toml`、`history/`、`error.log`、`pins/`）。
+- 贴图持久化：`pins/index.tsv`（`# PureShot pins v1` + 11 列 TAB：`id x y scale opacity topmost click_through collapsed locked created_at file`）与 `pins/pin_<id>.png`；关闭归档在 `pins/closed/`（`# PureShot closed pins v1` + 5 列：`id x y created_at file`、`closed_<id>.png`）。索引坏行/未知版本整文件忽略，写入用 `.tmp` 原子替换。
+- 历史可编辑会话：`history/shot_<id>_raw.png` 与 `history/shot_<id>.anno`（首行 `PureShotSession\t1`）；`history/index.tsv` 第 7 列 `has_session`（旧 6 列行按 0 读取，写出统一 7 列）。
 - 可在设置中迁移到自定义目录，记录在注册表 `HKCU\Software\PureShot\DataDir`。

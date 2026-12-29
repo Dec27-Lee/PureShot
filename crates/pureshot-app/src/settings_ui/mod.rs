@@ -26,6 +26,7 @@ use std::process::Command;
 use pureshot_core::{PhysicalPoint, PhysicalRect};
 use pureshot_ocr::{detect_local_ocr_paths, AiApiProtocol, AiVisionOcrConfig, AiVisionOcrEngine};
 use pureshot_platform::{PlatformError, MAX_EXTRA_CAPTURE_HOTKEYS};
+use pureshot_ui::selection_aspect::AspectRatio;
 use tracing::info;
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -76,8 +77,8 @@ use self::hit::hit_control;
 use self::input::{apply_dropdown_choice, apply_edit_text, handle_settings_key};
 use self::render::render_settings;
 use self::state::{
-    clear_reset_confirm, input_field_mut, path_field_mut, persist_config, set_notice, InputId,
-    PathField, SettingsState,
+    clear_reset_confirm, input_field_mut, path_field_mut, persist_config, set_notice, toggle_flag,
+    InputId, PathField, SettingsState,
 };
 use self::update::{
     poll_update_events, start_check_or_install_update, sync_cached_update_into_state,
@@ -97,11 +98,22 @@ const RESET_CONFIRM_DURATION_MS: u32 = 3500;
 pub(super) const UPDATE_INTERVAL_OPTIONS: [(&str, &str); 3] =
     [("daily", "每天"), ("weekly", "每周"), ("manual", "仅手动")];
 
+pub(super) const DELAY_CAPTURE_OPTIONS: [(u32, &str); 5] = [
+    (3, "3 秒"),
+    (5, "5 秒（默认）"),
+    (10, "10 秒"),
+    (15, "15 秒"),
+    (30, "30 秒"),
+];
+
 pub(super) const AI_PROTOCOL_OPTIONS: [(&str, &str); 3] = [
     ("openai", "OpenAI 兼容协议（/chat/completions）"),
     ("ollama", "Ollama 原生协议（/api/chat）"),
     ("anthropic", "Anthropic 协议（/v1/messages）"),
 ];
+
+/// AI 档案下拉首项：当前配置尚未保存为档案或已解除关联时的显示文案。
+pub(super) const AI_PROFILE_UNSAVED_LABEL: &str = "未保存（当前配置）";
 
 pub(super) const TRANSLATE_ENGINE_OPTIONS: [(&str, &str); 3] = [
     ("auto", "自动（AI 已配置时优先）"),
@@ -137,10 +149,84 @@ pub(super) const PIN_DBLCLK_OPTIONS: [(&str, &str); 3] = [
     ("none", "无动作"),
 ];
 
-pub(super) const SAVE_NAME_FORMAT_OPTIONS: [(&str, &str); 2] = [
-    ("datetime", "日期时间（2026-12-12_01-32-00）"),
-    ("timestamp", "Unix 时间戳（1733900000）"),
+pub(super) const HISTORY_MODE_OPTIONS: [(&str, &str); 2] = [
+    ("results", "仅保存成品（推荐）"),
+    ("full", "保存可编辑会话"),
 ];
+
+pub(super) const OCR_AFTER_ACTION_OPTIONS: [(&str, &str); 3] = [
+    ("none", "仅打开文字提取窗口"),
+    ("copy", "复制文本并保留窗口"),
+    ("copy_close", "复制文本并关闭窗口"),
+];
+
+pub(super) const OCR_FORMATTING_OPTIONS: [(&str, &str); 2] =
+    [("keep", "保留原样"), ("join_lines", "合并为段落")];
+
+pub(super) const OCR_PUNCTUATION_OPTIONS: [(&str, &str); 3] = [
+    ("keep", "保持原样"),
+    ("halfwidth", "转半角"),
+    ("fullwidth", "转全角"),
+];
+
+pub(super) const SELECTION_STYLE_OPTIONS: [(&str, &str); 3] = [
+    ("none", "无样式（默认）"),
+    ("rounded", "圆角边框"),
+    ("card", "圆角卡片阴影"),
+];
+
+pub(super) const SILENT_ACTION_OPTIONS: [(&str, &str); 4] = [
+    ("copy", "复制图片"),
+    ("pin", "贴图"),
+    ("save", "保存到目录"),
+    ("ocr", "文字识别"),
+];
+
+pub(super) const SILENT_POST_ACTION_OPTIONS: [(&str, &str); 4] = [
+    ("none", "无"),
+    ("save_after_copy", "复制后保存"),
+    ("copy_after_pin", "贴图后复制图片"),
+    ("copy_file_after_save", "保存后复制文件"),
+];
+
+pub(super) const PIN_MIDDLE_CLICK_OPTIONS: [(&str, &str); 3] = [
+    ("none", "无动作"),
+    ("close", "关闭贴图"),
+    ("reset", "还原 100% 尺寸"),
+];
+
+pub(super) const CAPTURE_DOUBLE_CLICK_OPTIONS: [(&str, &str); 6] = [
+    ("copy", "复制图片（默认）"),
+    ("save", "保存"),
+    ("pin", "贴图"),
+    ("ocr", "文字识别"),
+    ("cancel", "取消截图"),
+    ("none", "无动作"),
+];
+
+pub(super) const CAPTURE_MIDDLE_CLICK_OPTIONS: [(&str, &str); 6] = [
+    ("none", "无动作"),
+    ("pin", "贴图"),
+    ("copy", "复制图片"),
+    ("save", "保存"),
+    ("ocr", "文字识别"),
+    ("cancel", "取消截图"),
+];
+
+pub(super) const SAVE_IMAGE_FORMAT_OPTIONS: [(&str, &str); 3] =
+    [("png", "PNG"), ("jpeg", "JPEG"), ("bmp", "BMP")];
+
+pub(super) const PNG_COMPRESSION_OPTIONS: [(&str, &str); 3] =
+    [("fast", "快速"), ("balanced", "标准"), ("best", "高压缩")];
+
+/// 选区宽高比配置键对应的中文标签；未知键回退「自由」。
+pub(super) fn selection_aspect_label(key: &str) -> &'static str {
+    AspectRatio::ALL
+        .iter()
+        .find(|ratio| ratio.key() == key)
+        .map(|ratio| ratio.label())
+        .unwrap_or("自由")
+}
 
 pub(super) const ANNO_THICKNESS_OPTIONS: [(u32, &str); 5] = [
     (2, "2 px（极细）"),
@@ -179,11 +265,12 @@ pub(super) const WATERMARK_OPACITY_OPTIONS: [(u8, &str); 4] = [
     (65, "65%（清晰）"),
 ];
 
-pub(super) const OCR_OPTIONS: [(&str, &str); 4] = [
+pub(super) const OCR_OPTIONS: [(&str, &str); 5] = [
     ("local", "本地 OCR（默认）"),
     ("windows", "Windows 原生 OCR"),
     ("pp_ocr", "PP-OCR 离线引擎"),
     ("ai", "AI 多模态 OCR"),
+    ("auto", "自动（AI 已配置时优先）"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,16 +334,31 @@ impl SettingsTab {
 pub(super) enum DropdownId {
     UpdateInterval,
     HistoryLimit,
+    HistoryMode,
     SnapMode,
+    SelectionAspect,
+    DelayCaptureSeconds,
     PinCardStyle,
     PinDoubleClick,
-    SaveNameFormat,
     AnnoThickness,
     AnnoTextSize,
     AnnoCornerRadius,
     WatermarkAngle,
     WatermarkOpacity,
     OcrEngine,
+    OcrAfterAction,
+    OcrFormatting,
+    OcrPunctuation,
+    SelectionStyle,
+    SilentAction,
+    SilentPostAction,
+    PinMiddleClick,
+    CaptureDoubleClick,
+    CaptureMiddleClick,
+    SaveImageFormat,
+    PngCompression,
+    AiProviderPreset,
+    AiProfile,
     AiProtocol,
     TranslateEngine,
     TranslateProtocol,
@@ -273,6 +375,12 @@ pub struct ActiveHotkeys {
     pub toggle_pins: Option<String>,
     pub translate: Option<String>,
     pub record: Option<String>,
+    pub capture_window: Option<String>,
+    pub capture_monitor: Option<String>,
+    pub capture_fullscreen: Option<String>,
+    pub capture_last: Option<String>,
+    pub ocr: Option<String>,
+    pub translate_selection: Option<String>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HotkeyTarget {
@@ -285,6 +393,12 @@ pub(super) enum HotkeyTarget {
     TogglePins,
     Translate,
     Record,
+    CaptureWindow,
+    CaptureMonitor,
+    CaptureFullscreen,
+    CaptureLast,
+    Ocr,
+    TranslateSelection,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ControlId {
@@ -301,8 +415,18 @@ pub(super) enum ControlId {
     CheckAutoStart,
     CheckStartupNotification,
     CheckAutoSave,
+    CheckHistoryEnabled,
     CheckShowGuide,
     CheckPinTopmost,
+    CheckCaptureCursor,
+    CheckSilentExecution,
+    CheckPinPersist,
+    CheckPinPersistClosed,
+    CheckPinAutoFit,
+    CheckPinCopyClose,
+    CheckConfirmExit,
+    CheckSmartPixelSnap,
+    CheckPinHideToTop,
     CheckTextOutline,
     CheckOcrFallback,
     Dropdown(DropdownId),
@@ -328,6 +452,8 @@ pub(super) enum ControlId {
     OpenIssue,
     AutoDetectLocalOcr,
     TestAiOcr,
+    SaveAiProfile,
+    DeleteAiProfile,
     TestTranslate,
     CheckUpdate,
     ScrollbarTrack,
@@ -681,6 +807,7 @@ fn open_settings_window_inner(
             show_translate_api_key: false,
             ai_testing: false,
             ai_test_status: None,
+            ai_profile_name_input: String::new(),
             translate_testing: false,
             translate_test_status: None,
             update_checking: false,
@@ -1254,6 +1381,11 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.config.auto_save = !st.config.auto_save;
                             persist_config(st, "设置已自动保存", false);
                         }
+                        Some((ControlId::CheckHistoryEnabled, _)) => {
+                            st.open_dropdown = None;
+                            st.config.history_enabled = !st.config.history_enabled;
+                            persist_config(st, "历史保存设置已保存", false);
+                        }
                         Some((ControlId::CheckShowGuide, _)) => {
                             st.open_dropdown = None;
                             st.config.show_shortcut_guide = !st.config.show_shortcut_guide;
@@ -1263,6 +1395,23 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.open_dropdown = None;
                             st.config.pin_default_topmost = !st.config.pin_default_topmost;
                             persist_config(st, "贴图默认置顶设置已保存", false);
+                        }
+                        Some((
+                            id @ (ControlId::CheckCaptureCursor
+                            | ControlId::CheckSilentExecution
+                            | ControlId::CheckPinPersist
+                            | ControlId::CheckPinPersistClosed
+                            | ControlId::CheckPinAutoFit
+                            | ControlId::CheckPinCopyClose
+                            | ControlId::CheckConfirmExit
+                            | ControlId::CheckSmartPixelSnap
+                            | ControlId::CheckPinHideToTop),
+                            _,
+                        )) => {
+                            st.open_dropdown = None;
+                            if let Some(notice) = toggle_flag(&mut st.config, id) {
+                                persist_config(st, notice, false);
+                            }
                         }
                         Some((ControlId::CheckTextOutline, _)) => {
                             st.open_dropdown = None;
@@ -1302,6 +1451,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             let initial = (!cur.is_empty()).then(|| PathBuf::from(cur));
                             let title = match field {
                                 PathField::SaveDir => "选择截图默认保存目录",
+                                PathField::RecordSaveDir => "选择录屏保存目录",
                                 PathField::LocalOcrDir => "选择本地 OCR 运行库目录",
                                 PathField::PpOcrModels => "选择 PP-OCR 模型文件目录",
                                 _ => "选择文件夹",
@@ -1361,12 +1511,67 @@ unsafe extern "system" fn settings_wnd_proc(
                                 config: Box::new(st.config.clone()),
                             });
                         }
+                        Some((ControlId::SaveAiProfile, _)) => {
+                            st.open_dropdown = None;
+                            let typed = st.ai_profile_name_input.trim().to_string();
+                            let name = if typed.is_empty() {
+                                st.config.default_ai_profile_name()
+                            } else {
+                                typed
+                            };
+                            match st.config.save_ai_profile(&name) {
+                                Ok(saved) => {
+                                    st.ai_profile_name_input.clear();
+                                    persist_config(st, &format!("已保存 AI 档案「{saved}」"), false);
+                                }
+                                Err(err) => {
+                                    set_notice(st, ToastTone::Error, err, true);
+                                }
+                            }
+                        }
+                        Some((ControlId::DeleteAiProfile, _)) => {
+                            st.open_dropdown = None;
+                            let active = st.config.ai_active_profile.trim().to_string();
+                            if active.is_empty() {
+                                set_notice(
+                                    st,
+                                    ToastTone::Error,
+                                    "当前没有激活的 AI 档案；请先在「AI 档案」下拉中选择要删除的档案",
+                                    true,
+                                );
+                            } else if st.config.delete_ai_profile(&active) {
+                                st.ai_test_status = None;
+                                persist_config(
+                                    st,
+                                    &format!("已删除 AI 档案「{active}」，当前配置保持不变"),
+                                    false,
+                                );
+                            } else {
+                                set_notice(
+                                    st,
+                                    ToastTone::Error,
+                                    format!("未找到 AI 档案「{active}」"),
+                                    true,
+                                );
+                            }
+                        }
                         Some((ControlId::Input(inp), rect)) => {
                             st.open_dropdown = None;
                             st.focused_input = Some(inp);
                             st.syncing_edit = true;
                             hide_edit = None;
-                            let val = input_field_mut(&mut st.config, inp).clone();
+                            let val = match inp {
+                                InputId::HistoryMaxAgeDays => {
+                                    st.config.history_max_age_days.to_string()
+                                }
+                                InputId::HistoryMaxDiskMb => {
+                                    st.config.history_max_disk_mb.to_string()
+                                }
+                                InputId::SaveJpegQuality => st.config.save_jpeg_quality.to_string(),
+                                InputId::PinPersistLimit => st.config.pin_persist_limit.to_string(),
+                                InputId::AiProfileName => st.ai_profile_name_input.clone(),
+                                _ => input_field_mut(&mut st.config, inp).clone(),
+                            };
                             let mask = (inp == InputId::AiOcrApiKey && !st.show_ai_api_key)
                                 || (inp == InputId::TranslateApiKey && !st.show_translate_api_key);
                             open_edit = Some((st.inline_edit, val, rect, st.scale, mask));
@@ -1459,6 +1664,42 @@ unsafe extern "system" fn settings_wnd_proc(
                                     if idx < st.config.hotkey_capture_extra.len() {
                                         st.config.hotkey_capture_extra.remove(idx);
                                         persist_config(st, "已移除附加截图快捷键", false);
+                                    }
+                                }
+                                HotkeyTarget::CaptureWindow => {
+                                    if !st.config.hotkey_capture_window.is_empty() {
+                                        st.config.hotkey_capture_window.clear();
+                                        persist_config(st, "已清除窗口截图快捷键", false);
+                                    }
+                                }
+                                HotkeyTarget::CaptureMonitor => {
+                                    if !st.config.hotkey_capture_monitor.is_empty() {
+                                        st.config.hotkey_capture_monitor.clear();
+                                        persist_config(st, "已清除显示器截图快捷键", false);
+                                    }
+                                }
+                                HotkeyTarget::CaptureFullscreen => {
+                                    if !st.config.hotkey_capture_fullscreen.is_empty() {
+                                        st.config.hotkey_capture_fullscreen.clear();
+                                        persist_config(st, "已清除全屏截图快捷键", false);
+                                    }
+                                }
+                                HotkeyTarget::CaptureLast => {
+                                    if !st.config.hotkey_capture_last.is_empty() {
+                                        st.config.hotkey_capture_last.clear();
+                                        persist_config(st, "已清除重复上次选区快捷键", false);
+                                    }
+                                }
+                                HotkeyTarget::Ocr => {
+                                    if !st.config.hotkey_ocr.is_empty() {
+                                        st.config.hotkey_ocr.clear();
+                                        persist_config(st, "已清除 OCR 识别快捷键", false);
+                                    }
+                                }
+                                HotkeyTarget::TranslateSelection => {
+                                    if !st.config.hotkey_translate_selection.is_empty() {
+                                        st.config.hotkey_translate_selection.clear();
+                                        persist_config(st, "已清除划词翻译快捷键", false);
                                     }
                                 }
                                 HotkeyTarget::NewCaptureExtra => {}
@@ -1749,8 +1990,9 @@ unsafe extern "system" fn inline_edit_proc(
 
 #[cfg(test)]
 mod tests {
-    use super::{export_config_toml, TRANSLATE_LANG_OPTIONS};
+    use super::{export_config_toml, selection_aspect_label, TRANSLATE_LANG_OPTIONS};
     use crate::config::AppConfig;
+    use pureshot_ui::selection_aspect::AspectRatio;
     use std::collections::HashSet;
 
     #[test]
@@ -1758,6 +2000,15 @@ mod tests {
         let cfg = AppConfig {
             ai_ocr_api_key: "sk-ocr-secret".into(),
             translate_api_key: "sk-translate-secret".into(),
+            ai_profiles: vec![crate::config::AiModelProfile {
+                name: "我的档案".into(),
+                provider: "openai".into(),
+                protocol: "openai".into(),
+                endpoint: "https://api.example.com/v1".into(),
+                model: "gpt-4o-mini".into(),
+                api_key: "sk-profile-secret".into(),
+            }],
+            ai_active_profile: "我的档案".into(),
             ..AppConfig::default()
         };
 
@@ -1770,6 +2021,10 @@ mod tests {
             !toml.contains("sk-translate-secret"),
             "导出配置不得包含翻译 API Key"
         );
+        assert!(
+            !toml.contains("sk-profile-secret"),
+            "导出配置不得包含 AI 档案 API Key"
+        );
 
         // 其余设置保持原值，导入后即可恢复。
         let parsed = AppConfig::from_toml_str(&toml);
@@ -1778,6 +2033,10 @@ mod tests {
         assert_eq!(parsed.ai_ocr_endpoint, cfg.ai_ocr_endpoint);
         assert_eq!(parsed.translate_endpoint, cfg.translate_endpoint);
         assert_eq!(parsed.save_dir, cfg.save_dir);
+        assert_eq!(parsed.ai_profiles.len(), 1);
+        assert!(parsed.ai_profiles[0].api_key.is_empty());
+        assert_eq!(parsed.ai_profiles[0].model, "gpt-4o-mini");
+        assert_eq!(parsed.ai_active_profile, "我的档案");
     }
 
     #[test]
@@ -1802,6 +2061,17 @@ mod tests {
             assert!(!key.trim().is_empty());
             assert!(!label.trim().is_empty(), "语言 {key} 缺少中文名");
             assert!(keys.insert(key), "重复语言代码：{key}");
+        }
+    }
+
+    #[test]
+    fn selection_aspect_label_maps_keys_and_falls_back_to_free() {
+        assert_eq!(selection_aspect_label("free"), "自由");
+        assert_eq!(selection_aspect_label("16:9"), "16:9");
+        assert_eq!(selection_aspect_label("9:16"), "9:16");
+        assert_eq!(selection_aspect_label("unknown"), "自由");
+        for ratio in AspectRatio::ALL {
+            assert_eq!(selection_aspect_label(ratio.key()), ratio.label());
         }
     }
 }

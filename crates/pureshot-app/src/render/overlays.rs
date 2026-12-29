@@ -388,6 +388,17 @@ pub(super) fn compute_shortcut_guide_layout(
     if let Some(mag) = magnifier_rect {
         avoid.push(mag);
     }
+    if let Some(panel) = session
+        .presets_panel_layout()
+        .and_then(|p| p.rect.intersect(&mb))
+    {
+        avoid.push(PhysicalRect::new(
+            panel.x - mb.x,
+            panel.y - mb.y,
+            panel.width,
+            panel.height,
+        ));
+    }
 
     let cursor_local = PhysicalPoint::new(session.cursor.x - mb.x, session.cursor.y - mb.y);
     let panel_rect = compute_shortcut_guide_rect(
@@ -539,6 +550,17 @@ pub(super) fn handle_hint_target(
     if let Some(panel) = magnifier_panel {
         avoid.push(panel);
     }
+    if let Some(panel) = session
+        .presets_panel_layout()
+        .and_then(|p| p.rect.intersect(&mb))
+    {
+        avoid.push(PhysicalRect::new(
+            panel.x - mb.x,
+            panel.y - mb.y,
+            panel.width,
+            panel.height,
+        ));
+    }
     Some((
         place_handle_hint(sel, handle, mb, scale, tip_w, tip_h, &avoid),
         HANDLE_HINT_LABEL,
@@ -553,6 +575,67 @@ pub(super) fn draw_handle_hint(
     texts: &mut Vec<TextRun>,
 ) {
     draw_tooltip_card(surface, rect, label, &[], scale, true, texts);
+}
+
+/// 蒙层顶部短暂提示（Esc 二次确认、预设/重新捕获结果）在显示器局部坐标中的位置与文案。
+pub(super) fn overlay_hint_layout(
+    session: &CaptureSession,
+    mb: PhysicalRect,
+    scale: f32,
+) -> Option<(PhysicalRect, String)> {
+    let text = session.overlay_hint.clone()?;
+    let visible_here = match session.selection {
+        Some(sel) => sel.intersect(&mb).is_some(),
+        None => mb.contains(session.cursor),
+    };
+    if !visible_here {
+        return None;
+    }
+    let pad_x = (16.0 * scale).round() as i32;
+    let h = (34.0 * scale).round() as i32;
+    let text_w = measure_text_width(&text, TextStyle::UiSemibold, scale).ceil() as i32;
+    let w = (text_w + pad_x * 2)
+        .max((96.0 * scale).round() as i32)
+        .min((mb.width as i32 - 24).max(60));
+    let x = (mb.width as i32 - w) / 2;
+    let y = (22.0 * scale).round() as i32;
+    Some((PhysicalRect::new(x, y, w as u32, h as u32), text))
+}
+
+pub(super) fn collect_overlay_hint_bounds(
+    rect_local: PhysicalRect,
+    scale: f32,
+    mon_local: PhysicalRect,
+    out: &mut Vec<PhysicalRect>,
+) {
+    push_clamped(
+        out,
+        shadow_bounds(rect_local, (3.0 * scale).round() as i32),
+        mon_local,
+    );
+}
+
+pub(super) fn draw_overlay_hint(
+    surface: &mut Surface<'_>,
+    rect_local: PhysicalRect,
+    text: &str,
+    scale: f32,
+    texts: &mut Vec<TextRun>,
+) {
+    let radius = 10.0 * scale;
+    surface.draw_soft_shadow(rect_local, radius, (3.0 * scale).round() as i32);
+    surface.fill_rounded_rect(rect_local, radius, TOOLBAR_BG);
+    surface.stroke_rounded_rect(rect_local, radius, 1.0, TOOLBAR_BORDER);
+    texts.push(TextRun {
+        x: rect_local.x,
+        y: rect_local.y,
+        width: rect_local.width as i32,
+        height: rect_local.height as i32,
+        text: text.to_owned(),
+        style: TextStyle::UiSemibold,
+        align: TextAlign::Center,
+        color: TEXT_PRIMARY,
+    });
 }
 
 pub(super) fn draw_shortcut_guide_with_layout(

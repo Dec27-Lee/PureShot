@@ -22,8 +22,8 @@ use pureshot_core::{CapturedFrame, PhysicalPoint, PhysicalRect, Rgba};
 use crate::text::CanvasTextMetrics;
 
 use self::draw::{
-    dist_to_segment, draw_annotation, draw_spotlight_union, draw_styled_segment, draw_text_label,
-    quad_bezier_bounds, SpotlightMask,
+    dist_to_segment, draw_annotation, draw_restore_annotation, draw_spotlight_union,
+    draw_styled_segment, draw_text_label, quad_bezier_bounds, SpotlightMask,
 };
 const DEFAULT_COLOR: Rgba = Rgba::new(0xD9, 0x4B, 0x38, 0xFF);
 const DEFAULT_WATERMARK_COLOR: Rgba = Rgba::new(0x88, 0x90, 0x9E, 0xFF);
@@ -160,6 +160,12 @@ fn annotation_hit_test(item: &Annotation, pt: PhysicalPoint, radius: f32) -> boo
             points,
             brush_radius,
             ..
+        }
+        | Annotation::Restore {
+            mode,
+            rect,
+            points,
+            brush_radius,
         } => match mode {
             StrokeMode::Rect => {
                 pt.x >= rect.x - pad
@@ -236,6 +242,9 @@ fn annotation_intersects_rect(item: &Annotation, area: PhysicalRect) -> bool {
             rect.intersect(&area).is_some()
         }
         Annotation::Mosaic {
+            mode, rect, points, ..
+        }
+        | Annotation::Restore {
             mode, rect, points, ..
         } => match mode {
             StrokeMode::Rect => rect.intersect(&area).is_some(),
@@ -345,6 +354,9 @@ pub struct AnnotationCanvas {
     pub mosaic_brush_size: u32,
     pub eraser_mode: StrokeMode,
     pub eraser_size: u32,
+    /// 橡皮擦是否切换为「背景还原」模式：擦除结果写回原始底图像素（`Annotation::Restore`），
+    /// 而不是删除整条标注图元。
+    pub eraser_restore_bg: bool,
     last_drawn_index: Option<usize>,
     last_drawn_highlight: bool,
     draft_pen_highlight: bool,
@@ -398,6 +410,7 @@ impl Default for AnnotationCanvas {
             mosaic_brush_size: 24,
             eraser_mode: StrokeMode::Brush,
             eraser_size: 16,
+            eraser_restore_bg: false,
             last_drawn_index: None,
             last_drawn_highlight: false,
             draft_pen_highlight: false,
@@ -1526,9 +1539,44 @@ impl AnnotationCanvas {
                 | Annotation::Step { color: c, .. } => *c = color,
                 Annotation::Spotlight { .. }
                 | Annotation::Mosaic { .. }
+                | Annotation::Restore { .. }
                 | Annotation::Watermark { .. } => {}
             }
         }
+    }
+
+    /// 调整当前选中（草稿优先，否则最近绘制/点击选中的已提交图元）的不透明度。
+    ///
+    /// `delta_percent` 为百分点增量（例如 `+10` / `-10`）：颜色型标注调整主颜色 alpha
+    /// （限制在 10%–100%），聚光灯与水印调整 `opacity`（限制在 5–100），马赛克与背景还原
+    /// 不支持并返回 `false`。已提交图元的修改进入撤销栈。
+    // 蒙层按键接线由 WS2 负责，独立编译画布模块时暂未被外部调用。
+    #[allow(dead_code)]
+    pub fn adjust_opacity(&mut self, delta_percent: i32) -> bool {
+        if delta_percent == 0 {
+            return false;
+        }
+        if let Some(draft) = self.draft.as_mut() {
+            return adjust_annotation_opacity(draft, delta_percent);
+        }
+        if self.editing_text.is_some() || self.label_edit.is_some() {
+            return false;
+        }
+        let Some(idx) = self.last_drawn_index.filter(|&idx| idx < self.items.len()) else {
+            return false;
+        };
+        let mut adjusted = self.items[idx].clone();
+        if !adjust_annotation_opacity(&mut adjusted, delta_percent) {
+            return false;
+        }
+        self.push_snapshot();
+        self.items[idx] = adjusted;
+        match &self.items[idx] {
+            Annotation::Spotlight { opacity, .. } => self.highlight_opacity = *opacity,
+            Annotation::Watermark { opacity, .. } => self.watermark_opacity = *opacity,
+            _ => {}
+        }
+        true
     }
 
     pub fn adjust_thickness(&mut self, delta: i32) -> bool {
@@ -2195,17 +2243,28 @@ impl AnnotationCanvas {
                     strength: self.mosaic_strength,
                 });
             }
-            ToolKind::Eraser => match self.eraser_mode {
-                StrokeMode::Brush => self.erase_at(pt),
-                StrokeMode::Rect => {
-                    self.eraser_rect = Some(PhysicalRect::new(pt.x, pt.y, 1, 1));
+            ToolKind::Eraser => {
+                if self.eraser_restore_bg {
+                    self.draft = Some(Annotation::Restore {
+                        mode: self.eraser_mode,
+                        rect: PhysicalRect::new(pt.x, pt.y, 1, 1),
+                        points: vec![pt],
+                        brush_radius: self.eraser_size as f32 * 0.5,
+                    });
+                } else {
+                    match self.eraser_mode {
+                        StrokeMode::Brush => self.erase_at(pt),
+                        StrokeMode::Rect => {
+                            self.eraser_rect = Some(PhysicalRect::new(pt.x, pt.y, 1, 1));
+                        }
+                    }
                 }
-            },
+            }
         }
     }
 
     pub fn update_draw(&mut self, anchor: PhysicalPoint, pt: PhysicalPoint) {
-        if self.active_tool == Some(ToolKind::Eraser) {
+        if self.active_tool == Some(ToolKind::Eraser) && !self.eraser_restore_bg {
             match self.eraser_mode {
                 StrokeMode::Brush => self.erase_at(pt),
                 StrokeMode::Rect => {
@@ -2234,6 +2293,9 @@ impl AnnotationCanvas {
                 }
             }
             Annotation::Mosaic {
+                mode, rect, points, ..
+            }
+            | Annotation::Restore {
                 mode, rect, points, ..
             } => match mode {
                 StrokeMode::Rect => *rect = PhysicalRect::from_points(anchor, pt),
@@ -2281,6 +2343,9 @@ impl AnnotationCanvas {
                 rect.width >= 4 && rect.height >= 4
             }
             Annotation::Mosaic {
+                mode, rect, points, ..
+            }
+            | Annotation::Restore {
                 mode, rect, points, ..
             } => match mode {
                 StrokeMode::Rect => rect.width >= 4 && rect.height >= 4,
@@ -2394,9 +2459,18 @@ impl AnnotationCanvas {
         clip: Option<PhysicalRect>,
         watermark_origin: Option<PhysicalPoint>,
     ) {
-        if d2d::render_canvas_d2d(self, bgra, width, height, origin, clip, watermark_origin) {
+        let has_restore = self
+            .items
+            .iter()
+            .chain(self.draft.iter())
+            .any(|item| matches!(item, Annotation::Restore { .. }));
+        if !has_restore
+            && d2d::render_canvas_d2d(self, bgra, width, height, origin, clip, watermark_origin)
+        {
             return;
         }
+        // 背景还原需要入口缓冲的原始基底像素；仅在存在 Restore 时拷贝一次。
+        let base = has_restore.then(|| bgra.to_vec());
         let editing_label = self.label_edit.as_ref().and_then(|edit| edit.editing_index);
         // 多个聚光灯共用一张联合遮罩：在首个聚光灯的 Z 位置一次性绘制，避免后画的遮罩覆盖先前高亮区域。
         let spotlight_masks: Vec<SpotlightMask> = self
@@ -2417,12 +2491,56 @@ impl AnnotationCanvas {
                 }
                 continue;
             }
+            if let Annotation::Restore {
+                mode,
+                rect,
+                points,
+                brush_radius,
+            } = item
+            {
+                if let Some(base) = base.as_deref() {
+                    draw_restore_annotation(
+                        *mode,
+                        *rect,
+                        points,
+                        *brush_radius,
+                        base,
+                        bgra,
+                        width,
+                        height,
+                        origin,
+                        clip,
+                    );
+                }
+                continue;
+            }
             draw_annotation(item, bgra, width, height, origin, clip, watermark_origin);
         }
         if let Some(item) = self.draft.as_ref() {
             if matches!(item, Annotation::Spotlight { .. }) {
                 if !spotlight_drawn {
                     draw_spotlight_union(&spotlight_masks, bgra, width, height, origin, clip);
+                }
+            } else if let Annotation::Restore {
+                mode,
+                rect,
+                points,
+                brush_radius,
+            } = item
+            {
+                if let Some(base) = base.as_deref() {
+                    draw_restore_annotation(
+                        *mode,
+                        *rect,
+                        points,
+                        *brush_radius,
+                        base,
+                        bgra,
+                        width,
+                        height,
+                        origin,
+                        clip,
+                    );
                 }
             } else {
                 draw_annotation(item, bgra, width, height, origin, clip, watermark_origin);
@@ -2865,6 +2983,63 @@ fn hash_annotation(item: &Annotation, h: &mut DefaultHasher) {
             (color.r, color.g, color.b, color.a).hash(h);
             (font_size, opacity, angle_deg, spacing, offset_x, offset_y).hash(h);
         }
+        Annotation::Restore {
+            mode,
+            rect,
+            points,
+            brush_radius,
+        } => {
+            10u8.hash(h);
+            (*mode as u8).hash(h);
+            (rect.x, rect.y, rect.width, rect.height).hash(h);
+            brush_radius.to_bits().hash(h);
+            points.len().hash(h);
+            for p in points {
+                (p.x, p.y).hash(h);
+            }
+        }
+    }
+}
+
+/// 颜色型标注的主颜色 alpha 对应的人眼不透明度百分比（0–100）。
+fn alpha_to_opacity_percent(alpha: u8) -> i32 {
+    (alpha as i32 * 100 + 127) / 255
+}
+
+/// 不透明度百分比（10–100）换算为 alpha 字节。
+fn opacity_percent_to_alpha(percent: i32) -> u8 {
+    ((percent.clamp(10, 100) * 255 + 50) / 100).clamp(0, 255) as u8
+}
+
+/// 按百分点增量调整单条标注的不透明度；不支持的类型返回 `false`。
+fn adjust_annotation_opacity(item: &mut Annotation, delta_percent: i32) -> bool {
+    match item {
+        Annotation::Shape { color, .. }
+        | Annotation::Arrow { color, .. }
+        | Annotation::Polyline { color, .. }
+        | Annotation::Pen { color, .. }
+        | Annotation::Text { color, .. }
+        | Annotation::Label { color, .. }
+        | Annotation::Step { color, .. } => {
+            let current = alpha_to_opacity_percent(color.a);
+            let next = (current + delta_percent).clamp(10, 100);
+            let next_alpha = opacity_percent_to_alpha(next);
+            if next_alpha == color.a {
+                return false;
+            }
+            color.a = next_alpha;
+            true
+        }
+        Annotation::Spotlight { opacity, .. } | Annotation::Watermark { opacity, .. } => {
+            let current = *opacity as i32;
+            let next = (current + delta_percent).clamp(5, 100);
+            if next == current {
+                return false;
+            }
+            *opacity = next as u8;
+            true
+        }
+        Annotation::Mosaic { .. } | Annotation::Restore { .. } => false,
     }
 }
 
@@ -4716,5 +4891,629 @@ mod tests {
         assert_eq!(numbers, vec![1, 3]);
         // 点击空白位置（未命中任何序号）仍可继续选中或新建。
         assert_eq!(canvas.select_step_at(PhysicalPoint::new(30, 200)), None);
+    }
+
+    fn restore_pixel(buf: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+        let off = (y * width + x) * 4;
+        [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+    }
+
+    fn restore_rect_annotation(mode: StrokeMode, rect: PhysicalRect) -> Annotation {
+        Annotation::Restore {
+            mode,
+            rect,
+            points: vec![PhysicalPoint::new(rect.x, rect.y)],
+            brush_radius: 0.0,
+        }
+    }
+
+    fn restore_brush_annotation(point: PhysicalPoint, brush_radius: f32) -> Annotation {
+        Annotation::Restore {
+            mode: StrokeMode::Brush,
+            rect: PhysicalRect::new(point.x, point.y, 1, 1),
+            points: vec![point],
+            brush_radius,
+        }
+    }
+
+    #[test]
+    fn restore_rect_restores_base_over_prior_shape_and_text_and_keeps_later_items() {
+        let (w, h) = (120usize, 80usize);
+        let base = gradient_frame(w as u32, h as u32).bgra;
+        let shape = Annotation::Shape {
+            kind: ShapeKind::Rect,
+            rect: PhysicalRect::new(10, 10, 40, 30),
+            color: Rgba::new(0xD9, 0x4B, 0x38, 0xFF),
+            thickness: 2.0,
+            line_style: LineStyle::Solid,
+            filled: true,
+            corner_radius: 0.0,
+        };
+        let text = Annotation::Text {
+            pos: PhysicalPoint::new(60, 8),
+            text: "Hi".into(),
+            color: Rgba::new(0x00, 0x00, 0xFF, 0xFF),
+            font_size: 24,
+            bold: false,
+            italic: false,
+            outline: false,
+            background: None,
+            underline: false,
+        };
+        // 先确认 Shape 与 Text 在还原区域内确实会产生可见像素。
+        let mut before = base.clone();
+        let without_restore = AnnotationCanvas {
+            items: vec![shape.clone(), text.clone()],
+            ..Default::default()
+        };
+        without_restore.render_onto(&mut before, w, h, PhysicalPoint::new(0, 0), None, None);
+        assert!(changed_pixels(&before, &base) > 0, "前置标注应可见");
+
+        let later_shape = Annotation::Shape {
+            kind: ShapeKind::Rect,
+            rect: PhysicalRect::new(20, 58, 30, 16),
+            color: Rgba::new(0x00, 0xE0, 0x00, 0xFF),
+            thickness: 2.0,
+            line_style: LineStyle::Solid,
+            filled: true,
+            corner_radius: 0.0,
+        };
+        let mut pixels = base.clone();
+        let canvas = AnnotationCanvas {
+            items: vec![
+                shape,
+                text,
+                restore_rect_annotation(StrokeMode::Rect, PhysicalRect::new(0, 0, 120, 50)),
+                later_shape,
+            ],
+            ..Default::default()
+        };
+        canvas.render_onto(&mut pixels, w, h, PhysicalPoint::new(0, 0), None, None);
+
+        // 还原矩形覆盖区域内的 Shape/Text 全部恢复为入口基底。
+        for y in 0..50 {
+            for x in 0..w {
+                assert_eq!(
+                    restore_pixel(&pixels, w, x, y),
+                    restore_pixel(&base, w, x, y),
+                    "还原区内像素应恢复为基底 ({x},{y})"
+                );
+            }
+        }
+        // 还原之后绘制的 Shape 仍可见。
+        assert_eq!(
+            restore_pixel(&pixels, w, 30, 65),
+            [0x00, 0xE0, 0x00, 0xFF],
+            "Restore 后绘制的 Shape 应保持可见"
+        );
+        // 还原区之外未被标注覆盖的像素保持不变。
+        assert_eq!(
+            restore_pixel(&pixels, w, 100, 70),
+            restore_pixel(&base, w, 100, 70)
+        );
+    }
+
+    #[test]
+    fn restore_brush_restores_circle_mask_and_keeps_annotations_outside_circle() {
+        let (w, h) = (100usize, 80usize);
+        let base = gradient_frame(w as u32, h as u32).bgra;
+        let mut pixels = base.clone();
+        let canvas = AnnotationCanvas {
+            items: vec![
+                Annotation::Shape {
+                    kind: ShapeKind::Rect,
+                    rect: PhysicalRect::new(0, 0, 100, 80),
+                    color: Rgba::new(0xFF, 0x00, 0x00, 0xFF),
+                    thickness: 1.0,
+                    line_style: LineStyle::Solid,
+                    filled: true,
+                    corner_radius: 0.0,
+                },
+                restore_brush_annotation(PhysicalPoint::new(50, 40), 10.0),
+            ],
+            ..Default::default()
+        };
+        canvas.render_onto(&mut pixels, w, h, PhysicalPoint::new(0, 0), None, None);
+
+        // 圆形笔刷内（像素中心距圆心 <= 10）恢复基底。
+        assert_eq!(
+            restore_pixel(&pixels, w, 50, 40),
+            restore_pixel(&base, w, 50, 40)
+        );
+        assert_eq!(
+            restore_pixel(&pixels, w, 59, 40),
+            restore_pixel(&base, w, 59, 40)
+        );
+        // 圆形外仍保留先前 Shape 的纯红色。
+        assert_eq!(restore_pixel(&pixels, w, 60, 40), [0x00, 0x00, 0xFF, 0xFF]);
+        assert_eq!(restore_pixel(&pixels, w, 50, 50), [0x00, 0x00, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn restore_respects_clip_origin_and_buffer_bounds() {
+        let (w, h) = (20usize, 16usize);
+        let origin = PhysicalPoint::new(100, 50);
+        let base: Vec<u8> = (0..w * h * 4)
+            .map(|i| match i % 4 {
+                0 => 0x10,
+                1 => 0x20,
+                2 => 0x30,
+                _ => 0xFF,
+            })
+            .collect();
+        let mut pixels = vec![0x11u8; w * h * 4];
+        // 屏幕坐标矩形覆盖整个缓冲及外部，clip 仅保留缓冲内 (3,2)-(9,7) 的区域。
+        let clip = Some(PhysicalRect::new(103, 52, 6, 5));
+        draw::draw_restore_annotation(
+            StrokeMode::Rect,
+            PhysicalRect::new(90, 40, 200, 200),
+            &[],
+            0.0,
+            &base,
+            &mut pixels,
+            w,
+            h,
+            origin,
+            clip,
+        );
+        for y in 0..h {
+            for x in 0..w {
+                let px = restore_pixel(&pixels, w, x, y);
+                let expected = if (3..9).contains(&x) && (2..7).contains(&y) {
+                    restore_pixel(&base, w, x, y)
+                } else {
+                    [0x11, 0x11, 0x11, 0x11]
+                };
+                assert_eq!(px, expected, "clip/origin 边界像素 ({x},{y})");
+            }
+        }
+
+        // 笔刷圆心落在缓冲左边缘外时，圆内可覆盖部分仍正确写回且不越界。
+        let mut brush_pixels = vec![0x22u8; w * h * 4];
+        draw::draw_restore_annotation(
+            StrokeMode::Brush,
+            PhysicalRect::new(0, 0, 1, 1),
+            &[PhysicalPoint::new(99, 60)],
+            3.0,
+            &base,
+            &mut brush_pixels,
+            w,
+            h,
+            origin,
+            None,
+        );
+        assert_eq!(
+            restore_pixel(&brush_pixels, w, 0, 10),
+            restore_pixel(&base, w, 0, 10),
+            "缓冲边缘内的圆内像素应恢复基底"
+        );
+        assert_eq!(
+            restore_pixel(&brush_pixels, w, 5, 10),
+            [0x22, 0x22, 0x22, 0x22],
+            "圆外像素不应变化"
+        );
+    }
+
+    #[test]
+    fn restore_draft_previews_base_while_drawing() {
+        let (w, h) = (100usize, 60usize);
+        let base = gradient_frame(w as u32, h as u32).bgra;
+        let mut pixels = base.clone();
+        let canvas = AnnotationCanvas {
+            items: vec![Annotation::Shape {
+                kind: ShapeKind::Rect,
+                rect: PhysicalRect::new(0, 0, 100, 60),
+                color: Rgba::new(0xFF, 0x00, 0x00, 0xFF),
+                thickness: 1.0,
+                line_style: LineStyle::Solid,
+                filled: true,
+                corner_radius: 0.0,
+            }],
+            draft: Some(restore_rect_annotation(
+                StrokeMode::Rect,
+                PhysicalRect::new(30, 20, 20, 20),
+            )),
+            ..Default::default()
+        };
+        canvas.render_onto(&mut pixels, w, h, PhysicalPoint::new(0, 0), None, None);
+        assert_eq!(
+            restore_pixel(&pixels, w, 35, 25),
+            restore_pixel(&base, w, 35, 25),
+            "Restore 草稿应实时预览还原基底"
+        );
+        assert_eq!(
+            restore_pixel(&pixels, w, 10, 10),
+            [0x00, 0x00, 0xFF, 0xFF],
+            "还原草稿范围外保留既有 Shape"
+        );
+        assert_eq!(
+            restore_pixel(&pixels, w, 60, 25),
+            [0x00, 0x00, 0xFF, 0xFF],
+            "还原草稿范围外保留既有 Shape"
+        );
+    }
+
+    #[test]
+    fn eraser_restore_bg_builds_restore_rect_brush_and_skips_erase_at() {
+        let shape = Annotation::Shape {
+            kind: ShapeKind::Rect,
+            rect: PhysicalRect::new(0, 0, 60, 60),
+            color: Rgba::new(0xD9, 0x4B, 0x38, 0xFF),
+            thickness: 2.0,
+            line_style: LineStyle::Solid,
+            filled: true,
+            corner_radius: 0.0,
+        };
+
+        // 矩形背景还原：拖拽生成 Restore 草稿，提交后进入 items 并可撤销。
+        let mut canvas = AnnotationCanvas {
+            items: vec![shape.clone()],
+            eraser_restore_bg: true,
+            eraser_mode: StrokeMode::Rect,
+            eraser_size: 20,
+            ..Default::default()
+        };
+        canvas.select_tool(ToolKind::Eraser);
+        canvas.begin_draw(PhysicalPoint::new(10, 10));
+        assert!(
+            matches!(
+                canvas.draft,
+                Some(Annotation::Restore {
+                    mode: StrokeMode::Rect,
+                    rect,
+                    ref points,
+                    brush_radius,
+                }) if rect == PhysicalRect::new(10, 10, 1, 1)
+                    && points == &vec![PhysicalPoint::new(10, 10)]
+                    && brush_radius == 10.0
+            ),
+            "背景还原模式应创建 Restore 草稿而不是直接擦除：{:?}",
+            canvas.draft
+        );
+        assert_eq!(
+            canvas.items.len(),
+            1,
+            "拖拽过程中不得调用 erase_at 删除图元"
+        );
+        assert!(canvas.eraser_rect.is_none());
+
+        canvas.update_draw(PhysicalPoint::new(10, 10), PhysicalPoint::new(40, 35));
+        assert!(matches!(
+            canvas.draft,
+            Some(Annotation::Restore {
+                rect,
+                mode: StrokeMode::Rect,
+                ..
+            }) if rect == PhysicalRect::new(10, 10, 30, 25)
+        ));
+        canvas.finish_draw();
+        assert!(canvas.draft.is_none());
+        assert_eq!(canvas.items.len(), 2);
+        assert!(matches!(
+            &canvas.items[1],
+            Annotation::Restore {
+                mode: StrokeMode::Rect,
+                rect,
+                brush_radius,
+                ..
+            } if *rect == PhysicalRect::new(10, 10, 30, 25) && *brush_radius == 10.0
+        ));
+        assert!(canvas.undo());
+        assert_eq!(canvas.items.len(), 1, "提交 Restore 应入撤销栈");
+        assert!(matches!(&canvas.items[0], Annotation::Shape { .. }));
+
+        // 笔刷背景还原：点按距离阈值累积 points，不删除已有图元。
+        let mut brush_canvas = AnnotationCanvas {
+            items: vec![shape],
+            eraser_restore_bg: true,
+            eraser_mode: StrokeMode::Brush,
+            eraser_size: 16,
+            ..Default::default()
+        };
+        brush_canvas.select_tool(ToolKind::Eraser);
+        brush_canvas.begin_draw(PhysicalPoint::new(20, 20));
+        assert!(matches!(
+            brush_canvas.draft,
+            Some(Annotation::Restore {
+                mode: StrokeMode::Brush,
+                ref points,
+                brush_radius,
+                ..
+            }) if points == &vec![PhysicalPoint::new(20, 20)] && brush_radius == 8.0
+        ));
+        // 与上一点距离 2（平方 4 < 9）不追加；距离 16 追加。
+        brush_canvas.update_draw(PhysicalPoint::new(20, 20), PhysicalPoint::new(22, 20));
+        brush_canvas.update_draw(PhysicalPoint::new(20, 20), PhysicalPoint::new(24, 20));
+        assert_eq!(
+            brush_canvas.draft.as_ref().map(|d| match d {
+                Annotation::Restore { points, .. } => points.len(),
+                _ => 0,
+            }),
+            Some(2)
+        );
+        assert_eq!(brush_canvas.items.len(), 1, "笔刷拖拽同样不得删除图元");
+        brush_canvas.finish_draw();
+        assert_eq!(brush_canvas.items.len(), 2);
+        assert!(matches!(
+            &brush_canvas.items[1],
+            Annotation::Restore {
+                mode: StrokeMode::Brush,
+                points,
+                brush_radius: 8.0,
+                ..
+            } if points == &vec![PhysicalPoint::new(20, 20), PhysicalPoint::new(24, 20)]
+        ));
+
+        // 关闭背景还原时，橡皮擦保持原有删除图元行为。
+        let mut plain = AnnotationCanvas {
+            items: vec![Annotation::Shape {
+                kind: ShapeKind::Rect,
+                rect: PhysicalRect::new(10, 10, 40, 40),
+                color: Rgba::new(0xD9, 0x4B, 0x38, 0xFF),
+                thickness: 2.0,
+                line_style: LineStyle::Solid,
+                filled: true,
+                corner_radius: 0.0,
+            }],
+            eraser_restore_bg: false,
+            eraser_mode: StrokeMode::Brush,
+            eraser_size: 16,
+            ..Default::default()
+        };
+        plain.select_tool(ToolKind::Eraser);
+        plain.begin_draw(PhysicalPoint::new(20, 20));
+        assert!(plain.items.is_empty(), "普通橡皮擦应命中并删除图元");
+        assert!(plain.draft.is_none());
+    }
+
+    #[test]
+    fn composite_onto_frame_commits_restore_without_leaving_draft() {
+        let (w, h) = (120usize, 80usize);
+        let mut frame = gradient_frame(w as u32, h as u32);
+        let before = frame.bgra.clone();
+        let mut canvas = AnnotationCanvas {
+            items: vec![Annotation::Shape {
+                kind: ShapeKind::Rect,
+                rect: PhysicalRect::new(10, 10, 60, 40),
+                color: Rgba::new(0xFF, 0x00, 0x00, 0xFF),
+                thickness: 1.0,
+                line_style: LineStyle::Solid,
+                filled: true,
+                corner_radius: 0.0,
+            }],
+            draft: Some(restore_rect_annotation(
+                StrokeMode::Rect,
+                PhysicalRect::new(30, 20, 20, 20),
+            )),
+            ..Default::default()
+        };
+        canvas.composite_onto_frame(&mut frame);
+        assert_eq!(canvas.items.len(), 2, "导出前应提交 Restore 草稿");
+        assert!(canvas.draft.is_none(), "导出后不得残留 Restore 草稿");
+        assert_eq!(
+            restore_pixel(&frame.bgra, w, 35, 25),
+            restore_pixel(&before, w, 35, 25),
+            "导出图中 Restore 区域应还原为原图"
+        );
+        assert_eq!(
+            restore_pixel(&frame.bgra, w, 15, 15),
+            [0x00, 0x00, 0xFF, 0xFF],
+            "Restore 区域外的 Shape 应保留"
+        );
+    }
+
+    #[test]
+    fn adjust_opacity_adjusts_shape_alpha_with_bounds_fingerprint_and_undo() {
+        let mut canvas = AnnotationCanvas::default();
+        canvas.select_tool(ToolKind::Shape);
+        canvas.shape_kind = ShapeKind::Rect;
+        canvas.shape_filled = true;
+        canvas.begin_draw(PhysicalPoint::new(10, 10));
+        canvas.update_draw(PhysicalPoint::new(10, 10), PhysicalPoint::new(60, 50));
+        canvas.finish_draw();
+        assert_eq!(canvas.items.len(), 1);
+        let before = canvas.render_fingerprint();
+
+        assert!(canvas.adjust_opacity(-10));
+        match &canvas.items[0] {
+            Annotation::Shape { color, .. } => {
+                assert_eq!((color.r, color.g, color.b), (0xD9, 0x4B, 0x38));
+                assert_eq!(color.a, opacity_percent_to_alpha(90));
+                assert_eq!(color.a, 230);
+            }
+            other => panic!("expected shape, got {other:?}"),
+        }
+        assert_ne!(
+            canvas.render_fingerprint(),
+            before,
+            "不透明度变化必须更新渲染指纹"
+        );
+        // undo 应恢复调整前的不透明度。
+        assert!(canvas.undo());
+        match &canvas.items[0] {
+            Annotation::Shape { color, .. } => assert_eq!(color.a, 255),
+            other => panic!("expected shape, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn adjust_opacity_handles_text_and_clamps_color_alpha_between_10_and_100_percent() {
+        let mut canvas = AnnotationCanvas {
+            items: vec![Annotation::Text {
+                pos: PhysicalPoint::new(5, 5),
+                text: "Alpha".into(),
+                color: Rgba::new(0x10, 0x20, 0x30, 0xFF),
+                font_size: 24,
+                bold: true,
+                italic: false,
+                outline: false,
+                background: None,
+                underline: false,
+            }],
+            ..Default::default()
+        };
+        canvas.last_drawn_index = Some(0);
+        assert!(canvas.adjust_opacity(-1000));
+        match &canvas.items[0] {
+            Annotation::Text { color, .. } => {
+                assert_eq!(color.a, opacity_percent_to_alpha(10));
+                assert_eq!(color.a, 26);
+                assert_eq!((color.r, color.g, color.b), (0x10, 0x20, 0x30));
+            }
+            other => panic!("expected text, got {other:?}"),
+        }
+        let snapshots = canvas.undo_history.len();
+        assert!(!canvas.adjust_opacity(-10), "低于 10% 应保持不变");
+        assert_eq!(canvas.undo_history.len(), snapshots, "未变化不得入撤销栈");
+        assert!(canvas.adjust_opacity(1000));
+        match &canvas.items[0] {
+            Annotation::Text { color, .. } => assert_eq!(color.a, 255),
+            other => panic!("expected text, got {other:?}"),
+        }
+        let snapshots = canvas.undo_history.len();
+        assert!(!canvas.adjust_opacity(10), "超过 100% 应保持不变");
+        assert_eq!(canvas.undo_history.len(), snapshots);
+        assert!(canvas.undo());
+        match &canvas.items[0] {
+            Annotation::Text { color, .. } => assert_eq!(color.a, 26),
+            other => panic!("expected text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn adjust_opacity_adjusts_spotlight_and_watermark_and_clamps() {
+        let mut spotlight_canvas = AnnotationCanvas {
+            items: vec![Annotation::Spotlight {
+                kind: ShapeKind::Rect,
+                rect: PhysicalRect::new(10, 10, 40, 40),
+                corner_radius: 0.0,
+                opacity: 50,
+            }],
+            ..Default::default()
+        };
+        spotlight_canvas.last_drawn_index = Some(0);
+        assert!(spotlight_canvas.adjust_opacity(-10));
+        assert!(matches!(
+            &spotlight_canvas.items[0],
+            Annotation::Spotlight { opacity: 40, .. }
+        ));
+        assert_eq!(spotlight_canvas.highlight_opacity, 40);
+        assert!(spotlight_canvas.adjust_opacity(-100));
+        assert!(matches!(
+            &spotlight_canvas.items[0],
+            Annotation::Spotlight { opacity: 5, .. }
+        ));
+        assert!(!spotlight_canvas.adjust_opacity(-10), "聚光灯下限为 5");
+        assert!(spotlight_canvas.adjust_opacity(200));
+        assert!(matches!(
+            &spotlight_canvas.items[0],
+            Annotation::Spotlight { opacity: 100, .. }
+        ));
+        assert_eq!(spotlight_canvas.highlight_opacity, 100);
+        assert!(!spotlight_canvas.adjust_opacity(10), "聚光灯上限为 100");
+        assert!(spotlight_canvas.undo());
+        assert!(matches!(
+            &spotlight_canvas.items[0],
+            Annotation::Spotlight { opacity: 5, .. }
+        ));
+
+        let mut watermark_canvas = AnnotationCanvas {
+            items: vec![Annotation::Watermark {
+                text: "内部资料".into(),
+                color: Rgba::new(0x88, 0x90, 0x9E, 0xFF),
+                font_size: 24,
+                opacity: 28,
+                angle_deg: -30,
+                spacing: 90,
+                offset_x: 0,
+                offset_y: 0,
+            }],
+            ..Default::default()
+        };
+        watermark_canvas.last_drawn_index = Some(0);
+        assert!(watermark_canvas.adjust_opacity(10));
+        assert!(matches!(
+            &watermark_canvas.items[0],
+            Annotation::Watermark { opacity: 38, .. }
+        ));
+        assert_eq!(watermark_canvas.watermark_opacity, 38);
+        assert!(watermark_canvas.adjust_opacity(1000));
+        assert!(matches!(
+            &watermark_canvas.items[0],
+            Annotation::Watermark { opacity: 100, .. }
+        ));
+        assert_eq!(watermark_canvas.watermark_opacity, 100);
+        assert!(!watermark_canvas.adjust_opacity(10));
+        assert!(watermark_canvas.adjust_opacity(-1000));
+        assert!(matches!(
+            &watermark_canvas.items[0],
+            Annotation::Watermark { opacity: 5, .. }
+        ));
+        assert_eq!(watermark_canvas.watermark_opacity, 5);
+        assert!(!watermark_canvas.adjust_opacity(-10));
+        assert!(watermark_canvas.undo());
+        assert!(matches!(
+            &watermark_canvas.items[0],
+            Annotation::Watermark { opacity: 100, .. }
+        ));
+    }
+
+    #[test]
+    fn adjust_opacity_rejects_mosaic_restore_and_empty_target_and_handles_draft() {
+        let mut empty = AnnotationCanvas::default();
+        assert!(!empty.adjust_opacity(10), "无目标时应返回 false");
+
+        let mut mosaic = AnnotationCanvas {
+            items: vec![mosaic_rect_draft()],
+            ..Default::default()
+        };
+        mosaic.last_drawn_index = Some(0);
+        assert!(!mosaic.adjust_opacity(-10), "马赛克不支持不透明度调整");
+        assert!(mosaic.undo_history.is_empty(), "不支持类型不得写入撤销栈");
+
+        let mut restore = AnnotationCanvas {
+            items: vec![restore_rect_annotation(
+                StrokeMode::Rect,
+                PhysicalRect::new(10, 10, 20, 20),
+            )],
+            ..Default::default()
+        };
+        restore.last_drawn_index = Some(0);
+        assert!(!restore.adjust_opacity(10), "背景还原不支持不透明度调整");
+        assert!(restore.undo_history.is_empty());
+
+        let mut draft_mosaic = AnnotationCanvas {
+            draft: Some(mosaic_rect_draft()),
+            ..Default::default()
+        };
+        assert!(!draft_mosaic.adjust_opacity(-10));
+        assert!(matches!(
+            draft_mosaic.draft,
+            Some(Annotation::Mosaic { .. })
+        ));
+
+        let mut draft_shape = AnnotationCanvas {
+            draft: Some(Annotation::Shape {
+                kind: ShapeKind::Rect,
+                rect: PhysicalRect::new(10, 10, 40, 30),
+                color: Rgba::new(0xD9, 0x4B, 0x38, 0xFF),
+                thickness: 2.0,
+                line_style: LineStyle::Solid,
+                filled: true,
+                corner_radius: 0.0,
+            }),
+            ..Default::default()
+        };
+        assert!(draft_shape.adjust_opacity(-10));
+        match &draft_shape.draft {
+            Some(Annotation::Shape { color, .. }) => {
+                assert_eq!(color.a, opacity_percent_to_alpha(90))
+            }
+            other => panic!("expected draft shape, got {other:?}"),
+        }
+        assert!(
+            draft_shape.undo_history.is_empty(),
+            "草稿调整不应进入撤销栈"
+        );
     }
 }

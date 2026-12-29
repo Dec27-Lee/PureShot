@@ -1,3 +1,4 @@
+mod cursor;
 pub mod dxgi;
 pub mod dxgi_region;
 pub mod error;
@@ -60,26 +61,59 @@ impl RecordingCapturer {
 
 /// 优先走 DXGI GPU 抓屏（HDR 显示器才做 FP16 色调映射，SDR 显示器原样直出），远程桌面、受限环境或驱动返回全黑帧时自动降级到 GDI BitBlt。
 pub fn capture_desktop(monitors: &[MonitorInfo]) -> Result<CapturedFrame, CaptureError> {
+    capture_desktop_with_cursor(monitors, false)
+}
+
+/// 与 [`capture_desktop`] 相同的抓屏链路，并可选把当前可见系统光标合成进采集帧。
+///
+/// `draw_cursor == false` 时行为与 [`capture_desktop`] 完全一致；为 `true` 时：
+/// - DXGI 帧返回后按黑/白两遍渲染重建光标 alpha 并以软件 source-over 合成；
+/// - GDI 回落路径复用录屏的 [`gdi::GdiRegionCapturer`]（BitBlt 后 `DrawIconEx`）。
+pub fn capture_desktop_with_cursor(
+    monitors: &[MonitorInfo],
+    draw_cursor: bool,
+) -> Result<CapturedFrame, CaptureError> {
     let bounds = virtual_bounds(monitors).ok_or(CaptureError::NoMonitors)?;
 
     match dxgi::capture_dxgi(bounds) {
-        Ok(frame) if !is_likely_black_frame(&frame) => {
+        Ok(mut frame) if !is_likely_black_frame(&frame) => {
             debug!(
                 width = frame.width(),
                 height = frame.height(),
+                draw_cursor,
                 "captured desktop via DXGI"
             );
+            if draw_cursor {
+                cursor::composite_system_cursor(&mut frame);
+            }
             Ok(frame)
         }
         Ok(_) => {
             warn!("DXGI returned an uninitialized black frame, falling back to GDI BitBlt");
-            gdi::capture_gdi(bounds)
+            capture_gdi_fallback(bounds, draw_cursor)
         }
         Err(err) => {
             warn!("DXGI capture unavailable ({err}), falling back to GDI BitBlt");
-            gdi::capture_gdi(bounds)
+            capture_gdi_fallback(bounds, draw_cursor)
         }
     }
+}
+
+/// GDI 回落采集；需要光标时走 GdiRegionCapturer（BitBlt + DrawIconEx）。
+fn capture_gdi_fallback(
+    bounds: PhysicalRect,
+    draw_cursor: bool,
+) -> Result<CapturedFrame, CaptureError> {
+    if !draw_cursor {
+        return gdi::capture_gdi(bounds);
+    }
+    let mut frame = CapturedFrame {
+        bounds,
+        bgra: Vec::new(),
+    };
+    let mut capturer = gdi::GdiRegionCapturer::new(bounds)?;
+    capturer.capture_into(&mut frame, true)?;
+    Ok(frame)
 }
 
 /// 均匀采样 64 个像素点，快速识别部分显卡驱动在新建 DXGI 复制会话时返回的未初始化全黑帧。
@@ -93,4 +127,33 @@ fn is_likely_black_frame(frame: &CapturedFrame) -> bool {
         .iter()
         .step_by(step)
         .all(|&[b, g, r, _]| r == 0 && g == 0 && b == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{capture_desktop, capture_desktop_with_cursor, capture_gdi_fallback, CaptureError};
+    use pureshot_core::PhysicalRect;
+
+    #[test]
+    fn capture_desktop_reports_no_monitors_for_empty_input() {
+        assert!(matches!(
+            capture_desktop(&[]),
+            Err(CaptureError::NoMonitors)
+        ));
+        assert!(matches!(
+            capture_desktop_with_cursor(&[], false),
+            Err(CaptureError::NoMonitors)
+        ));
+        assert!(matches!(
+            capture_desktop_with_cursor(&[], true),
+            Err(CaptureError::NoMonitors)
+        ));
+    }
+
+    #[test]
+    fn gdi_fallback_rejects_empty_bounds_with_and_without_cursor() {
+        let empty = PhysicalRect::new(0, 0, 0, 0);
+        assert!(capture_gdi_fallback(empty, false).is_err());
+        assert!(capture_gdi_fallback(empty, true).is_err());
+    }
 }

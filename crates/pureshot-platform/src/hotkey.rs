@@ -14,6 +14,12 @@ pub const HOTKEY_QUICK_COPY_ID: i32 = 4;
 pub const HOTKEY_DELAYED_CAPTURE_ID: i32 = 5;
 pub const HOTKEY_TRANSLATE_ID: i32 = 6;
 pub const HOTKEY_RECORD_ID: i32 = 7;
+pub const HOTKEY_CAPTURE_WINDOW_ID: i32 = 8;
+pub const HOTKEY_CAPTURE_MONITOR_ID: i32 = 9;
+pub const HOTKEY_CAPTURE_FULLSCREEN_ID: i32 = 10;
+pub const HOTKEY_CAPTURE_LAST_ID: i32 = 11;
+pub const HOTKEY_OCR_ID: i32 = 12;
+pub const HOTKEY_TRANSLATE_SELECTION_ID: i32 = 13;
 pub const HOTKEY_CAPTURE_EXTRA_BASE_ID: i32 = 100;
 pub const MAX_EXTRA_CAPTURE_HOTKEYS: usize = 5;
 
@@ -293,6 +299,36 @@ impl HotKeyRegistration {
         Self::register_single(hwnd, HOTKEY_RECORD_ID, preferred, DEFAULT_RECORD_HOTKEY)
     }
 
+    /// 注册窗口截图快捷键，空值或非法值返回错误（由调用方视为未绑定）。
+    pub fn register_capture_window(hwnd: HWND, spec: &str) -> Result<Self, PlatformError> {
+        Self::register_spec(hwnd, HOTKEY_CAPTURE_WINDOW_ID, spec)
+    }
+
+    /// 注册显示器截图快捷键，空值或非法值返回错误（由调用方视为未绑定）。
+    pub fn register_capture_monitor(hwnd: HWND, spec: &str) -> Result<Self, PlatformError> {
+        Self::register_spec(hwnd, HOTKEY_CAPTURE_MONITOR_ID, spec)
+    }
+
+    /// 注册全屏截图快捷键，空值或非法值返回错误（由调用方视为未绑定）。
+    pub fn register_capture_fullscreen(hwnd: HWND, spec: &str) -> Result<Self, PlatformError> {
+        Self::register_spec(hwnd, HOTKEY_CAPTURE_FULLSCREEN_ID, spec)
+    }
+
+    /// 注册重复上次选区截图快捷键，空值或非法值返回错误（由调用方视为未绑定）。
+    pub fn register_capture_last(hwnd: HWND, spec: &str) -> Result<Self, PlatformError> {
+        Self::register_spec(hwnd, HOTKEY_CAPTURE_LAST_ID, spec)
+    }
+
+    /// 注册 OCR 文字识别快捷键，空值或非法值返回错误（由调用方视为未绑定）。
+    pub fn register_ocr(hwnd: HWND, spec: &str) -> Result<Self, PlatformError> {
+        Self::register_spec(hwnd, HOTKEY_OCR_ID, spec)
+    }
+
+    /// 注册划词翻译快捷键（读取前台选中文字），空值或非法值返回错误。
+    pub fn register_translate_selection(hwnd: HWND, spec: &str) -> Result<Self, PlatformError> {
+        Self::register_spec(hwnd, HOTKEY_TRANSLATE_SELECTION_ID, spec)
+    }
+
     fn register_single(
         hwnd: HWND,
         id: i32,
@@ -421,6 +457,52 @@ mod tests {
         for id in ids {
             assert!(seen.insert(id), "duplicate global hotkey id: {id}");
         }
+    }
+
+    #[test]
+    fn new_capture_and_ocr_hotkey_ids_are_distinct_and_sequential() {
+        assert_eq!(HOTKEY_CAPTURE_WINDOW_ID, 8);
+        assert_eq!(HOTKEY_CAPTURE_MONITOR_ID, 9);
+        assert_eq!(HOTKEY_CAPTURE_FULLSCREEN_ID, 10);
+        assert_eq!(HOTKEY_CAPTURE_LAST_ID, 11);
+        assert_eq!(HOTKEY_OCR_ID, 12);
+        assert_eq!(HOTKEY_TRANSLATE_SELECTION_ID, 13);
+        let ids = [
+            HOTKEY_CAPTURE_ID,
+            HOTKEY_PIN_ID,
+            HOTKEY_TOGGLE_PINS_ID,
+            HOTKEY_QUICK_COPY_ID,
+            HOTKEY_DELAYED_CAPTURE_ID,
+            HOTKEY_TRANSLATE_ID,
+            HOTKEY_RECORD_ID,
+            HOTKEY_CAPTURE_WINDOW_ID,
+            HOTKEY_CAPTURE_MONITOR_ID,
+            HOTKEY_CAPTURE_FULLSCREEN_ID,
+            HOTKEY_CAPTURE_LAST_ID,
+            HOTKEY_OCR_ID,
+            HOTKEY_TRANSLATE_SELECTION_ID,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            assert!(seen.insert(id), "duplicate global hotkey id: {id}");
+        }
+        // 新常量不改变既有截图快捷键判定语义。
+        assert!(!is_capture_hotkey_id(HOTKEY_CAPTURE_WINDOW_ID));
+        assert!(!is_capture_hotkey_id(HOTKEY_CAPTURE_MONITOR_ID));
+        assert!(!is_capture_hotkey_id(HOTKEY_CAPTURE_FULLSCREEN_ID));
+        assert!(!is_capture_hotkey_id(HOTKEY_CAPTURE_LAST_ID));
+        assert!(!is_capture_hotkey_id(HOTKEY_OCR_ID));
+    }
+
+    #[test]
+    fn new_hotkey_registrations_reject_empty_or_invalid_without_registering() {
+        // 空串与非法值在调用 RegisterHotKey 前即返回 Err，不触碰真实系统注册。
+        let hwnd = HWND::default();
+        assert!(HotKeyRegistration::register_capture_window(hwnd, "").is_err());
+        assert!(HotKeyRegistration::register_capture_monitor(hwnd, "   ").is_err());
+        assert!(HotKeyRegistration::register_capture_fullscreen(hwnd, "A").is_err());
+        assert!(HotKeyRegistration::register_capture_last(hwnd, "Ctrl").is_err());
+        assert!(HotKeyRegistration::register_ocr(hwnd, "not-a-key").is_err());
     }
 
     #[test]

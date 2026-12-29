@@ -22,7 +22,7 @@
 | `pureshot-app-macos` | macOS 壳层：`NSApplication`/`NSWindow`、Core Graphics、PNG | 被其他 crate 依赖 |
 
 依赖方向（当前）：`core` ← `ui` ← `app`；`core` ← platform/capture/ocr/stitch/recorder ← `app`。
-`app-macos` 目前不依赖 workspace 内其他 crate（选区换算逻辑暂在壳层内），后续接入共享层前先冻结接口与垂直切片。
+`app-macos` 在 macOS 目标下依赖 workspace 内的 `pureshot-core`、`pureshot-stitch`、`pureshot-ui`（共享纯模块与标注模型）；其余平台 facade 暂未接入，后续按垂直切片推进。
 
 ## 3. 写代码时的硬性规则
 

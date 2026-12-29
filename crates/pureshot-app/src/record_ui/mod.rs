@@ -7,6 +7,7 @@
 //! - [`worker`]：独立后台采集/编码线程（复用 GDI 缓冲、合成鼠标光标、无阻塞落盘）；
 //! - `mod.rs`：会话生命周期管理、Win32 工具栏/弹层消息分发与各层协作编排。
 
+mod confirm_exit;
 mod hud_render;
 mod hud_state;
 mod layout;
@@ -19,21 +20,24 @@ use std::time::Instant;
 
 use pureshot_core::{PhysicalPoint, PhysicalRect};
 use pureshot_platform::PlatformError;
+use pureshot_recorder::audio::AudioLevels;
 use pureshot_recorder::{
-    list_audio_devices, AudioDevices, AudioSelection, AudioSource, RecordFormat,
+    list_audio_devices, AudioDevices, AudioSelection, AudioSource, EncodeQuality, EncodingPreset,
+    RecordFormat, VideoCodec,
 };
 use tracing::info;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, KillTimer, RegisterClassW,
     SetTimer, SetWindowDisplayAffinity, ShowWindow, CS_HREDRAW, CS_VREDRAW, SW_HIDE,
-    SW_SHOWNOACTIVATE, WDA_NONE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    SW_SHOWNOACTIVATE, WDA_NONE, WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::floating_ui::{
@@ -45,14 +49,19 @@ use crate::floating_ui::{
 use crate::text::FontSet;
 use crate::theme::{ACCENT, DANGER};
 
+use self::confirm_exit::{ConfirmExitOutcome, ExitConfirmState, ExitTrigger};
 use self::hud_render::{HudGlyphCache, InputHudOverlay};
 use self::hud_state::{InputHudShared, LowLevelInputHook};
 use self::layout::{
-    audio_index_from_key, audio_source_key, clamp_device_scroll, device_id_at, device_id_stale,
-    device_popup_rows, device_popup_visible_rows, fps_option_indices, hide_self_button_clickable,
-    render_devices_popup, render_mouse_effects_popup, render_record_bar, render_record_popup,
-    DeviceGroup, DevicePopupRow, RecordBarLayout, RecordBarRenderView, RecordBtn, RecordPhase,
-    RecordPopupKind, DELAY_PRESETS, FPS_PRESETS, GIF_FPS_INDICES,
+    audio_index_from_key, audio_popup_layout, audio_source_key, clamp_device_scroll,
+    clamp_ui_gain_db, device_id_at, device_id_stale, device_popup_rows, device_popup_visible_rows,
+    encoding_popup_hit_at, encoding_popup_hover_index, fps_option_indices, gain_from_slider_x,
+    hide_self_button_clickable, max_size_value_at, normalize_max_size, render_audio_popup,
+    render_devices_popup, render_encoding_popup, render_mouse_effects_popup, render_record_bar,
+    render_record_popup, AudioSliderLayout, DeviceGroup, DevicePopupRow, EncodingChipHit,
+    EncodingSetting, RecordBarLayout, RecordBarRenderView, RecordBtn, RecordPhase, RecordPopupKind,
+    AUDIO_LABELS, AUDIO_POPUP_ROW_COUNT, DELAY_PRESETS, ENCODING_POPUP_ROW_COUNT, FPS_PRESETS,
+    GAIN_MAX_DB, GAIN_MIN_DB, GIF_FPS_INDICES,
 };
 use self::worker::{RecorderWorker, WorkerParams};
 
@@ -64,14 +73,22 @@ const RECORD_POPUP_CLASS: windows::core::PCWSTR = w!("PureShot.RecordMenuPopupWi
 const TIMER_HUD: usize = 1;
 const TIMER_TICK: usize = 2;
 const TIMER_ESC_FALLBACK: usize = 3;
+const TIMER_AUDIO_METER: usize = 4;
 const HOTKEY_ESC_RECORD: i32 = 0x5102;
 const HUD_REFRESH_MS: u32 = 16;
+const AUDIO_METER_MS: u32 = 60;
 
 static CONTROLLER_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// 绑定主控制器窗口句柄，供后台录屏保存完成后通过 `WM_RECORD_FINISHED` 推送非阻塞通知。
 pub fn set_controller_hwnd(hwnd: HWND) {
     CONTROLLER_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioSliderKind {
+    System,
+    Mic,
 }
 
 struct RecordSessionState {
@@ -93,6 +110,11 @@ struct RecordSessionState {
     audio_idx: usize,
     speaker_id: String,
     microphone_id: String,
+    gain_system_db: i32,
+    gain_mic_db: i32,
+    audio_levels: AudioLevels,
+    audio_drag: Option<AudioSliderKind>,
+    audio_meter_timer_on: bool,
     devices: AudioDevices,
     device_scroll: usize,
     show_input_hud: bool,
@@ -101,6 +123,14 @@ struct RecordSessionState {
     mouse_highlight: bool,
     mouse_trail: bool,
     click_effect: bool,
+    video_codec: VideoCodec,
+    hardware_encode: bool,
+    quality: EncodeQuality,
+    max_size: u32,
+    encoding_preset: EncodingPreset,
+    confirm_exit_enabled: bool,
+    exit_confirm: ExitConfirmState,
+    exit_hint_visible: bool,
     hud_shared: Arc<InputHudShared>,
     hud_glyphs: Arc<HudGlyphCache>,
     _hud_hook: LowLevelInputHook,
@@ -143,6 +173,13 @@ impl RecordSessionState {
         self.show_input_hud || self.mouse_highlight || self.mouse_trail || self.click_effect
     }
 
+    /// 音频弹层打开且处于录制/暂停阶段时，才需要轮询实时电平。
+    fn audio_meter_active(&self) -> bool {
+        self.active_popup == Some(RecordPopupKind::Audio)
+            && self.popup_placement.is_some()
+            && matches!(self.phase, RecordPhase::Recording | RecordPhase::Paused)
+    }
+
     fn hide_hud_overlay_if_inactive(&mut self) {
         if !self.hud_should_be_active() {
             if let Some(overlay) = self.hud_overlay.as_mut() {
@@ -182,6 +219,41 @@ impl RecordSessionState {
             active_popup: self.active_popup,
         }
     }
+
+    /// 是否处于有有效录制内容的阶段（倒计时/空闲不属于录制中）。
+    fn has_active_recording(&self) -> bool {
+        matches!(self.phase, RecordPhase::Recording | RecordPhase::Paused) && self.worker.is_some()
+    }
+
+    /// 在录屏工具栏显示误触退出二次确认提示（锚定取消按钮）。
+    fn show_exit_confirm_hint(&mut self, trigger: ExitTrigger) {
+        let anchor = self.layout.button_rect(RecordBtn::Cancel);
+        self.tooltip
+            .show_for_button(self.bar_hwnd, anchor, trigger.hint(), &[]);
+        self.exit_hint_visible = true;
+    }
+
+    /// 处理一次退出/取消请求；返回 `true` 表示应立即关闭录屏会话。
+    fn request_exit(&mut self, trigger: ExitTrigger, now: Instant) -> bool {
+        let outcome = self.exit_confirm.request(
+            self.confirm_exit_enabled,
+            self.has_active_recording(),
+            trigger,
+            now,
+        );
+        match outcome {
+            ConfirmExitOutcome::Proceed | ConfirmExitOutcome::Confirmed(_) => {
+                self.exit_confirm.clear();
+                self.exit_hint_visible = false;
+                self.tooltip.hide();
+                true
+            }
+            ConfirmExitOutcome::Armed(trigger) => {
+                self.show_exit_confirm_hint(trigger);
+                false
+            }
+        }
+    }
 }
 
 fn set_window_capture_exclusion(hwnd: HWND, hide: bool) {
@@ -199,6 +271,10 @@ fn set_window_capture_exclusion(hwnd: HWND, hide: bool) {
 }
 
 fn refresh_button_tooltip(state: &mut RecordSessionState, hwnd: HWND, kind: RecordBtn) {
+    if let Some(trigger) = state.exit_confirm.armed_trigger(Instant::now()) {
+        state.show_exit_confirm_hint(trigger);
+        return;
+    }
     if let Some(btn) = state.layout.buttons.iter().find(|b| b.kind == kind) {
         let (label, keys) = kind.tooltip_parts(&state.render_view());
         state.tooltip.show_for_button(hwnd, btn.rect, label, keys);
@@ -302,6 +378,14 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
     let audio_idx = audio_index_from_key(&saved.record_audio_source);
     let speaker_id = saved.record_speaker_id.trim().to_string();
     let microphone_id = saved.record_microphone_id.trim().to_string();
+    let gain_system_db = clamp_ui_gain_db(saved.record_audio_gain_system);
+    let gain_mic_db = clamp_ui_gain_db(saved.record_audio_gain_mic);
+    let video_codec = VideoCodec::from_key(&saved.record_codec);
+    let hardware_encode = saved.record_hardware_encode;
+    let quality = EncodeQuality::from_key(&saved.record_quality);
+    let max_size = normalize_max_size(saved.record_max_size);
+    let encoding_preset = EncodingPreset::from_key(&saved.record_encoding_preset);
+    let confirm_exit_enabled = saved.confirm_exit_shortcut;
 
     let hud_shared = InputHudShared::new(rect, show_input_hud);
     hud_shared.set_mouse_highlight(mouse_highlight);
@@ -350,6 +434,11 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
         audio_idx,
         speaker_id,
         microphone_id,
+        gain_system_db,
+        gain_mic_db,
+        audio_levels: AudioLevels::default(),
+        audio_drag: None,
+        audio_meter_timer_on: false,
         devices: AudioDevices::default(),
         device_scroll: 0,
         show_input_hud,
@@ -358,6 +447,14 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
         mouse_highlight,
         mouse_trail,
         click_effect,
+        video_codec,
+        hardware_encode,
+        quality,
+        max_size,
+        encoding_preset,
+        confirm_exit_enabled,
+        exit_confirm: ExitConfirmState::default(),
+        exit_hint_visible: false,
         hud_shared,
         hud_glyphs,
         _hud_hook: hud_hook,
@@ -399,7 +496,7 @@ fn record_rect_center(state: &RecordSessionState) -> PhysicalPoint {
     )
 }
 
-/// 把当前选择的格式、帧率、录制延迟、隐藏自身、声音来源/设备与鼠标效果写回配置。
+/// 把当前选择的格式、帧率、录制延迟、隐藏自身、声音来源/设备、鼠标效果与编码设置写回配置。
 fn save_record_prefs(state: &RecordSessionState) {
     let format = if RecordFormat::ALL[state.format_idx] == RecordFormat::Gif {
         "gif"
@@ -409,6 +506,9 @@ fn save_record_prefs(state: &RecordSessionState) {
     let fps = FPS_PRESETS[state.fps_idx];
     let delay = DELAY_PRESETS[state.delay_idx];
     let audio_source = audio_source_key(AudioSource::ALL[state.audio_idx]);
+    let codec_key = state.video_codec.key();
+    let quality_key = state.quality.key();
+    let preset_key = state.encoding_preset.key();
     let mut cfg = crate::config::AppConfig::load();
     if cfg.record_format != format
         || cfg.record_fps != fps
@@ -418,8 +518,15 @@ fn save_record_prefs(state: &RecordSessionState) {
         || cfg.record_audio_source != audio_source
         || cfg.record_speaker_id != state.speaker_id
         || cfg.record_microphone_id != state.microphone_id
+        || cfg.record_audio_gain_system != state.gain_system_db
+        || cfg.record_audio_gain_mic != state.gain_mic_db
         || cfg.record_mouse_trail != state.mouse_trail
         || cfg.record_click_effect != state.click_effect
+        || cfg.record_codec != codec_key
+        || cfg.record_hardware_encode != state.hardware_encode
+        || cfg.record_quality != quality_key
+        || cfg.record_max_size != state.max_size
+        || cfg.record_encoding_preset != preset_key
     {
         cfg.record_format = format.to_string();
         cfg.record_fps = fps;
@@ -429,8 +536,15 @@ fn save_record_prefs(state: &RecordSessionState) {
         cfg.record_audio_source = audio_source.to_string();
         cfg.record_speaker_id.clone_from(&state.speaker_id);
         cfg.record_microphone_id.clone_from(&state.microphone_id);
+        cfg.record_audio_gain_system = state.gain_system_db;
+        cfg.record_audio_gain_mic = state.gain_mic_db;
         cfg.record_mouse_trail = state.mouse_trail;
         cfg.record_click_effect = state.click_effect;
+        cfg.record_codec = codec_key.to_string();
+        cfg.record_hardware_encode = state.hardware_encode;
+        cfg.record_quality = quality_key.to_string();
+        cfg.record_max_size = state.max_size;
+        cfg.record_encoding_preset = preset_key.to_string();
         let _ = cfg.save();
     }
 }
@@ -449,11 +563,26 @@ fn close_active_record() {
             let _ = KillTimer(state.bar_hwnd, TIMER_HUD);
             let _ = KillTimer(state.bar_hwnd, TIMER_TICK);
             let _ = KillTimer(state.bar_hwnd, TIMER_ESC_FALLBACK);
+            let _ = KillTimer(state.bar_hwnd, TIMER_AUDIO_METER);
             let _ = DestroyWindow(state.popup_hwnd);
             let _ = DestroyWindow(state.bar_hwnd);
         }
         drop(state);
         crate::memory::reclaim_after_transient_close();
+    }
+}
+
+/// 处理一次 Esc / 取消触发的退出请求：录制中开启二次确认时先提示等待，窗口内再次触发才关闭。
+fn trigger_record_exit(trigger: ExitTrigger) {
+    let should_close = ACTIVE_RECORD.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        state.request_exit(trigger, Instant::now())
+    });
+    if should_close {
+        close_active_record();
     }
 }
 
@@ -493,10 +622,31 @@ fn render_active_popup(state: &RecordSessionState) {
             &state.fonts,
             scale,
         ),
-        RecordPopupKind::Delay
-        | RecordPopupKind::Format
-        | RecordPopupKind::Fps
-        | RecordPopupKind::Audio => {
+        RecordPopupKind::Encoding => render_encoding_popup(
+            state.popup_hwnd,
+            placement,
+            state.video_codec,
+            state.quality,
+            state.max_size,
+            state.hardware_encode,
+            state.encoding_preset,
+            state.popup_hovered,
+            &state.fonts,
+            scale,
+        ),
+        RecordPopupKind::Audio => render_audio_popup(
+            state.popup_hwnd,
+            placement,
+            state.audio_idx,
+            state.gain_system_db,
+            state.gain_mic_db,
+            state.audio_levels,
+            state.phase == RecordPhase::Idle,
+            state.popup_hovered,
+            &state.fonts,
+            scale,
+        ),
+        RecordPopupKind::Delay | RecordPopupKind::Format | RecordPopupKind::Fps => {
             let fmt = RecordFormat::ALL[state.format_idx];
             let selected = match kind {
                 RecordPopupKind::Delay => state.delay_idx,
@@ -505,8 +655,7 @@ fn render_active_popup(state: &RecordSessionState) {
                     .iter()
                     .position(|&i| i == state.fps_idx)
                     .unwrap_or(0),
-                RecordPopupKind::Audio => state.audio_idx,
-                RecordPopupKind::Devices | RecordPopupKind::MouseEffects => 0,
+                _ => 0,
             };
             render_record_popup(
                 state.popup_hwnd,
@@ -522,7 +671,8 @@ fn render_active_popup(state: &RecordSessionState) {
     }
 }
 
-/// 弹层行数：设备弹层受运行时设备数量与最大可见行数约束，其余弹层使用固定选项数。
+/// 弹层行数：设备弹层受运行时设备数量与最大可见行数约束，音频弹层使用自定义复合区，
+/// 其余弹层使用固定选项数。
 fn popup_row_count(state: &RecordSessionState, kind: RecordPopupKind) -> usize {
     match kind {
         RecordPopupKind::Devices => {
@@ -530,6 +680,8 @@ fn popup_row_count(state: &RecordSessionState, kind: RecordPopupKind) -> usize {
             device_popup_visible_rows(total)
         }
         RecordPopupKind::MouseEffects => layout::MOUSE_EFFECT_LABELS.len(),
+        RecordPopupKind::Encoding => ENCODING_POPUP_ROW_COUNT,
+        RecordPopupKind::Audio => AUDIO_POPUP_ROW_COUNT,
         _ => kind.items_for(RecordFormat::ALL[state.format_idx]).len(),
     }
 }
@@ -569,6 +721,7 @@ fn set_active_popup(state: &mut RecordSessionState, next: Option<RecordPopupKind
     }
     state.active_popup = next;
     state.popup_hovered = None;
+    state.audio_drag = None;
     if next == Some(RecordPopupKind::Devices) {
         // 设备可能热插拔：每次打开都重新枚举，并把滚动位置归零。
         state.devices = list_audio_devices();
@@ -577,7 +730,11 @@ fn set_active_popup(state: &mut RecordSessionState, next: Option<RecordPopupKind
     }
     if next.is_some() {
         state.tooltip.hide();
+        state.exit_hint_visible = false;
         if update_active_popup_placement(state) {
+            if next == Some(RecordPopupKind::Audio) && state.audio_meter_active() {
+                refresh_audio_levels(state);
+            }
             render_active_popup(state);
             // 弹层每次重开都重新应用排除，避免新建/复用时遗漏隐藏自身。
             state.apply_popup_capture_exclusion();
@@ -592,6 +749,7 @@ fn set_active_popup(state: &mut RecordSessionState, next: Option<RecordPopupKind
         }
     }
     state.sync_hud_exclusions();
+    sync_audio_meter_timer(state);
     unsafe {
         let _ = InvalidateRect(state.bar_hwnd, None, false);
     }
@@ -599,6 +757,9 @@ fn set_active_popup(state: &mut RecordSessionState, next: Option<RecordPopupKind
 
 fn begin_recording_now(state: &mut RecordSessionState) {
     set_active_popup(state, None);
+    state.exit_confirm.clear();
+    state.exit_hint_visible = false;
+    state.tooltip.hide();
     state.hud_shared.reset();
     state.ensure_hud_overlay();
     if let Some(overlay) = state.hud_overlay.as_mut() {
@@ -618,6 +779,8 @@ fn begin_recording_now(state: &mut RecordSessionState) {
             source: AudioSource::ALL[state.audio_idx],
             speaker_id: configured_device_id(&state.speaker_id),
             microphone_id: configured_device_id(&state.microphone_id),
+            system_gain_db: state.gain_system_db as f32,
+            mic_gain_db: state.gain_mic_db as f32,
         },
         scale: state.hud_scale,
         burn_hud,
@@ -630,6 +793,7 @@ fn begin_recording_now(state: &mut RecordSessionState) {
     state.phase = RecordPhase::Recording;
     state.elapsed_secs = 0;
     state.frame.set_color(DANGER);
+    sync_audio_meter_timer(state);
     unsafe {
         SetTimer(state.bar_hwnd, TIMER_TICK, 1000, None);
         let _ = InvalidateRect(state.bar_hwnd, None, false);
@@ -648,15 +812,32 @@ unsafe extern "system" fn record_popup_wnd_proc(
             let pt = mouse_point(lparam);
             ACTIVE_RECORD.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
+                    if let Some(kind) = state.audio_drag {
+                        if state.active_popup == Some(RecordPopupKind::Audio) {
+                            if apply_audio_slider(state, kind, pt.x) {
+                                render_active_popup(state);
+                            }
+                            return;
+                        }
+                        state.audio_drag = None;
+                    }
                     if !state.tracking_popup {
                         track_mouse_leave(hwnd);
                         state.tracking_popup = true;
                     }
-                    let next = state
-                        .popup_placement
-                        .as_ref()
-                        .and_then(|p| p.hit_item(pt))
-                        .filter(|&index| popup_row_selectable(state, index));
+                    let next = if state.active_popup == Some(RecordPopupKind::Encoding) {
+                        let scale = state.layout.m.scale;
+                        state
+                            .popup_placement
+                            .as_ref()
+                            .and_then(|p| encoding_popup_hover_index(p, scale, pt))
+                    } else {
+                        state
+                            .popup_placement
+                            .as_ref()
+                            .and_then(|p| p.hit_item(pt))
+                            .filter(|&index| popup_row_selectable(state, index))
+                    };
                     if next != state.popup_hovered {
                         state.popup_hovered = next;
                         render_active_popup(state);
@@ -717,8 +898,33 @@ unsafe extern "system" fn record_popup_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             let pt = mouse_point(lparam);
+            let mut capture_audio = false;
             ACTIVE_RECORD.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
+                    if state.active_popup == Some(RecordPopupKind::Audio) {
+                        capture_audio = handle_audio_popup_click(state, pt);
+                        render_active_popup(state);
+                        unsafe {
+                            let _ = InvalidateRect(state.bar_hwnd, None, false);
+                        }
+                        return;
+                    }
+                    if state.active_popup == Some(RecordPopupKind::Encoding) {
+                        let scale = state.layout.m.scale;
+                        let hit = state
+                            .popup_placement
+                            .as_ref()
+                            .and_then(|p| encoding_popup_hit_at(p, scale, pt));
+                        if let Some(hit) = hit {
+                            apply_encoding_popup_choice(state, hit);
+                            save_record_prefs(state);
+                            render_active_popup(state);
+                            unsafe {
+                                let _ = InvalidateRect(state.bar_hwnd, None, false);
+                            }
+                        }
+                        return;
+                    }
                     let hit = state.popup_placement.as_ref().and_then(|p| p.hit_item(pt));
                     if let (Some(kind), Some(idx)) = (state.active_popup, hit) {
                         let keep_open = match kind {
@@ -742,11 +948,7 @@ unsafe extern "system" fn record_popup_wnd_proc(
                                 }
                                 false
                             }
-                            RecordPopupKind::Audio => {
-                                state.audio_idx = idx;
-                                save_record_prefs(state);
-                                false
-                            }
+                            RecordPopupKind::Audio => true,
                             RecordPopupKind::Devices => {
                                 handle_devices_popup_click(state, idx);
                                 true
@@ -755,6 +957,7 @@ unsafe extern "system" fn record_popup_wnd_proc(
                                 handle_mouse_effects_popup_click(state, idx);
                                 true
                             }
+                            RecordPopupKind::Encoding => true,
                         };
                         if matches!(
                             kind,
@@ -773,22 +976,166 @@ unsafe extern "system" fn record_popup_wnd_proc(
                     }
                 }
             });
+            if capture_audio {
+                let _ = unsafe { SetCapture(hwnd) };
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let had_drag = ACTIVE_RECORD.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.audio_drag.take().is_some()
+                } else {
+                    false
+                }
+            });
+            if had_drag {
+                let _ = unsafe { ReleaseCapture() };
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            ACTIVE_RECORD.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.audio_drag = None;
+                }
+            });
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
-/// 设备弹层的分组标题不可悬停/点选，其余弹层所有行都可交互。
+/// 设备弹层的分组标题不可悬停/点选；音频弹层仅 Idle 阶段的前 4 个来源行可悬停点选，
+/// 增益滑块在 Idle 阶段通过自定义拖拽处理。
 fn popup_row_selectable(state: &RecordSessionState, visible_index: usize) -> bool {
-    if state.active_popup != Some(RecordPopupKind::Devices) {
+    match state.active_popup {
+        Some(RecordPopupKind::Devices) => {
+            let rows = device_popup_rows(&state.devices);
+            let visible = device_popup_visible_rows(rows.len());
+            let scroll = clamp_device_scroll(rows.len(), visible, state.device_scroll);
+            rows.get(scroll + visible_index)
+                .is_some_and(|row| matches!(row, DevicePopupRow::Option(..)))
+        }
+        Some(RecordPopupKind::Audio) => {
+            state.phase == RecordPhase::Idle && visible_index < AUDIO_LABELS.len()
+        }
+        _ => true,
+    }
+}
+
+/// 音频弹层的滑块命中区：轨道水平范围适当外扩，垂直覆盖整行方便点按。
+fn audio_slider_hit(slider: &AudioSliderLayout, pt: PhysicalPoint, scale: f32) -> bool {
+    let pad = (4.0 * scale).round() as i32;
+    let hit = PhysicalRect::new(
+        slider.track.x - pad,
+        slider.row.y,
+        slider.track.width + (pad * 2) as u32,
+        slider.row.height,
+    );
+    hit.contains(pt)
+}
+
+/// 按滑块轨道上的 x 坐标更新对应声源增益；值未变化时不写配置、不重绘。
+fn apply_audio_slider(state: &mut RecordSessionState, kind: AudioSliderKind, x: i32) -> bool {
+    if state.phase != RecordPhase::Idle || state.active_popup != Some(RecordPopupKind::Audio) {
+        return false;
+    }
+    let scale = state.layout.m.scale;
+    let db = {
+        let Some(placement) = state.popup_placement.as_ref() else {
+            return false;
+        };
+        let layout = audio_popup_layout(placement, scale);
+        let track = match kind {
+            AudioSliderKind::System => layout.system_slider.track,
+            AudioSliderKind::Mic => layout.mic_slider.track,
+        };
+        gain_from_slider_x(track, x, GAIN_MIN_DB, GAIN_MAX_DB)
+    };
+    let changed = match kind {
+        AudioSliderKind::System => {
+            if state.gain_system_db == db {
+                false
+            } else {
+                state.gain_system_db = db;
+                true
+            }
+        }
+        AudioSliderKind::Mic => {
+            if state.gain_mic_db == db {
+                false
+            } else {
+                state.gain_mic_db = db;
+                true
+            }
+        }
+    };
+    if changed {
+        save_record_prefs(state);
+    }
+    changed
+}
+
+/// 处理音频弹层点击：Idle 阶段可切换来源行或按下滑块开始拖拽；返回是否开始拖拽。
+fn handle_audio_popup_click(state: &mut RecordSessionState, pt: PhysicalPoint) -> bool {
+    if state.phase != RecordPhase::Idle {
+        return false;
+    }
+    let scale = state.layout.m.scale;
+    let Some(placement) = state.popup_placement.as_ref() else {
+        return false;
+    };
+    let layout = audio_popup_layout(placement, scale);
+    if let Some(index) = layout.source_rows.iter().position(|rect| rect.contains(pt)) {
+        if state.audio_idx != index {
+            state.audio_idx = index;
+            save_record_prefs(state);
+        }
+        return false;
+    }
+    if audio_slider_hit(&layout.system_slider, pt, scale) {
+        state.audio_drag = Some(AudioSliderKind::System);
+        let _ = apply_audio_slider(state, AudioSliderKind::System, pt.x);
         return true;
     }
-    let rows = device_popup_rows(&state.devices);
-    let visible = device_popup_visible_rows(rows.len());
-    let scroll = clamp_device_scroll(rows.len(), visible, state.device_scroll);
-    rows.get(scroll + visible_index)
-        .is_some_and(|row| matches!(row, DevicePopupRow::Option(..)))
+    if audio_slider_hit(&layout.mic_slider, pt, scale) {
+        state.audio_drag = Some(AudioSliderKind::Mic);
+        let _ = apply_audio_slider(state, AudioSliderKind::Mic, pt.x);
+        return true;
+    }
+    false
+}
+
+fn refresh_audio_levels(state: &mut RecordSessionState) -> bool {
+    let next = state
+        .worker
+        .as_ref()
+        .map(RecorderWorker::levels)
+        .unwrap_or_default();
+    if next == state.audio_levels {
+        return false;
+    }
+    state.audio_levels = next;
+    true
+}
+
+/// 仅在音频弹层打开且录制/暂停时运行电平轮询定时器；其余时候清零电平。
+fn sync_audio_meter_timer(state: &mut RecordSessionState) {
+    if state.audio_meter_active() {
+        if !state.audio_meter_timer_on {
+            let id = unsafe { SetTimer(state.bar_hwnd, TIMER_AUDIO_METER, AUDIO_METER_MS, None) };
+            state.audio_meter_timer_on = id != 0;
+        }
+    } else {
+        if state.audio_meter_timer_on {
+            unsafe {
+                let _ = KillTimer(state.bar_hwnd, TIMER_AUDIO_METER);
+            }
+            state.audio_meter_timer_on = false;
+        }
+        state.audio_levels = AudioLevels::default();
+    }
 }
 
 fn handle_devices_popup_click(state: &mut RecordSessionState, visible_index: usize) {
@@ -833,6 +1180,28 @@ fn handle_mouse_effects_popup_click(state: &mut RecordSessionState, index: usize
     save_record_prefs(state);
 }
 
+/// 应用编码弹层的一次分段选择（调用方负责保存配置并重绘）。
+fn apply_encoding_popup_choice(state: &mut RecordSessionState, hit: EncodingChipHit) {
+    match hit.setting {
+        EncodingSetting::Codec => {
+            state.video_codec = VideoCodec::ALL[hit.option.min(VideoCodec::ALL.len() - 1)];
+        }
+        EncodingSetting::Quality => {
+            state.quality = EncodeQuality::ALL[hit.option.min(EncodeQuality::ALL.len() - 1)];
+        }
+        EncodingSetting::MaxSize => {
+            state.max_size = max_size_value_at(hit.option);
+        }
+        EncodingSetting::Hardware => {
+            state.hardware_encode = hit.option == 0;
+        }
+        EncodingSetting::Preset => {
+            state.encoding_preset =
+                EncodingPreset::ALL[hit.option.min(EncodingPreset::ALL.len() - 1)];
+        }
+    }
+}
+
 fn set_mouse_highlight(state: &mut RecordSessionState, enabled: bool) {
     state.mouse_highlight = enabled;
     state.hud_shared.set_mouse_highlight(enabled);
@@ -850,6 +1219,23 @@ fn toggle_mouse_effects_popup() {
                 None
             } else {
                 Some(RecordPopupKind::MouseEffects)
+            };
+            set_active_popup(state, next);
+        }
+    });
+}
+
+/// 音频弹层在 MP4 下任意阶段都可打开（录屏中用于查看实时电平），GIF 无音频不响应。
+fn toggle_audio_popup() {
+    ACTIVE_RECORD.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            if RecordFormat::ALL[state.format_idx] != RecordFormat::Mp4 {
+                return;
+            }
+            let next = if state.active_popup == Some(RecordPopupKind::Audio) {
+                None
+            } else {
+                Some(RecordPopupKind::Audio)
             };
             set_active_popup(state, next);
         }
@@ -880,8 +1266,12 @@ unsafe extern "system" fn bar_wnd_proc(
             ACTIVE_RECORD.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
                     state.tooltip.hide();
+                    state.exit_hint_visible = false;
                     if state.active_popup.is_some() && update_active_popup_placement(state) {
                         render_active_popup(state);
+                    }
+                    if let Some(trigger) = state.exit_confirm.armed_trigger(Instant::now()) {
+                        state.show_exit_confirm_hint(trigger);
                     }
                     state.sync_hud_exclusions();
                 }
@@ -889,11 +1279,11 @@ unsafe extern "system" fn bar_wnd_proc(
             LRESULT(0)
         }
         WM_HOTKEY if wparam.0 == HOTKEY_ESC_RECORD as usize => {
-            close_active_record();
+            trigger_record_exit(ExitTrigger::Esc);
             LRESULT(0)
         }
         WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
-            close_active_record();
+            trigger_record_exit(ExitTrigger::Esc);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -909,7 +1299,10 @@ unsafe extern "system" fn bar_wnd_proc(
                     state.hovering_grip = state.layout.grip_rect.contains(pt);
                     if next != state.hovered {
                         state.hovered = next;
-                        if let Some(btn) = hit {
+                        if let Some(trigger) = state.exit_confirm.armed_trigger(Instant::now()) {
+                            // 二次确认窗口内保持提示，避免被普通按钮提示覆盖。
+                            state.show_exit_confirm_hint(trigger);
+                        } else if let Some(btn) = hit {
                             let popup_matches = state
                                 .active_popup
                                 .is_some_and(|k| k.trigger_button() == btn.kind);
@@ -919,8 +1312,10 @@ unsafe extern "system" fn bar_wnd_proc(
                                 let (label, keys) = btn.kind.tooltip_parts(&state.render_view());
                                 state.tooltip.show_for_button(hwnd, btn.rect, label, keys);
                             }
+                            state.exit_hint_visible = false;
                         } else {
                             state.tooltip.hide();
+                            state.exit_hint_visible = false;
                         }
                         let _ = InvalidateRect(hwnd, None, false);
                     }
@@ -933,7 +1328,12 @@ unsafe extern "system" fn bar_wnd_proc(
                 if let Some(state) = slot.borrow_mut().as_mut() {
                     state.tracking_bar = false;
                     state.hovering_grip = false;
-                    state.tooltip.hide();
+                    if let Some(trigger) = state.exit_confirm.armed_trigger(Instant::now()) {
+                        state.show_exit_confirm_hint(trigger);
+                    } else {
+                        state.tooltip.hide();
+                        state.exit_hint_visible = false;
+                    }
                     if state.hovered.take().is_some() {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
@@ -949,7 +1349,14 @@ unsafe extern "system" fn bar_wnd_proc(
                         Some(RecordBtn::TimerDelay | RecordBtn::Format | RecordBtn::Fps) => {
                             s.phase == RecordPhase::Idle
                         }
-                        Some(RecordBtn::Audio | RecordBtn::Devices) => {
+                        Some(RecordBtn::Encoding) => {
+                            s.phase == RecordPhase::Idle
+                                && RecordFormat::ALL[s.format_idx] == RecordFormat::Mp4
+                        }
+                        Some(RecordBtn::Audio) => {
+                            RecordFormat::ALL[s.format_idx] == RecordFormat::Mp4
+                        }
+                        Some(RecordBtn::Devices) => {
                             s.phase == RecordPhase::Idle
                                 && RecordFormat::ALL[s.format_idx] == RecordFormat::Mp4
                         }
@@ -1013,7 +1420,8 @@ fn handle_bar_click(hwnd: HWND, pt: pureshot_core::PhysicalPoint) {
         Some(Ok(RecordBtn::TimerDelay)) => toggle_popup(RecordPopupKind::Delay, true),
         Some(Ok(RecordBtn::Format)) => toggle_popup(RecordPopupKind::Format, true),
         Some(Ok(RecordBtn::Fps)) => toggle_popup(RecordPopupKind::Fps, true),
-        Some(Ok(RecordBtn::Audio)) => toggle_popup(RecordPopupKind::Audio, false),
+        Some(Ok(RecordBtn::Encoding)) => toggle_popup(RecordPopupKind::Encoding, false),
+        Some(Ok(RecordBtn::Audio)) => toggle_audio_popup(),
         Some(Ok(RecordBtn::Devices)) => toggle_popup(RecordPopupKind::Devices, false),
         Some(Ok(RecordBtn::MouseEffects)) => toggle_mouse_effects_popup(),
         Some(Ok(RecordBtn::HideSelf)) => {
@@ -1110,6 +1518,7 @@ fn handle_bar_click(hwnd: HWND, pt: pureshot_core::PhysicalPoint) {
                                 w.set_paused(true);
                             }
                             state.frame.set_color(ACCENT);
+                            sync_audio_meter_timer(state);
                             unsafe {
                                 let _ = InvalidateRect(state.bar_hwnd, None, false);
                             }
@@ -1120,6 +1529,7 @@ fn handle_bar_click(hwnd: HWND, pt: pureshot_core::PhysicalPoint) {
                                 w.set_paused(false);
                             }
                             state.frame.set_color(DANGER);
+                            sync_audio_meter_timer(state);
                             unsafe {
                                 let _ = InvalidateRect(state.bar_hwnd, None, false);
                             }
@@ -1129,7 +1539,7 @@ fn handle_bar_click(hwnd: HWND, pt: pureshot_core::PhysicalPoint) {
                 }
             });
         }
-        Some(Ok(RecordBtn::Cancel)) => close_active_record(),
+        Some(Ok(RecordBtn::Cancel)) => trigger_record_exit(ExitTrigger::Cancel),
         None => {}
     }
 }
@@ -1157,10 +1567,24 @@ fn handle_bar_timer(timer_id: usize) {
     ACTIVE_RECORD.with(|slot| {
         if let Some(state) = slot.borrow_mut().as_mut() {
             if timer_id == TIMER_ESC_FALLBACK {
-                if state.esc_guard.poll_fallback_pressed() {
+                if state.esc_guard.poll_fallback_pressed()
+                    && state.request_exit(ExitTrigger::Esc, Instant::now())
+                {
                     should_close = true;
                 }
             } else if timer_id == TIMER_HUD {
+                // 二次确认提示随窗口超时自动消失；窗口内被其他提示替换时重新显示。
+                match state.exit_confirm.armed_trigger(Instant::now()) {
+                    Some(trigger) if !state.exit_hint_visible => {
+                        state.show_exit_confirm_hint(trigger);
+                    }
+                    Some(_) => {}
+                    None if state.exit_hint_visible => {
+                        state.tooltip.hide();
+                        state.exit_hint_visible = false;
+                    }
+                    None => {}
+                }
                 if state.hud_should_be_active() {
                     let now = Instant::now();
                     let snap = state.hud_shared.snapshot(now);
@@ -1193,6 +1617,18 @@ fn handle_bar_timer(timer_id: usize) {
                         }
                     }
                     _ => {}
+                }
+            } else if timer_id == TIMER_AUDIO_METER {
+                if state.audio_meter_active() {
+                    if refresh_audio_levels(state) {
+                        render_active_popup(state);
+                    }
+                } else {
+                    state.audio_meter_timer_on = false;
+                    unsafe {
+                        let _ = KillTimer(state.bar_hwnd, TIMER_AUDIO_METER);
+                    }
+                    state.audio_levels = AudioLevels::default();
                 }
             }
         }

@@ -17,6 +17,9 @@ pub enum PlatformError {
     #[error("core error: {0}")]
     Core(#[from] pureshot_core::CoreError),
 
+    #[error("image codec error: {0}")]
+    Image(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

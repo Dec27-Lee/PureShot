@@ -27,7 +27,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowRect, LoadCursorW,
     LoadImageW, RegisterClassW, SendMessageW, SetCursor, SetWindowDisplayAffinity, SetWindowPos,
-    ShowWindow, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HTCAPTION, HTTRANSPARENT,
+    ShowWindow, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HICON, HTCAPTION, HTTRANSPARENT,
     HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IMAGE_ICON,
     LR_DEFAULTCOLOR, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON,
     SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_ERASEBKGND,
@@ -295,24 +295,40 @@ pub(crate) fn apply_cursor(kind: CursorKind) -> bool {
     false
 }
 
-/// 为独立面板窗口挂载可执行文件内嵌的应用图标（标题栏与任务栏同步显示）。
-pub(crate) fn apply_window_app_icon(hwnd: HWND) {
+/// 从可执行文件内嵌的应用图标资源加载大/小图标句柄（窗口类与标题栏/任务栏共用）。
+pub(crate) fn load_app_icon_handle(small: bool) -> Option<HICON> {
     const APP_ICON_RES_ID: usize = 1;
     unsafe {
-        let Ok(hmod) = GetModuleHandleW(None) else {
-            return;
-        };
+        let hmod = GetModuleHandleW(None).ok()?;
         let hinst: HINSTANCE = hmod.into();
-        let sm_w = GetSystemMetrics(SM_CXSMICON).max(16);
-        let sm_h = GetSystemMetrics(SM_CYSMICON).max(16);
-        if let Ok(icon_sm) = LoadImageW(
+        let (cx, cy) = if small {
+            (
+                GetSystemMetrics(SM_CXSMICON).max(16),
+                GetSystemMetrics(SM_CYSMICON).max(16),
+            )
+        } else {
+            (
+                GetSystemMetrics(SM_CXICON).max(32),
+                GetSystemMetrics(SM_CYICON).max(32),
+            )
+        };
+        LoadImageW(
             Some(&hinst),
             PCWSTR(APP_ICON_RES_ID as *const u16),
             IMAGE_ICON,
-            sm_w,
-            sm_h,
+            cx,
+            cy,
             LR_DEFAULTCOLOR,
-        ) {
+        )
+        .ok()
+        .map(|handle| HICON(handle.0))
+    }
+}
+
+/// 为独立面板窗口挂载可执行文件内嵌的应用图标（标题栏与任务栏同步显示）。
+pub(crate) fn apply_window_app_icon(hwnd: HWND) {
+    unsafe {
+        if let Some(icon_sm) = load_app_icon_handle(true) {
             SendMessageW(
                 hwnd,
                 WM_SETICON,
@@ -320,16 +336,7 @@ pub(crate) fn apply_window_app_icon(hwnd: HWND) {
                 LPARAM(icon_sm.0 as isize),
             );
         }
-        let bg_w = GetSystemMetrics(SM_CXICON).max(32);
-        let bg_h = GetSystemMetrics(SM_CYICON).max(32);
-        if let Ok(icon_bg) = LoadImageW(
-            Some(&hinst),
-            PCWSTR(APP_ICON_RES_ID as *const u16),
-            IMAGE_ICON,
-            bg_w,
-            bg_h,
-            LR_DEFAULTCOLOR,
-        ) {
+        if let Some(icon_bg) = load_app_icon_handle(false) {
             SendMessageW(
                 hwnd,
                 WM_SETICON,

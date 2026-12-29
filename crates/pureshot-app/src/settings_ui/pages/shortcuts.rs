@@ -32,7 +32,25 @@ pub(super) fn render_shortcuts_tab(
         AddExtra,
     }
 
-    let mut hk_rows = Vec::with_capacity(8 + cfg.hotkey_capture_extra.len());
+    let make_unbound_row =
+        |target: HotkeyTarget, label: &str, configured: &str, active: &Option<String>| {
+            ShortcutRowKind::Hotkey {
+                target,
+                label: label.into(),
+                display: if configured.is_empty() {
+                    "未绑定".into()
+                } else {
+                    active
+                        .clone()
+                        .unwrap_or_else(|| format!("{configured} (被占用)"))
+                },
+                action_id: ControlId::ResetHotkey(target),
+                action_label: "清除",
+                action_enabled: !configured.is_empty(),
+            }
+        };
+
+    let mut hk_rows = Vec::with_capacity(13 + cfg.hotkey_capture_extra.len());
     hk_rows.push(ShortcutRowKind::Hotkey {
         target: HotkeyTarget::Capture,
         label: "全局唤起截图（主）".into(),
@@ -64,6 +82,30 @@ pub(super) fn render_shortcuts_tab(
     {
         hk_rows.push(ShortcutRowKind::AddExtra);
     }
+    hk_rows.push(make_unbound_row(
+        HotkeyTarget::CaptureWindow,
+        "窗口截图",
+        &cfg.hotkey_capture_window,
+        &view.active_hotkeys.capture_window,
+    ));
+    hk_rows.push(make_unbound_row(
+        HotkeyTarget::CaptureMonitor,
+        "显示器截图",
+        &cfg.hotkey_capture_monitor,
+        &view.active_hotkeys.capture_monitor,
+    ));
+    hk_rows.push(make_unbound_row(
+        HotkeyTarget::CaptureFullscreen,
+        "全屏截图",
+        &cfg.hotkey_capture_fullscreen,
+        &view.active_hotkeys.capture_fullscreen,
+    ));
+    hk_rows.push(make_unbound_row(
+        HotkeyTarget::CaptureLast,
+        "重复上次选区",
+        &cfg.hotkey_capture_last,
+        &view.active_hotkeys.capture_last,
+    ));
     hk_rows.push(ShortcutRowKind::Hotkey {
         target: HotkeyTarget::QuickCopy,
         label: "一键框选复制".into(),
@@ -87,10 +129,7 @@ pub(super) fn render_shortcuts_tab(
     });
     hk_rows.push(ShortcutRowKind::Hotkey {
         target: HotkeyTarget::DelayedCapture,
-        label: format!(
-            "延迟截图（{} 秒）",
-            pureshot_platform::CAPTURE_DELAY_SECONDS[0]
-        ),
+        label: format!("延迟截图（{} 秒）", cfg.delay_capture_seconds),
         display: if cfg.hotkey_delayed_capture.is_empty() {
             "未绑定".into()
         } else {
@@ -103,6 +142,18 @@ pub(super) fn render_shortcuts_tab(
         action_label: "清除",
         action_enabled: !cfg.hotkey_delayed_capture.is_empty(),
     });
+    hk_rows.push(make_unbound_row(
+        HotkeyTarget::Ocr,
+        "OCR 识别",
+        &cfg.hotkey_ocr,
+        &view.active_hotkeys.ocr,
+    ));
+    hk_rows.push(make_unbound_row(
+        HotkeyTarget::TranslateSelection,
+        "翻译选中文字（划词翻译）",
+        &cfg.hotkey_translate_selection,
+        &view.active_hotkeys.translate_selection,
+    ));
     hk_rows.push(ShortcutRowKind::Hotkey {
         target: HotkeyTarget::Translate,
         label: "翻译截图".into(),

@@ -1,14 +1,27 @@
+pub mod collage;
 pub mod color;
 pub mod error;
 pub mod frame;
 pub mod geometry;
+pub mod image_ops;
 pub mod qr;
+pub mod transform;
 
+pub use collage::{
+    collage_layout, compose_collage, compose_collage_fit, scale_bgra_bilinear, CollageBackground,
+    CollageDirection, CollageError, CollageLayout, CollageOptions, CollagePlacement, CollageSizing,
+};
 pub use color::Rgba;
 pub use error::CoreError;
-pub use frame::CapturedFrame;
+pub use frame::{CapturedFrame, PngCompressionLevel};
 pub use geometry::{virtual_bounds, MonitorInfo, PhysicalPoint, PhysicalRect, SnapRegion};
+pub use image_ops::{
+    equal_split_cuts, normalize_split_cuts, percent_split_cuts, split_frame, split_frame_ranges,
+    split_frame_with_overlap, split_grid_equal, split_ranges, split_ranges_with_overlap,
+    SplitDirection,
+};
 pub use qr::{is_safe_http_url, QrDetection};
+pub use transform::{extend_canvas, flip_horizontal, flip_vertical, rotate90_ccw, rotate90_cw};
 
 #[cfg(test)]
 mod tests {

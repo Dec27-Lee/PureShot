@@ -1,7 +1,10 @@
 //! 区域录屏浮动工具栏与选项弹层的布局与自绘渲染模块。
 
 use pureshot_core::{PhysicalPoint, PhysicalRect, Rgba};
-use pureshot_recorder::{AudioDevice, AudioDevices, AudioSource, RecordFormat};
+use pureshot_recorder::audio::{AudioLevels, MAX_GAIN_DB, MIN_GAIN_DB};
+use pureshot_recorder::{
+    AudioDevice, AudioDevices, AudioSource, EncodeQuality, EncodingPreset, RecordFormat, VideoCodec,
+};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HDC;
 
@@ -18,8 +21,8 @@ use crate::render::{draw_toolbar_icon, Surface};
 use crate::session::ToolbarAction;
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
 use crate::theme::{
-    ToolbarTheme, ACCENT, CONTROL_BORDER, DANGER, DANGER_SOFT, TEXT_HINT, TOOLBAR_BORDER,
-    TOOLBAR_HOVER, TOOLBAR_ICON, WHITE,
+    ToolbarTheme, ACCENT, ACCENT_SOFT, CONTROL_BORDER, DANGER, DANGER_SOFT, TEXT_HINT,
+    TOOLBAR_ACTIVE, TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, TOOLBAR_ICON_DISABLED, WHITE,
 };
 
 pub(super) const DELAY_PRESETS: [u32; 6] = [0, 1, 2, 3, 5, 10];
@@ -43,10 +46,349 @@ pub(super) const fn fps_option_indices(format: RecordFormat) -> &'static [usize]
 
 pub(super) const AUDIO_LABELS: [&str; 4] = ["不录制声音", "系统声音", "麦克风", "系统 + 麦克风"];
 
+/// 音频弹层占用的基础行数：4 个来源行 + 系统/麦克风增益滑块 + 系统/麦克风电平条。
+pub(super) const AUDIO_POPUP_ROW_COUNT: usize = AUDIO_LABELS.len() + 4;
+
+/// 增益范围沿用 `pureshot-recorder` 的 -24..=24 dB 约束。
+pub(super) const GAIN_MIN_DB: i32 = MIN_GAIN_DB as i32;
+pub(super) const GAIN_MAX_DB: i32 = MAX_GAIN_DB as i32;
+
+/// 把配置或状态中的整数增益限制在允许范围内。
+pub(super) fn clamp_ui_gain_db(db: i32) -> i32 {
+    db.clamp(GAIN_MIN_DB, GAIN_MAX_DB)
+}
+
+/// 滑块轨道 x 坐标 → 整数 dB 增益：越界钳制到 `[min_db, max_db]`，四舍五入取整。
+pub(super) fn gain_from_slider_x(track: PhysicalRect, x: i32, min_db: i32, max_db: i32) -> i32 {
+    if max_db <= min_db || track.width == 0 {
+        return min_db;
+    }
+    let span = track.width.saturating_sub(1).max(1) as f32;
+    let ratio = ((x - track.x) as f32 / span).clamp(0.0, 1.0);
+    let db = min_db as f32 + ratio * (max_db - min_db) as f32;
+    db.round().clamp(min_db as f32, max_db as f32) as i32
+}
+
+/// 整数 dB 增益 → 滑块轨道 x 坐标（用于绘制滑块圆点）。
+pub(super) fn slider_x_for_gain(
+    track: PhysicalRect,
+    gain_db: i32,
+    min_db: i32,
+    max_db: i32,
+) -> i32 {
+    if max_db <= min_db || track.width == 0 {
+        return track.x;
+    }
+    let span = track.width.saturating_sub(1);
+    let clamped = gain_db.clamp(min_db, max_db);
+    let ratio = (clamped - min_db) as f32 / (max_db - min_db) as f32;
+    track.x + (ratio * span as f32).round() as i32
+}
+
+/// 增益数值文案：0 dB 不带符号，正增益显式带 `+`。
+pub(super) fn format_gain_db(db: i32) -> String {
+    if db > 0 {
+        format!("+{db} dB")
+    } else {
+        format!("{db} dB")
+    }
+}
+
+/// 音频弹层中单个增益滑块的几何布局。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AudioSliderLayout {
+    pub(super) row: PhysicalRect,
+    pub(super) track: PhysicalRect,
+    pub(super) value_rect: PhysicalRect,
+}
+
+/// 音频弹层中单路电平条的几何布局。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AudioMeterLayout {
+    pub(super) row: PhysicalRect,
+    pub(super) bar: PhysicalRect,
+    pub(super) status_rect: PhysicalRect,
+}
+
+/// 音频弹层布局：来源行、系统/麦克风增益滑块与双路电平条。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AudioPopupLayout {
+    pub(super) source_rows: Vec<PhysicalRect>,
+    pub(super) system_slider: AudioSliderLayout,
+    pub(super) mic_slider: AudioSliderLayout,
+    pub(super) system_meter: AudioMeterLayout,
+    pub(super) mic_meter: AudioMeterLayout,
+}
+
+/// 由弹层定位结果推导音频弹层内部各控件矩形（占 `AUDIO_POPUP_ROW_COUNT` 个基础行）。
+pub(super) fn audio_popup_layout(placement: &PopoverPlacement, scale: f32) -> AudioPopupLayout {
+    let row_at = |index: usize| placement.item_rects.get(index).copied().unwrap_or_default();
+    let source_rows = (0..AUDIO_LABELS.len()).map(row_at).collect();
+    let inset = (11.0 * scale).round() as i32;
+    let line_h = (18.0 * scale).round().max(10.0) as u32;
+    let value_w = (52.0 * scale).round().max(32.0) as i32;
+    let status_w = (48.0 * scale).round().max(30.0) as i32;
+
+    let slider = |index: usize| -> AudioSliderLayout {
+        let row = row_at(index);
+        let track_h = (6.0 * scale).round().max(4.0) as i32;
+        let track_w = (row.width as i32 - inset * 2).max(1) as u32;
+        let track_y = row.y + row.height as i32 - track_h - (4.0 * scale).round() as i32;
+        AudioSliderLayout {
+            row,
+            track: PhysicalRect::new(row.x + inset, track_y, track_w, track_h as u32),
+            value_rect: PhysicalRect::new(
+                row.right() - inset - value_w,
+                row.y,
+                value_w as u32,
+                line_h,
+            ),
+        }
+    };
+    let meter = |index: usize| -> AudioMeterLayout {
+        let row = row_at(index);
+        let bar_h = (8.0 * scale).round().max(5.0) as i32;
+        let bar_w = (row.width as i32 - inset * 2).max(1) as u32;
+        let bar_y = row.y + row.height as i32 - bar_h - (4.0 * scale).round() as i32;
+        AudioMeterLayout {
+            row,
+            bar: PhysicalRect::new(row.x + inset, bar_y, bar_w, bar_h as u32),
+            status_rect: PhysicalRect::new(
+                row.right() - inset - status_w,
+                row.y,
+                status_w as u32,
+                line_h,
+            ),
+        }
+    };
+
+    let sources = AUDIO_LABELS.len();
+    AudioPopupLayout {
+        source_rows,
+        system_slider: slider(sources),
+        mic_slider: slider(sources + 1),
+        system_meter: meter(sources + 2),
+        mic_meter: meter(sources + 3),
+    }
+}
+
 /// 设备弹层最多同时显示的行数（含分组标题），超出时用滚轮滚动。
 pub(super) const DEVICE_POPUP_MAX_ROWS: usize = 8;
 /// 鼠标效果弹层的开关行。
 pub(super) const MOUSE_EFFECT_LABELS: [&str; 3] = ["鼠标高亮", "鼠标轨迹", "点击强化"];
+
+/// 编码弹层设置项（顺序即弹层自上而下的顺序）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EncodingSetting {
+    Codec,
+    Quality,
+    MaxSize,
+    Hardware,
+    Preset,
+}
+
+pub(super) const ENCODING_SETTINGS: [EncodingSetting; 5] = [
+    EncodingSetting::Codec,
+    EncodingSetting::Quality,
+    EncodingSetting::MaxSize,
+    EncodingSetting::Hardware,
+    EncodingSetting::Preset,
+];
+/// 编码弹层基础行数（每行一个设置项：左侧标签 + 右侧分段选项）。
+pub(super) const ENCODING_POPUP_ROW_COUNT: usize = ENCODING_SETTINGS.len();
+pub(super) const ENCODING_CODEC_LABELS: [&str; 2] = ["H.264（默认）", "H.265（HEVC）"];
+pub(super) const ENCODING_QUALITY_LABELS: [&str; 3] = ["低", "标准", "高"];
+pub(super) const ENCODING_MAX_SIZE_VALUES: [u32; 5] = [0, 2560, 1920, 1280, 854];
+pub(super) const ENCODING_MAX_SIZE_LABELS: [&str; 5] = ["原尺寸", "2560", "1920", "1280", "854"];
+pub(super) const ENCODING_HARDWARE_LABELS: [&str; 2] = ["开", "关"];
+pub(super) const ENCODING_PRESET_LABELS: [&str; 3] = ["速度", "均衡", "质量"];
+/// 编码弹层全部可点选分段的数量（用于把「行 + 段」映射成扁平悬停下标）。
+pub(super) const ENCODING_CHIP_COUNT: usize = 15;
+
+impl EncodingSetting {
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Codec => "编码器",
+            Self::Quality => "画质",
+            Self::MaxSize => "最大尺寸",
+            Self::Hardware => "硬件编码",
+            Self::Preset => "编码预设",
+        }
+    }
+
+    pub(super) const fn option_labels(self) -> &'static [&'static str] {
+        match self {
+            Self::Codec => &ENCODING_CODEC_LABELS,
+            Self::Quality => &ENCODING_QUALITY_LABELS,
+            Self::MaxSize => &ENCODING_MAX_SIZE_LABELS,
+            Self::Hardware => &ENCODING_HARDWARE_LABELS,
+            Self::Preset => &ENCODING_PRESET_LABELS,
+        }
+    }
+
+    /// 该设置在扁平悬停下标空间的起始位置。
+    pub(super) const fn flat_base(self) -> usize {
+        match self {
+            Self::Codec => 0,
+            Self::Quality => 2,
+            Self::MaxSize => 5,
+            Self::Hardware => 10,
+            Self::Preset => 12,
+        }
+    }
+}
+
+pub(super) const fn encoding_chip_flat_index(setting: EncodingSetting, option: usize) -> usize {
+    setting.flat_base() + option
+}
+
+/// 编码弹层中的一次分段点击。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct EncodingChipHit {
+    pub(super) setting: EncodingSetting,
+    pub(super) option: usize,
+}
+
+/// 编码弹层单行布局：标签区 + 分段选项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct EncodingRowLayout {
+    pub(super) setting: EncodingSetting,
+    pub(super) row: PhysicalRect,
+    pub(super) label: PhysicalRect,
+    pub(super) chips: Vec<PhysicalRect>,
+}
+
+/// 配置值 → 最大尺寸档位下标；非预设值按最近档位显示。
+pub(super) fn max_size_option_index(max_size: u32) -> usize {
+    if let Some(index) = ENCODING_MAX_SIZE_VALUES
+        .iter()
+        .position(|&value| value == max_size)
+    {
+        return index;
+    }
+    let mut best = 0;
+    let mut best_diff = u32::MAX;
+    for (index, &value) in ENCODING_MAX_SIZE_VALUES.iter().enumerate() {
+        let diff = value.abs_diff(max_size);
+        if diff < best_diff {
+            best_diff = diff;
+            best = index;
+        }
+    }
+    best
+}
+
+/// 把任意配置值归一到弹层提供的最大尺寸档位值（0 / 2560 / 1920 / 1280 / 854）。
+pub(super) fn normalize_max_size(max_size: u32) -> u32 {
+    ENCODING_MAX_SIZE_VALUES[max_size_option_index(max_size)]
+}
+
+pub(super) const fn max_size_value_at(option: usize) -> u32 {
+    ENCODING_MAX_SIZE_VALUES[if option < ENCODING_MAX_SIZE_VALUES.len() {
+        option
+    } else {
+        0
+    }]
+}
+
+pub(super) const fn codec_option_index(codec: VideoCodec) -> usize {
+    match codec {
+        VideoCodec::H264 => 0,
+        VideoCodec::H265 => 1,
+    }
+}
+
+pub(super) const fn quality_option_index(quality: EncodeQuality) -> usize {
+    match quality {
+        EncodeQuality::Low => 0,
+        EncodeQuality::Balanced => 1,
+        EncodeQuality::High => 2,
+    }
+}
+
+pub(super) const fn preset_option_index(preset: EncodingPreset) -> usize {
+    match preset {
+        EncodingPreset::Speed => 0,
+        EncodingPreset::Balanced => 1,
+        EncodingPreset::Quality => 2,
+    }
+}
+
+/// 由弹层定位结果推导编码弹层每行的标签与分段矩形。
+pub(super) fn encoding_popup_layout(
+    placement: &PopoverPlacement,
+    scale: f32,
+) -> Vec<EncodingRowLayout> {
+    let inset = (10.0 * scale).round() as i32;
+    let label_w = (58.0 * scale).round().max(24.0) as i32;
+    let gap = (4.0 * scale).round().max(2.0) as i32;
+    let chip_h = (24.0 * scale).round().max(12.0) as u32;
+    let mut out = Vec::with_capacity(ENCODING_POPUP_ROW_COUNT);
+    for (setting, &row) in ENCODING_SETTINGS
+        .iter()
+        .copied()
+        .zip(placement.item_rects.iter())
+    {
+        let count = setting.option_labels().len() as i32;
+        let chips_x = row.x + inset + label_w;
+        let chips_w = (row.right() - inset - chips_x).max(1);
+        let chip_w = ((chips_w - gap * (count - 1)) / count).max(1);
+        let chip_y = row.y + (row.height as i32 - chip_h as i32) / 2;
+        let chips = (0..count)
+            .map(|i| PhysicalRect::new(chips_x + i * (chip_w + gap), chip_y, chip_w as u32, chip_h))
+            .collect();
+        out.push(EncodingRowLayout {
+            setting,
+            row,
+            label: PhysicalRect::new(
+                row.x + inset,
+                row.y,
+                (label_w - gap).max(1) as u32,
+                row.height,
+            ),
+            chips,
+        });
+    }
+    out
+}
+
+/// 在编码弹层布局中命中具体分段；标签区与行间空隙返回 `None`。
+pub(super) fn encoding_popup_hit(
+    layout: &[EncodingRowLayout],
+    pt: PhysicalPoint,
+) -> Option<EncodingChipHit> {
+    for row in layout {
+        for (option, &chip) in row.chips.iter().enumerate() {
+            if chip.contains(pt) {
+                return Some(EncodingChipHit {
+                    setting: row.setting,
+                    option,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// 以弹层定位结果命中编码分段（供消息处理使用）。
+pub(super) fn encoding_popup_hit_at(
+    placement: &PopoverPlacement,
+    scale: f32,
+    pt: PhysicalPoint,
+) -> Option<EncodingChipHit> {
+    let layout = encoding_popup_layout(placement, scale);
+    encoding_popup_hit(&layout, pt)
+}
+
+/// 命中分段 → 扁平悬停下标；未命中任何分段返回 `None`。
+pub(super) fn encoding_popup_hover_index(
+    placement: &PopoverPlacement,
+    scale: f32,
+    pt: PhysicalPoint,
+) -> Option<usize> {
+    encoding_popup_hit_at(placement, scale, pt)
+        .map(|hit| encoding_chip_flat_index(hit.setting, hit.option))
+}
 
 /// 配置字符串 → 音频来源；非法值回落到系统声音。
 pub(super) fn audio_source_from_key(key: &str) -> AudioSource {
@@ -175,6 +517,7 @@ pub(super) enum RecordPopupKind {
     Delay,
     Format,
     Fps,
+    Encoding,
     Audio,
     Devices,
     MouseEffects,
@@ -186,6 +529,7 @@ impl RecordPopupKind {
             Self::Delay => "录制延迟",
             Self::Format => "导出格式",
             Self::Fps => "录制帧率",
+            Self::Encoding => "编码设置",
             Self::Audio => "声音采集",
             Self::Devices => "声音设备",
             Self::MouseEffects => "鼠标效果",
@@ -200,6 +544,7 @@ impl RecordPopupKind {
                 RecordFormat::Gif => &GIF_FPS_LABELS,
                 RecordFormat::Mp4 => &FPS_LABELS,
             },
+            Self::Encoding => &[],
             Self::Audio => &AUDIO_LABELS,
             Self::Devices => &[],
             Self::MouseEffects => &MOUSE_EFFECT_LABELS,
@@ -210,7 +555,8 @@ impl RecordPopupKind {
         match self {
             Self::Delay | Self::Fps => 108.0,
             Self::Format => 126.0,
-            Self::Audio => 136.0,
+            Self::Encoding => 330.0,
+            Self::Audio => 236.0,
             Self::Devices => 228.0,
             Self::MouseEffects => 150.0,
         }
@@ -221,6 +567,7 @@ impl RecordPopupKind {
             Self::Delay => RecordBtn::TimerDelay,
             Self::Format => RecordBtn::Format,
             Self::Fps => RecordBtn::Fps,
+            Self::Encoding => RecordBtn::Encoding,
             Self::Audio => RecordBtn::Audio,
             Self::Devices => RecordBtn::Devices,
             Self::MouseEffects => RecordBtn::MouseEffects,
@@ -241,6 +588,7 @@ pub(super) enum RecordBtn {
     TimerDelay,
     Format,
     Fps,
+    Encoding,
     Audio,
     Devices,
     HideSelf,
@@ -262,6 +610,16 @@ impl RecordBtn {
             Self::TimerDelay => ("录制延迟", &[]),
             Self::Format => ("导出格式 (MP4 / GIF)", &[]),
             Self::Fps => ("切换帧率", &[]),
+            Self::Encoding => {
+                if format == RecordFormat::Gif {
+                    ("编码设置仅支持 MP4 格式", &[])
+                } else {
+                    (
+                        "编码设置（编码器 / 画质 / 最大尺寸 / 硬件编码 / 预设）",
+                        &[],
+                    )
+                }
+            }
             Self::Audio => {
                 if format == RecordFormat::Gif {
                     ("声音仅支持 MP4 格式", &[])
@@ -342,7 +700,7 @@ pub(super) struct RecordBarLayout {
     pub(super) divider_x: i32,
     /// 声音按钮右侧的下拉箭头：点击展开设备选择，与主工具栏「箭头/直线」下拉一致。
     pub(super) devices_chevron_rect: PhysicalRect,
-    pub(super) buttons: [RecordBtnRect; 10],
+    pub(super) buttons: [RecordBtnRect; 11],
 }
 
 impl RecordBarLayout {
@@ -397,6 +755,7 @@ impl RecordBarLayout {
         let timer_w = (68.0 * s).round() as i32;
         let fmt_w = (52.0 * s).round() as i32;
         let fps_w = (62.0 * s).round() as i32;
+        let enc_w = (44.0 * s).round() as i32;
         let chevron_w = (16.0 * s).round() as i32;
         let by = m.pad_y;
 
@@ -412,6 +771,9 @@ impl RecordBarLayout {
 
         let fps_rect = PhysicalRect::new(cx, by, fps_w as u32, m.btn_size as u32);
         cx += fps_w + m.gap;
+
+        let enc_rect = PhysicalRect::new(cx, by, enc_w as u32, m.btn_size as u32);
+        cx += enc_w + m.gap;
 
         let audio_rect = PhysicalRect::new(cx, by, m.btn_size as u32, m.btn_size as u32);
         cx += m.btn_size;
@@ -458,6 +820,10 @@ impl RecordBarLayout {
                 RecordBtnRect {
                     kind: RecordBtn::Fps,
                     rect: fps_rect,
+                },
+                RecordBtnRect {
+                    kind: RecordBtn::Encoding,
+                    rect: enc_rect,
                 },
                 RecordBtnRect {
                     kind: RecordBtn::Audio,
@@ -658,9 +1024,40 @@ pub(super) fn render_record_bar(
                         color,
                     });
                 }
+                RecordBtn::Encoding => {
+                    let popup_open = view.active_popup == Some(RecordPopupKind::Encoding);
+                    let disabled = view.phase != RecordPhase::Idle
+                        || RecordFormat::ALL[view.format_idx] == RecordFormat::Gif;
+                    draw_toolbar_button_bg(
+                        &mut surface,
+                        btn.rect,
+                        popup_open,
+                        hovered,
+                        disabled,
+                        m,
+                    );
+                    let color = if disabled {
+                        TEXT_HINT
+                    } else if popup_open {
+                        ACCENT
+                    } else {
+                        TOOLBAR_ICON
+                    };
+                    texts.push(TextRun {
+                        x: btn.rect.x,
+                        y: btn.rect.y,
+                        width: btn.rect.width as i32,
+                        height: btn.rect.height as i32,
+                        text: "编码".into(),
+                        style: TextStyle::UiValue,
+                        align: TextAlign::Center,
+                        color,
+                    });
+                }
                 RecordBtn::Audio => {
                     let fmt = RecordFormat::ALL[view.format_idx];
-                    let disabled = view.phase != RecordPhase::Idle || fmt == RecordFormat::Gif;
+                    // 录制中仍可打开音频弹层查看实时电平，仅 GIF（无音频）禁用。
+                    let disabled = fmt == RecordFormat::Gif;
                     let audio = AudioSource::ALL[view.audio_idx];
                     let active = !disabled && audio != AudioSource::None;
                     let popup_open = view.active_popup == Some(RecordPopupKind::Audio);
@@ -931,6 +1328,323 @@ pub(super) fn render_mouse_effects_popup(
         fonts,
         &texts,
     );
+}
+
+/// 编码弹层：五行设置（编码器 / 画质 / 最大尺寸 / 硬件编码 / 编码预设），
+/// 每行左侧标签、右侧分段选项；选中项高亮强调色。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_encoding_popup(
+    popup_hwnd: HWND,
+    placement: &PopoverPlacement,
+    codec: VideoCodec,
+    quality: EncodeQuality,
+    max_size: u32,
+    hardware: bool,
+    preset: EncodingPreset,
+    hovered: Option<usize>,
+    fonts: &FontSet,
+    scale: f32,
+) {
+    let (mut bgra, mut alpha) = popup_surfaces(placement);
+    draw_popup_card(&mut bgra, &mut alpha, placement, scale);
+
+    let t = ToolbarTheme::for_scale(scale);
+    let layout = encoding_popup_layout(placement, scale);
+    let selected = [
+        codec_option_index(codec),
+        quality_option_index(quality),
+        max_size_option_index(max_size),
+        usize::from(!hardware),
+        preset_option_index(preset),
+    ];
+    let mut texts = Vec::with_capacity(ENCODING_CHIP_COUNT + ENCODING_POPUP_ROW_COUNT + 1);
+    {
+        let mut surface = Surface::new(
+            placement.win_w.max(1) as usize,
+            placement.win_h.max(1) as usize,
+            &mut bgra,
+        );
+        texts.push(popup_title_run(placement, "编码设置"));
+        for (row_index, row) in layout.iter().enumerate() {
+            texts.push(TextRun {
+                x: row.label.x,
+                y: row.label.y,
+                width: row.label.width as i32,
+                height: row.label.height as i32,
+                text: row.setting.label().into(),
+                style: TextStyle::UiRegular,
+                align: TextAlign::Left,
+                color: TOOLBAR_ICON,
+            });
+            let labels = row.setting.option_labels();
+            for (option, (&chip, label)) in row.chips.iter().zip(labels.iter()).enumerate() {
+                let flat = encoding_chip_flat_index(row.setting, option);
+                let is_selected = selected[row_index] == option;
+                if is_selected {
+                    surface.fill_rounded_rect(chip, t.btn_radius, ACCENT);
+                } else if hovered == Some(flat) {
+                    surface.fill_rounded_rect(chip, t.btn_radius, TOOLBAR_HOVER);
+                }
+                texts.push(TextRun {
+                    x: chip.x,
+                    y: chip.y,
+                    width: chip.width as i32,
+                    height: chip.height as i32,
+                    text: (*label).into(),
+                    style: if is_selected {
+                        TextStyle::UiSemibold
+                    } else {
+                        TextStyle::UiRegular
+                    },
+                    align: TextAlign::Center,
+                    color: if is_selected { WHITE } else { TOOLBAR_ICON },
+                });
+            }
+        }
+    }
+
+    present_layered_surface_with_texts(
+        popup_hwnd,
+        popup_window_rect(placement),
+        &bgra,
+        &alpha,
+        fonts,
+        &texts,
+    );
+}
+
+/// 音频弹层：来源行 + 系统/麦克风增益滑块（-24..+24 dB）+ 双路实时电平条与削波指示。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_audio_popup(
+    popup_hwnd: HWND,
+    placement: &PopoverPlacement,
+    audio_idx: usize,
+    gain_system_db: i32,
+    gain_mic_db: i32,
+    levels: AudioLevels,
+    enabled: bool,
+    hovered: Option<usize>,
+    fonts: &FontSet,
+    scale: f32,
+) {
+    let (mut bgra, mut alpha) = popup_surfaces(placement);
+    draw_popup_card(&mut bgra, &mut alpha, placement, scale);
+
+    let t = ToolbarTheme::for_scale(scale);
+    let layout = audio_popup_layout(placement, scale);
+    let mut texts = Vec::with_capacity(AUDIO_LABELS.len() + 9);
+    {
+        let mut surface = Surface::new(
+            placement.win_w.max(1) as usize,
+            placement.win_h.max(1) as usize,
+            &mut bgra,
+        );
+        texts.push(popup_title_run(placement, "声音采集"));
+        for (index, label) in AUDIO_LABELS.iter().enumerate() {
+            let Some(&rect) = layout.source_rows.get(index) else {
+                break;
+            };
+            let selected = audio_idx == index;
+            if selected {
+                surface.fill_rounded_rect(
+                    rect,
+                    t.btn_radius,
+                    if enabled { ACCENT } else { TOOLBAR_ACTIVE },
+                );
+            } else if enabled && hovered == Some(index) {
+                surface.fill_rounded_rect(rect, t.btn_radius, TOOLBAR_HOVER);
+            }
+            let color = if selected {
+                if enabled {
+                    WHITE
+                } else {
+                    TEXT_HINT
+                }
+            } else if enabled {
+                TOOLBAR_ICON
+            } else {
+                TOOLBAR_ICON_DISABLED
+            };
+            texts.push(TextRun {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width as i32,
+                height: rect.height as i32,
+                text: (*label).into(),
+                style: TextStyle::UiSemibold,
+                align: TextAlign::Center,
+                color,
+            });
+        }
+
+        draw_audio_slider(
+            &mut surface,
+            &mut texts,
+            &layout.system_slider,
+            "系统声音增益",
+            gain_system_db,
+            enabled,
+        );
+        draw_audio_slider(
+            &mut surface,
+            &mut texts,
+            &layout.mic_slider,
+            "麦克风增益",
+            gain_mic_db,
+            enabled,
+        );
+        draw_audio_meter(
+            &mut surface,
+            &mut texts,
+            &layout.system_meter,
+            "系统电平",
+            levels.system_peak,
+            levels.system_clipped,
+        );
+        draw_audio_meter(
+            &mut surface,
+            &mut texts,
+            &layout.mic_meter,
+            "麦克风电平",
+            levels.mic_peak,
+            levels.mic_clipped,
+        );
+    }
+
+    present_layered_surface_with_texts(
+        popup_hwnd,
+        popup_window_rect(placement),
+        &bgra,
+        &alpha,
+        fonts,
+        &texts,
+    );
+}
+
+fn draw_audio_slider(
+    surface: &mut Surface<'_>,
+    texts: &mut Vec<TextRun>,
+    slider: &AudioSliderLayout,
+    label: &str,
+    gain_db: i32,
+    enabled: bool,
+) {
+    let inset = slider.track.x - slider.row.x;
+    let line_h = slider.value_rect.height as i32;
+    let value_w = slider.value_rect.width as i32;
+    let label_w = (slider.row.width as i32 - inset * 2 - value_w - inset / 2).max(1);
+    let label_color = if enabled { TOOLBAR_ICON } else { TEXT_HINT };
+    let value_color = if enabled {
+        ACCENT
+    } else {
+        TOOLBAR_ICON_DISABLED
+    };
+    texts.push(TextRun {
+        x: slider.row.x + inset,
+        y: slider.row.y,
+        width: label_w,
+        height: line_h,
+        text: label.into(),
+        style: TextStyle::UiRegular,
+        align: TextAlign::Left,
+        color: label_color,
+    });
+    texts.push(TextRun {
+        x: slider.value_rect.x,
+        y: slider.value_rect.y,
+        width: value_w,
+        height: line_h,
+        text: format_gain_db(gain_db),
+        style: TextStyle::UiRegular,
+        align: TextAlign::Center,
+        color: value_color,
+    });
+
+    let track = slider.track;
+    let radius = track.height as f32 * 0.5;
+    let track_color = if enabled {
+        TOOLBAR_BORDER
+    } else {
+        TOOLBAR_HOVER
+    };
+    surface.fill_rounded_rect(track, radius, track_color);
+
+    let knob_x = slider_x_for_gain(track, gain_db, GAIN_MIN_DB, GAIN_MAX_DB);
+    let knob_r = track.height as f32;
+    let cy = track.y as f32 + track.height as f32 * 0.5;
+    let knob_cx = knob_x as f32 + 0.5;
+    if enabled {
+        let zero_x = slider_x_for_gain(track, 0, GAIN_MIN_DB, GAIN_MAX_DB);
+        let (left, right) = if knob_x >= zero_x {
+            (zero_x, knob_x)
+        } else {
+            (knob_x, zero_x)
+        };
+        if right > left {
+            let fill = PhysicalRect::new(left, track.y, (right - left) as u32, track.height);
+            surface.fill_rounded_rect(fill, radius, ACCENT_SOFT);
+        }
+        surface.fill_circle(knob_cx, cy, knob_r, ACCENT);
+        surface.fill_circle(knob_cx, cy, (knob_r * 0.4).max(1.5), WHITE);
+    } else {
+        surface.fill_circle(knob_cx, cy, knob_r, TOOLBAR_ICON_DISABLED);
+    }
+}
+
+fn draw_audio_meter(
+    surface: &mut Surface<'_>,
+    texts: &mut Vec<TextRun>,
+    meter: &AudioMeterLayout,
+    label: &str,
+    peak: f32,
+    clipped: bool,
+) {
+    let inset = meter.bar.x - meter.row.x;
+    let line_h = meter.status_rect.height as i32;
+    let status_w = meter.status_rect.width as i32;
+    let peak = if peak.is_finite() {
+        peak.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let label_w = (meter.row.width as i32 - inset * 2 - status_w - inset / 2).max(1);
+    texts.push(TextRun {
+        x: meter.row.x + inset,
+        y: meter.row.y,
+        width: label_w,
+        height: line_h,
+        text: label.into(),
+        style: TextStyle::UiRegular,
+        align: TextAlign::Left,
+        color: TOOLBAR_ICON,
+    });
+    let (status, status_color, status_style) = if clipped {
+        ("削波".to_string(), DANGER, TextStyle::UiSemibold)
+    } else {
+        let pct = (peak * 100.0).round().clamp(0.0, 100.0) as i32;
+        (format!("{pct}%"), TEXT_HINT, TextStyle::UiRegular)
+    };
+    texts.push(TextRun {
+        x: meter.status_rect.x,
+        y: meter.status_rect.y,
+        width: status_w,
+        height: line_h,
+        text: status,
+        style: status_style,
+        align: TextAlign::Center,
+        color: status_color,
+    });
+
+    let bar = meter.bar;
+    let radius = bar.height as f32 * 0.5;
+    surface.fill_rounded_rect(bar, radius, TOOLBAR_BORDER);
+    let fill_w = (bar.width as f32 * peak).round() as i32;
+    if fill_w > 0 {
+        let fill = PhysicalRect::new(bar.x, bar.y, (fill_w as u32).min(bar.width), bar.height);
+        let fill_radius = radius.min(fill.width as f32 * 0.5);
+        let fill_color = if clipped { DANGER } else { ACCENT };
+        surface.fill_rounded_rect(fill, fill_radius, fill_color);
+    }
 }
 
 fn popup_window_rect(placement: &PopoverPlacement) -> PhysicalRect {
@@ -1276,13 +1990,14 @@ mod tests {
     }
 
     #[test]
-    fn record_bar_exposes_ten_buttons_plus_audio_device_chevron() {
+    fn record_bar_exposes_eleven_buttons_plus_audio_device_chevron() {
         let layout = RecordBarLayout::compute(1.0);
-        assert_eq!(layout.buttons.len(), 10);
+        assert_eq!(layout.buttons.len(), 11);
         let expected = [
             RecordBtn::TimerDelay,
             RecordBtn::Format,
             RecordBtn::Fps,
+            RecordBtn::Encoding,
             RecordBtn::Audio,
             RecordBtn::HideSelf,
             RecordBtn::KeyMouseHud,
@@ -1338,6 +2053,7 @@ mod tests {
         // 下拉箭头只需容纳 chevron，宽度固定 16（1.0 缩放下）。
         assert_eq!(layout.button_rect(RecordBtn::Devices).width, 16);
         assert_eq!(layout.button_rect(RecordBtn::MouseEffects).width, 38);
+        assert_eq!(layout.button_rect(RecordBtn::Encoding).width, 44);
     }
 
     #[test]
@@ -1537,5 +2253,324 @@ mod tests {
         assert!(!device_id_stale(&devices, "a"));
         assert!(!device_id_stale(&devices, ""), "默认项永远有效");
         assert!(!device_id_stale(&[], "a"), "枚举结果为空时不得判定配置失效");
+    }
+
+    fn audio_placement(scale: f32) -> PopoverPlacement {
+        let t = ToolbarTheme::for_scale(scale);
+        let card_w = (RecordPopupKind::Audio.card_width_base() * scale).round() as i32;
+        let title_gap = (2.0 * t.scale).round() as i32;
+        let card_h = t.popover_pad * 2
+            + t.popover_title_h
+            + title_gap
+            + AUDIO_POPUP_ROW_COUNT as i32 * t.popover_row_h
+            + (AUDIO_POPUP_ROW_COUNT as i32 - 1) * t.popover_row_gap;
+        let inner_w = (card_w - t.popover_pad * 2).max(1) as u32;
+        let card = PhysicalRect::new(
+            t.popover_shadow_pad,
+            t.popover_shadow_pad,
+            card_w as u32,
+            card_h as u32,
+        );
+        let title_rect = PhysicalRect::new(
+            card.x + t.popover_pad,
+            card.y + t.popover_pad,
+            inner_w,
+            t.popover_title_h as u32,
+        );
+        let mut y = title_rect.y + t.popover_title_h + title_gap;
+        let mut item_rects = Vec::with_capacity(AUDIO_POPUP_ROW_COUNT);
+        for _ in 0..AUDIO_POPUP_ROW_COUNT {
+            item_rects.push(PhysicalRect::new(
+                card.x + t.popover_pad,
+                y,
+                inner_w,
+                t.popover_row_h as u32,
+            ));
+            y += t.popover_row_h + t.popover_row_gap;
+        }
+        PopoverPlacement {
+            win_x: 0,
+            win_y: 0,
+            win_w: card_w + t.popover_shadow_pad * 2,
+            win_h: card_h + t.popover_arrow_h.ceil() as i32 + t.popover_shadow_pad * 2,
+            card_rect: card,
+            title_rect,
+            item_rects,
+            arrow_cx: card_w as f32 * 0.5,
+            arrow_down: true,
+        }
+    }
+
+    #[test]
+    fn audio_popup_layout_maps_rows_to_sources_sliders_and_meters() {
+        assert_eq!(AUDIO_POPUP_ROW_COUNT, 8);
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let placement = audio_placement(scale);
+            assert_eq!(placement.item_rects.len(), AUDIO_POPUP_ROW_COUNT);
+            let layout = audio_popup_layout(&placement, scale);
+
+            assert_eq!(layout.source_rows.len(), AUDIO_LABELS.len());
+            assert_eq!(
+                layout.source_rows,
+                placement.item_rects[..AUDIO_LABELS.len()].to_vec()
+            );
+            let sources = AUDIO_LABELS.len();
+            assert_eq!(layout.system_slider.row, placement.item_rects[sources]);
+            assert_eq!(layout.mic_slider.row, placement.item_rects[sources + 1]);
+            assert_eq!(layout.system_meter.row, placement.item_rects[sources + 2]);
+            assert_eq!(layout.mic_meter.row, placement.item_rects[sources + 3]);
+
+            for slider in [&layout.system_slider, &layout.mic_slider] {
+                assert!(slider.track.x >= slider.row.x);
+                assert!(slider.track.right() <= slider.row.right());
+                assert!(slider.track.y > slider.row.y);
+                assert!(slider.track.bottom() <= slider.row.bottom());
+                assert!(slider.track.width > 48, "轨道宽度应足够逐 dB 拖拽");
+                assert!(slider.value_rect.x > slider.row.x);
+                assert!(slider.value_rect.right() <= slider.row.right());
+                assert_eq!(slider.value_rect.y, slider.row.y);
+            }
+            for meter in [&layout.system_meter, &layout.mic_meter] {
+                assert!(meter.bar.x >= meter.row.x);
+                assert!(meter.bar.right() <= meter.row.right());
+                assert!(meter.bar.y > meter.row.y);
+                assert!(meter.bar.bottom() <= meter.row.bottom());
+                assert!(meter.status_rect.right() <= meter.row.right());
+                assert!(meter.status_rect.x > meter.row.x);
+                assert!(meter.bar.width > 48 && meter.bar.height > 0);
+            }
+            let mut prev_bottom = layout.source_rows[0].y;
+            for rect in &placement.item_rects {
+                assert!(rect.y >= prev_bottom, "各行不得重叠");
+                prev_bottom = rect.bottom();
+            }
+        }
+    }
+
+    #[test]
+    fn gain_from_slider_x_clamps_rounds_and_round_trips() {
+        let track = PhysicalRect::new(100, 20, 199, 6);
+        assert_eq!(gain_from_slider_x(track, 0, -24, 24), -24);
+        assert_eq!(gain_from_slider_x(track, 100, -24, 24), -24);
+        assert_eq!(gain_from_slider_x(track, 100 + 99, -24, 24), 0);
+        assert_eq!(gain_from_slider_x(track, 298, -24, 24), 24);
+        assert_eq!(gain_from_slider_x(track, 999, -24, 24), 24);
+
+        let mut prev = -24;
+        for x in 90..=310 {
+            let db = gain_from_slider_x(track, x, -24, 24);
+            assert!((-24..=24).contains(&db));
+            assert!(db >= prev, "x={x} 时 dB 不应倒退");
+            prev = db;
+        }
+
+        for db in -24..=24 {
+            let x = slider_x_for_gain(track, db, -24, 24);
+            assert!((track.x..=track.right() - 1).contains(&x));
+            assert_eq!(
+                gain_from_slider_x(track, x, -24, 24),
+                db,
+                "db={db} x={x} 往返必须一致"
+            );
+        }
+
+        let empty = PhysicalRect::new(10, 10, 0, 6);
+        assert_eq!(gain_from_slider_x(empty, 999, -24, 24), -24);
+        assert_eq!(slider_x_for_gain(empty, 5, -24, 24), 10);
+        assert_eq!(gain_from_slider_x(track, 150, 5, 5), 5);
+        assert_eq!(slider_x_for_gain(track, 100, -24, 24), track.right() - 1);
+        assert_eq!(slider_x_for_gain(track, -100, -24, 24), track.x);
+    }
+
+    #[test]
+    fn gain_format_and_clamp_follow_recorder_limits() {
+        assert_eq!(GAIN_MIN_DB, -24);
+        assert_eq!(GAIN_MAX_DB, 24);
+        assert_eq!(clamp_ui_gain_db(-100), -24);
+        assert_eq!(clamp_ui_gain_db(100), 24);
+        assert_eq!(clamp_ui_gain_db(7), 7);
+
+        assert_eq!(format_gain_db(0), "0 dB");
+        assert_eq!(format_gain_db(6), "+6 dB");
+        assert_eq!(format_gain_db(-12), "-12 dB");
+        assert_eq!(format_gain_db(24), "+24 dB");
+        assert_eq!(format_gain_db(-24), "-24 dB");
+    }
+
+    fn encoding_placement(scale: f32) -> PopoverPlacement {
+        let t = ToolbarTheme::for_scale(scale);
+        let card_w = (RecordPopupKind::Encoding.card_width_base() * scale).round() as i32;
+        let title_gap = (2.0 * t.scale).round() as i32;
+        let card_h = t.popover_pad * 2
+            + t.popover_title_h
+            + title_gap
+            + ENCODING_POPUP_ROW_COUNT as i32 * t.popover_row_h
+            + (ENCODING_POPUP_ROW_COUNT as i32 - 1) * t.popover_row_gap;
+        let inner_w = (card_w - t.popover_pad * 2).max(1) as u32;
+        let card = PhysicalRect::new(
+            t.popover_shadow_pad,
+            t.popover_shadow_pad,
+            card_w as u32,
+            card_h as u32,
+        );
+        let title_rect = PhysicalRect::new(
+            card.x + t.popover_pad,
+            card.y + t.popover_pad,
+            inner_w,
+            t.popover_title_h as u32,
+        );
+        let mut y = title_rect.y + t.popover_title_h + title_gap;
+        let mut item_rects = Vec::with_capacity(ENCODING_POPUP_ROW_COUNT);
+        for _ in 0..ENCODING_POPUP_ROW_COUNT {
+            item_rects.push(PhysicalRect::new(
+                card.x + t.popover_pad,
+                y,
+                inner_w,
+                t.popover_row_h as u32,
+            ));
+            y += t.popover_row_h + t.popover_row_gap;
+        }
+        PopoverPlacement {
+            win_x: 0,
+            win_y: 0,
+            win_w: card_w + t.popover_shadow_pad * 2,
+            win_h: card_h + t.popover_arrow_h.ceil() as i32 + t.popover_shadow_pad * 2,
+            card_rect: card,
+            title_rect,
+            item_rects,
+            arrow_cx: card_w as f32 * 0.5,
+            arrow_down: true,
+        }
+    }
+
+    #[test]
+    fn encoding_popup_layout_maps_rows_to_chips_and_round_trips_hits() {
+        assert_eq!(ENCODING_POPUP_ROW_COUNT, 5);
+        assert_eq!(
+            ENCODING_SETTINGS,
+            [
+                EncodingSetting::Codec,
+                EncodingSetting::Quality,
+                EncodingSetting::MaxSize,
+                EncodingSetting::Hardware,
+                EncodingSetting::Preset,
+            ]
+        );
+        assert_eq!(ENCODING_CODEC_LABELS, ["H.264（默认）", "H.265（HEVC）"]);
+        assert_eq!(ENCODING_QUALITY_LABELS, ["低", "标准", "高"]);
+        assert_eq!(
+            ENCODING_MAX_SIZE_LABELS,
+            ["原尺寸", "2560", "1920", "1280", "854"]
+        );
+        assert_eq!(ENCODING_HARDWARE_LABELS, ["开", "关"]);
+        assert_eq!(ENCODING_PRESET_LABELS, ["速度", "均衡", "质量"]);
+        assert_eq!(ENCODING_CHIP_COUNT, 15);
+
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let placement = encoding_placement(scale);
+            let layout = encoding_popup_layout(&placement, scale);
+            assert_eq!(layout.len(), ENCODING_POPUP_ROW_COUNT);
+            assert_eq!(
+                RecordPopupKind::Encoding.trigger_button(),
+                RecordBtn::Encoding
+            );
+            assert_eq!(RecordPopupKind::Encoding.title(), "编码设置");
+            assert_eq!(placement.item_rects.len(), ENCODING_POPUP_ROW_COUNT);
+
+            let mut flat_indices = Vec::new();
+            for (row_index, row) in layout.iter().enumerate() {
+                assert_eq!(row.setting, ENCODING_SETTINGS[row_index]);
+                assert_eq!(row.row, placement.item_rects[row_index]);
+                assert_eq!(row.chips.len(), row.setting.option_labels().len());
+                assert!(row.label.x >= row.row.x);
+                assert!(row.label.right() <= row.row.right());
+                for (option, &chip) in row.chips.iter().enumerate() {
+                    assert!(chip.x >= row.row.x && chip.right() <= row.row.right());
+                    assert!(chip.y >= row.row.y && chip.bottom() <= row.row.bottom());
+                    assert!(chip.width > 0 && chip.height > 0);
+                    if option > 0 {
+                        assert!(
+                            chip.x >= row.chips[option - 1].right(),
+                            "分段不得重叠：{:?}",
+                            row.setting
+                        );
+                    }
+                    let center = PhysicalPoint::new(
+                        chip.x + chip.width as i32 / 2,
+                        chip.y + chip.height as i32 / 2,
+                    );
+                    let hit = encoding_popup_hit_at(&placement, scale, center)
+                        .expect("分段中心必须命中自身");
+                    assert_eq!(hit.setting, row.setting);
+                    assert_eq!(hit.option, option);
+                    assert_eq!(
+                        encoding_popup_hover_index(&placement, scale, center),
+                        Some(encoding_chip_flat_index(row.setting, option))
+                    );
+                    flat_indices.push(encoding_chip_flat_index(row.setting, option));
+                }
+                // 左侧标签区不可点击。
+                let label_center = PhysicalPoint::new(
+                    row.label.x + row.label.width as i32 / 2,
+                    row.label.y + row.label.height as i32 / 2,
+                );
+                assert_eq!(encoding_popup_hit_at(&placement, scale, label_center), None);
+            }
+            flat_indices.sort_unstable();
+            flat_indices.dedup();
+            assert_eq!(flat_indices, (0..ENCODING_CHIP_COUNT).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn encoding_max_size_options_round_trip_pixel_values_and_fit_screen() {
+        for (index, &value) in ENCODING_MAX_SIZE_VALUES.iter().enumerate() {
+            assert_eq!(max_size_option_index(value), index);
+            assert_eq!(normalize_max_size(value), value);
+            assert_eq!(max_size_value_at(index), value);
+        }
+        // 非预设配置值归一到最近档位显示。
+        assert_eq!(normalize_max_size(1000), 854);
+        assert_eq!(normalize_max_size(4000), 2560);
+        assert_eq!(max_size_value_at(99), 0);
+
+        assert_eq!(codec_option_index(VideoCodec::H264), 0);
+        assert_eq!(codec_option_index(VideoCodec::H265), 1);
+        assert_eq!(quality_option_index(EncodeQuality::Low), 0);
+        assert_eq!(quality_option_index(EncodeQuality::Balanced), 1);
+        assert_eq!(quality_option_index(EncodeQuality::High), 2);
+        assert_eq!(preset_option_index(EncodingPreset::Speed), 0);
+        assert_eq!(preset_option_index(EncodingPreset::Balanced), 1);
+        assert_eq!(preset_option_index(EncodingPreset::Quality), 2);
+
+        // 编码弹层行数少于音频弹层（8 行），高度不会超出屏幕：1x/2x 缩放下均小于 720 高。
+        for scale in [1.0_f32, 2.0] {
+            let encoding = encoding_placement(scale);
+            assert!(
+                encoding.win_h < 720,
+                "scale={scale} 编码弹层高度 {} 不应超过 720",
+                encoding.win_h
+            );
+            let audio_t = ToolbarTheme::for_scale(scale);
+            let audio_rows_h = AUDIO_POPUP_ROW_COUNT as i32 * audio_t.popover_row_h
+                + (AUDIO_POPUP_ROW_COUNT as i32 - 1) * audio_t.popover_row_gap;
+            let encoding_rows_h = ENCODING_POPUP_ROW_COUNT as i32 * audio_t.popover_row_h
+                + (ENCODING_POPUP_ROW_COUNT as i32 - 1) * audio_t.popover_row_gap;
+            assert!(encoding_rows_h < audio_rows_h);
+        }
+
+        let mut v = view(RecordPhase::Idle);
+        assert_eq!(
+            RecordBtn::Encoding.tooltip_parts(&v),
+            (
+                "编码设置（编码器 / 画质 / 最大尺寸 / 硬件编码 / 预设）",
+                &[][..]
+            )
+        );
+        v.format_idx = 1;
+        assert_eq!(
+            RecordBtn::Encoding.tooltip_parts(&v),
+            ("编码设置仅支持 MP4 格式", &[][..])
+        );
     }
 }

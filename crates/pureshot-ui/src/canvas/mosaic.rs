@@ -37,6 +37,7 @@ pub fn draw_mosaic_annotation(
                 draw_mosaic_rect(rect, strength, bgra, width, height, origin, clip)
             }
             MosaicEffect::Blur => draw_blur_rect(rect, strength, bgra, width, height, origin, clip),
+            other => draw_filter_rect(other, rect, strength, bgra, width, height, origin, clip),
         },
         StrokeMode::Brush => {
             let r = brush_radius.round().max(4.0) as i32;
@@ -55,9 +56,114 @@ pub fn draw_mosaic_annotation(
                         origin,
                         clip,
                     ),
+                    other => {
+                        draw_filter_rect(other, area, strength, bgra, width, height, origin, clip)
+                    }
                 }
             }
         }
+    }
+}
+
+/// 逐像素滤镜（灰度/反色/浮雕/亮度），仅在 `rect ∩ clip` 内写回，不修改区域外字节。
+///
+/// - 灰度：按 `(77R + 150G + 29B) >> 8` 计算亮度，三通道写回灰度值；
+/// - 反色：三通道各取 `255 - v`；
+/// - 亮度：三通道各加 `strength * 4`（饱和到 255）；`strength` 取 4..=48；
+/// - 浮雕：以 `(x-1, y-1)` 邻点（在区域内钳制）亮度差叠加 128，三通道同值，仍保留原 alpha。
+///
+/// 与马赛克/模糊对齐，输出像素 alpha 保留源像素原值（不强制不透明）。
+#[allow(clippy::too_many_arguments)]
+fn draw_filter_rect(
+    effect: MosaicEffect,
+    rect: PhysicalRect,
+    strength: u32,
+    bgra: &mut [u8],
+    width: usize,
+    height: usize,
+    origin: PhysicalPoint,
+    clip: Option<PhysicalRect>,
+) {
+    let mut r = rect;
+    if let Some(cl) = clip {
+        let Some(inter) = r.intersect(&cl) else {
+            return;
+        };
+        r = inter;
+    }
+    let lx0 = (r.x - origin.x).max(0);
+    let ly0 = (r.y - origin.y).max(0);
+    let lx1 = (r.right() - origin.x).min(width as i32);
+    let ly1 = (r.bottom() - origin.y).min(height as i32);
+    if lx1 <= lx0 || ly1 <= ly0 {
+        return;
+    }
+    let rw = (lx1 - lx0) as usize;
+    let rh = (ly1 - ly0) as usize;
+    let offset = (ly0 as usize * width + lx0 as usize) * 4;
+    let row_bytes = rw * 4;
+    match effect {
+        MosaicEffect::Grayscale => {
+            for y in 0..rh {
+                let row = offset + y * width * 4;
+                for x in 0..rw {
+                    let p = row + x * 4;
+                    let (b, g, rr) = (bgra[p], bgra[p + 1], bgra[p + 2]);
+                    let gray = ((77 * rr as u32 + 150 * g as u32 + 29 * b as u32) >> 8) as u8;
+                    bgra[p] = gray;
+                    bgra[p + 1] = gray;
+                    bgra[p + 2] = gray;
+                }
+            }
+        }
+        MosaicEffect::Invert => {
+            for y in 0..rh {
+                let row = offset + y * width * 4;
+                for x in 0..rw {
+                    let p = row + x * 4;
+                    bgra[p] = 255 - bgra[p];
+                    bgra[p + 1] = 255 - bgra[p + 1];
+                    bgra[p + 2] = 255 - bgra[p + 2];
+                }
+            }
+        }
+        MosaicEffect::Brightness => {
+            let delta = strength.saturating_mul(4).min(255) as u8;
+            for y in 0..rh {
+                let row = offset + y * width * 4;
+                for x in 0..rw {
+                    let p = row + x * 4;
+                    bgra[p] = bgra[p].saturating_add(delta);
+                    bgra[p + 1] = bgra[p + 1].saturating_add(delta);
+                    bgra[p + 2] = bgra[p + 2].saturating_add(delta);
+                }
+            }
+        }
+        MosaicEffect::Emboss => {
+            // 先拷贝区域原始像素，邻点采样不受已写入结果影响。
+            let mut src = vec![0u8; rw * rh * 4];
+            for y in 0..rh {
+                let s = offset + y * width * 4;
+                src[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(&bgra[s..s + row_bytes]);
+            }
+            let luma_at = |x: usize, y: usize| -> i32 {
+                let p = (y * rw + x) * 4;
+                (77 * src[p + 2] as i32 + 150 * src[p + 1] as i32 + 29 * src[p] as i32) >> 8
+            };
+            for y in 0..rh {
+                let row = offset + y * width * 4;
+                for x in 0..rw {
+                    let px = x.saturating_sub(1);
+                    let py = y.saturating_sub(1);
+                    let v = (128 + luma_at(x, y) - luma_at(px, py)).clamp(0, 255) as u8;
+                    let p = row + x * 4;
+                    bgra[p] = v;
+                    bgra[p + 1] = v;
+                    bgra[p + 2] = v;
+                }
+            }
+        }
+        MosaicEffect::Pixelate | MosaicEffect::Blur => {}
     }
 }
 
@@ -1003,11 +1109,223 @@ mod tests {
     fn mosaic_effect_model_preserves_all_order_and_labels() {
         assert_eq!(
             MosaicEffect::ALL,
-            [MosaicEffect::Pixelate, MosaicEffect::Blur]
+            [
+                MosaicEffect::Pixelate,
+                MosaicEffect::Blur,
+                MosaicEffect::Grayscale,
+                MosaicEffect::Invert,
+                MosaicEffect::Emboss,
+                MosaicEffect::Brightness,
+            ]
         );
         assert_eq!(
             MosaicEffect::ALL.map(|effect| effect.label()),
-            ["马赛克", "高斯模糊"]
+            ["马赛克", "高斯模糊", "灰度", "反色", "浮雕", "亮度"]
         );
+    }
+
+    #[test]
+    fn new_filters_rect_pixels_match_expected_and_respect_clip_and_origin() {
+        let width = 4;
+        let height = 3;
+        let origin = PhysicalPoint::new(10, 20);
+        let mut original = vec![0u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                set_pixel(
+                    &mut original,
+                    width,
+                    x,
+                    y,
+                    [
+                        (x * 50 + 10) as u8,
+                        (y * 60 + 20) as u8,
+                        (x * 30 + y * 40 + 5) as u8,
+                        0x80,
+                    ],
+                );
+            }
+        }
+        // 灰度与反色只改 clip 内像素且保留 alpha。
+        let clip = PhysicalRect::new(11, 21, 2, 1);
+        let mut gray = original.clone();
+        draw_mosaic_annotation(
+            StrokeMode::Rect,
+            PhysicalRect::new(10, 20, 4, 3),
+            &[],
+            0.0,
+            MosaicEffect::Grayscale,
+            14,
+            &mut gray,
+            width,
+            height,
+            origin,
+            Some(clip),
+        );
+        for y in 0..height {
+            for x in 0..width {
+                let orig = pixel_at(&original, width, x, y);
+                if (1..3).contains(&x) && y == 1 {
+                    let luma = ((77 * orig[2] as u32 + 150 * orig[1] as u32 + 29 * orig[0] as u32)
+                        >> 8) as u8;
+                    assert_eq!(
+                        pixel_at(&gray, width, x, y),
+                        [luma, luma, luma, orig[3]],
+                        "gray ({x},{y})"
+                    );
+                } else {
+                    assert_eq!(pixel_at(&gray, width, x, y), orig);
+                }
+            }
+        }
+
+        let mut invert = original.clone();
+        draw_mosaic_rect_with_filter(
+            MosaicEffect::Invert,
+            PhysicalRect::new(10, 20, 4, 3),
+            0,
+            &mut invert,
+            width,
+            height,
+            origin,
+            Some(clip),
+        );
+        for x in 0..width {
+            for y in 0..height {
+                let orig = pixel_at(&original, width, x, y);
+                let got = pixel_at(&invert, width, x, y);
+                if (1..3).contains(&x) && y == 1 {
+                    assert_eq!(got, [255 - orig[0], 255 - orig[1], 255 - orig[2], orig[3]]);
+                } else {
+                    assert_eq!(got, orig);
+                }
+            }
+        }
+
+        // 亮度：strength=10 => 增量 40，饱和到 255，alpha 不变。
+        let mut bright = original.clone();
+        draw_filter_rect(
+            MosaicEffect::Brightness,
+            PhysicalRect::new(10, 20, 4, 3),
+            10,
+            &mut bright,
+            width,
+            height,
+            origin,
+            None,
+        );
+        for y in 0..height {
+            for x in 0..width {
+                let o = pixel_at(&original, width, x, y);
+                let g = pixel_at(&bright, width, x, y);
+                assert_eq!(
+                    g,
+                    [
+                        o[0].saturating_add(40),
+                        o[1].saturating_add(40),
+                        o[2].saturating_add(40),
+                        o[3]
+                    ]
+                );
+            }
+        }
+
+        // 浮雕：首像素（左上邻点钳制为自身）差为 0 => 128；其他像素按左上邻居亮度差。
+        let mut emboss = original.clone();
+        draw_filter_rect(
+            MosaicEffect::Emboss,
+            PhysicalRect::new(10, 20, 4, 3),
+            14,
+            &mut emboss,
+            width,
+            height,
+            origin,
+            None,
+        );
+        assert_eq!(pixel_at(&emboss, width, 0, 0), [128, 128, 128, 0x80]);
+        let luma =
+            |p: [u8; 4]| -> i32 { (77 * p[2] as i32 + 150 * p[1] as i32 + 29 * p[0] as i32) >> 8 };
+        let cur = luma(pixel_at(&original, width, 3, 2));
+        let prev = luma(pixel_at(&original, width, 2, 1));
+        let expect = (128 + cur - prev).clamp(0, 255) as u8;
+        assert_eq!(
+            pixel_at(&emboss, width, 3, 2),
+            [expect, expect, expect, pixel_at(&original, width, 3, 2)[3]]
+        );
+    }
+
+    #[test]
+    fn new_filters_brush_matches_rect_per_point_and_empty_clip_noop() {
+        let width = 10;
+        let height = 10;
+        let original = nonlinear_bgra(width, height);
+        let points = [PhysicalPoint::new(4, 4), PhysicalPoint::new(6, 3)];
+        for effect in [
+            MosaicEffect::Grayscale,
+            MosaicEffect::Invert,
+            MosaicEffect::Emboss,
+            MosaicEffect::Brightness,
+        ] {
+            let mut brush = original.clone();
+            draw_mosaic_annotation(
+                StrokeMode::Brush,
+                PhysicalRect::default(),
+                &points,
+                3.0,
+                effect,
+                12,
+                &mut brush,
+                width,
+                height,
+                PhysicalPoint::new(0, 0),
+                None,
+            );
+            let mut expected = original.clone();
+            for &pt in &points {
+                // radius 3 -> r=4 方形区域，与马赛克/模糊的笔刷口径一致。
+                let area = PhysicalRect::new(pt.x - 4, pt.y - 4, 8, 8);
+                draw_filter_rect(
+                    effect,
+                    area,
+                    12,
+                    &mut expected,
+                    width,
+                    height,
+                    PhysicalPoint::new(0, 0),
+                    None,
+                );
+            }
+            assert_eq!(brush, expected, "brush effect {effect:?}");
+
+            let mut clipped_out = original.clone();
+            draw_mosaic_annotation(
+                StrokeMode::Rect,
+                PhysicalRect::new(0, 0, 10, 10),
+                &[],
+                0.0,
+                effect,
+                12,
+                &mut clipped_out,
+                width,
+                height,
+                PhysicalPoint::new(0, 0),
+                Some(PhysicalRect::new(50, 50, 2, 2)),
+            );
+            assert_eq!(clipped_out, original, "outside clip effect {effect:?}");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_mosaic_rect_with_filter(
+        effect: MosaicEffect,
+        rect: PhysicalRect,
+        strength: u32,
+        bgra: &mut [u8],
+        width: usize,
+        height: usize,
+        origin: PhysicalPoint,
+        clip: Option<PhysicalRect>,
+    ) {
+        draw_filter_rect(effect, rect, strength, bgra, width, height, origin, clip);
     }
 }

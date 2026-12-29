@@ -4,22 +4,92 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use pureshot_core::PhysicalRect;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetLayeredWindowAttributes, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE,
-    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
+
+/// 触发截图瞬间的前台窗口信息，用于窗口直达热键与文件名变量。
+#[derive(Debug, Clone, Default)]
+pub struct ForegroundWindowInfo {
+    pub hwnd: isize,
+    pub app: String,
+    pub title: String,
+}
+
+/// 读取当前前台窗口句柄、标题和应用进程名（取不到时对应字段为空）。
+pub fn foreground_window_info() -> ForegroundWindowInfo {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return ForegroundWindowInfo::default();
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        let title = if len > 0 {
+            let mut buf = vec![0u16; len as usize + 1];
+            let written = GetWindowTextW(hwnd, &mut buf);
+            String::from_utf16_lossy(&buf[..written.max(0) as usize])
+        } else {
+            String::new()
+        };
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        // 排除 PureShot 自身窗口（设置中心、贴图等），避免窗口热键与命名变量指向自己。
+        if pid == GetCurrentProcessId() {
+            return ForegroundWindowInfo::default();
+        }
+        let app = if pid == 0 {
+            String::new()
+        } else {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                .ok()
+                .and_then(|handle| {
+                    let mut buf = vec![0u16; 1024];
+                    let mut size = buf.len() as u32;
+                    let ok = QueryFullProcessImageNameW(
+                        handle,
+                        PROCESS_NAME_WIN32,
+                        PWSTR(buf.as_mut_ptr()),
+                        &mut size,
+                    )
+                    .is_ok();
+                    let _ = CloseHandle(handle);
+                    if ok && size > 0 {
+                        let path = String::from_utf16_lossy(&buf[..size as usize]);
+                        std::path::Path::new(&path)
+                            .file_stem()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .filter(|name| !name.is_empty())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default()
+        };
+        ForegroundWindowInfo {
+            hwnd: hwnd.0 as isize,
+            app,
+            title,
+        }
+    }
+}
 
 const MAX_UIA_WINDOWS: usize = 8;
 const MAX_ELEMENTS_PER_WINDOW: usize = 800;

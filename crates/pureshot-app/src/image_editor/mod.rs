@@ -9,11 +9,16 @@ mod render;
 mod state;
 
 use std::cell::RefCell;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Once;
 
-use pureshot_core::{CapturedFrame, PhysicalPoint, PhysicalRect};
-use pureshot_platform::{save_png_with_dialog, write_image_to_clipboard, PlatformError};
+use pureshot_core::{CapturedFrame, PhysicalPoint, PhysicalRect, PngCompressionLevel};
+use pureshot_platform::{
+    decode_image_file, pick_file_dialog, read_clipboard_content, save_image_with_dialog_named,
+    write_image_to_clipboard, ClipboardContent, ImageFileFormat, PlatformError,
+};
 use tracing::{error, info};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -25,9 +30,10 @@ use windows::Win32::UI::Input::Ime::{
     ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT, COMPOSITIONFORM,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_ADD, VK_CONTROL, VK_ESCAPE, VK_OEM_MINUS,
-    VK_OEM_PLUS, VK_RETURN, VK_SHIFT, VK_SUBTRACT,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_ADD, VK_CONTROL, VK_ESCAPE, VK_MENU,
+    VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_SHIFT, VK_SUBTRACT,
 };
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowRect, IsZoomed, LoadCursorW, RegisterClassW, SetCursor,
@@ -37,14 +43,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
     IDC_SIZENWSE, IDC_SIZEWE, MINMAXINFO, NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER, SM_CXSCREEN,
     SM_CXSIZEFRAME, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOMOVE, SWP_NOSIZE, SW_MINIMIZE, SW_SHOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CHAR, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CHAR, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY,
     WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN,
     WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME,
 };
 
-use crate::canvas::{MosaicEffect, ShapeKind, StrokeMode, ToolKind};
+use crate::canvas::{Annotation, MosaicEffect, ShapeKind, StrokeMode, ToolKind};
 use crate::floating_ui::{
     apply_rounded_window_region, apply_window_app_icon, mouse_point, track_mouse_leave,
     window_scale_factor, WM_MOUSELEAVE,
@@ -115,6 +121,8 @@ struct EditorWinState {
     full_invalidated: bool,
     canvas_invalidated: bool,
     doc: ImageEditorDoc,
+    /// 通过「打开图片」/拖放打开的原始文件路径；分割入口据此推导输出目录。
+    source_path: Option<PathBuf>,
     cache: CompositeCache,
     layout: EditorLayout,
     hovered: Option<EditorControl>,
@@ -190,8 +198,43 @@ impl EditorWinState {
     }
 }
 
+const OPEN_IMAGE_FILTER: &str = "图片文件 (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0PNG 图片 (*.png)\0*.png\0JPEG 图片 (*.jpg;*.jpeg)\0*.jpg;*.jpeg\0BMP 图片 (*.bmp)\0*.bmp\0所有文件 (*.*)\0*.*\0\0";
+
+/// 打开本地图片文件选择对话框并进入图片编辑器（由托盘「打开图片…」、编辑器按钮与 Ctrl+O 调用）。
+pub fn open_image_from_dialog(owner: HWND) -> Result<(), PlatformError> {
+    let Some(path) = pick_file_dialog(owner, "打开图片", OPEN_IMAGE_FILTER, None) else {
+        return Ok(());
+    };
+    match decode_image_file(&path) {
+        Ok(frame) => open_editor_with(frame, Vec::new(), 0, Some(path)),
+        Err(err) => {
+            toast::show_message(format!("无法打开图片：{err}"), toast::ToastTone::Error);
+            Ok(())
+        }
+    }
+}
+
 /// 打开独立的现代图像编辑窗口，默认以最佳自适应缩放居中展示并进入条带裁切模式。
 pub fn open_image_editor(frame: CapturedFrame) -> Result<(), PlatformError> {
+    open_editor_with(frame, Vec::new(), 0, None)
+}
+
+/// 打开历史可编辑会话：加载原始帧与标注，继续增删并导出。
+#[allow(dead_code)]
+pub fn open_image_editor_with_session(
+    frame: CapturedFrame,
+    annotations: Vec<crate::canvas::Annotation>,
+    next_step: u32,
+) -> Result<(), PlatformError> {
+    open_editor_with(frame, annotations, next_step, None)
+}
+
+fn open_editor_with(
+    frame: CapturedFrame,
+    annotations: Vec<crate::canvas::Annotation>,
+    next_step: u32,
+    source_path: Option<PathBuf>,
+) -> Result<(), PlatformError> {
     let hinst = unsafe { GetModuleHandleW(None)? };
     REGISTER_CLASS.call_once(|| {
         let wc = WNDCLASSW {
@@ -239,6 +282,9 @@ pub fn open_image_editor(frame: CapturedFrame) -> Result<(), PlatformError> {
     apply_window_app_icon(hwnd);
     let scale = window_scale_factor(hwnd);
     apply_rounded_window_region(hwnd, win_w, win_h, (10.0 * scale).round() as i32);
+    unsafe {
+        DragAcceptFiles(hwnd, true);
+    }
 
     let mut rc = RECT::default();
     unsafe {
@@ -247,7 +293,7 @@ pub fn open_image_editor(frame: CapturedFrame) -> Result<(), PlatformError> {
     let cw = (rc.right - rc.left).max(1);
     let ch = (rc.bottom - rc.top).max(1);
 
-    let mut doc = ImageEditorDoc::new(frame);
+    let mut doc = ImageEditorDoc::new_with_session(frame, annotations, next_step);
     let layout = EditorLayout::compute(cw, ch, scale, &doc);
     doc.viewport
         .fit_to_canvas(doc.width(), doc.height(), layout.canvas_rect, scale);
@@ -267,6 +313,7 @@ pub fn open_image_editor(frame: CapturedFrame) -> Result<(), PlatformError> {
         full_invalidated: false,
         canvas_invalidated: false,
         doc,
+        source_path,
         cache: CompositeCache::default(),
         layout,
         hovered: None,
@@ -312,14 +359,132 @@ fn primary_work_area() -> RECT {
     }
 }
 
+/// 解析 `WM_DROPFILES` 的 UTF-16 路径列表：以 NUL 分隔、双 NUL 结尾，忽略空项。
+pub fn parse_drop_paths(wide: &[u16]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < wide.len() {
+        if wide[i] != 0 {
+            i += 1;
+            continue;
+        }
+        if i > start {
+            paths.push(PathBuf::from(std::ffi::OsString::from_wide(
+                &wide[start..i],
+            )));
+        }
+        // 双 NUL 表示列表结束；单个 NUL 仅作为路径分隔符。
+        if i + 1 < wide.len() && wide[i + 1] == 0 {
+            return paths;
+        }
+        i += 1;
+        start = i;
+    }
+    // 输入若未以 NUL 结尾，仍保留最后一段非空路径。
+    if start < wide.len() {
+        paths.push(PathBuf::from(std::ffi::OsString::from_wide(&wide[start..])));
+    }
+    paths
+}
+
+fn collect_drop_paths(hdrop: HDROP) -> Vec<PathBuf> {
+    let mut wide: Vec<u16> = Vec::new();
+    unsafe {
+        let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+        for index in 0..count {
+            let len = DragQueryFileW(hdrop, index, None) as usize;
+            if len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; len + 1];
+            let written = DragQueryFileW(hdrop, index, Some(&mut buf)) as usize;
+            let written = written.min(len);
+            wide.extend_from_slice(&buf[..written]);
+            wide.push(0);
+        }
+        DragFinish(hdrop);
+    }
+    if wide.is_empty() {
+        return Vec::new();
+    }
+    wide.push(0);
+    parse_drop_paths(&wide)
+}
+
+fn open_dropped_images(paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut last_error: Option<String> = None;
+    // 多个文件同时拖入时只打开第一个可成功解码的图片，避免一次弹出多个编辑窗口。
+    for path in paths {
+        match decode_image_file(path) {
+            Ok(frame) => {
+                if let Err(err) = open_editor_with(frame, Vec::new(), 0, Some(path.clone())) {
+                    error!("failed to open dropped image editor: {err}");
+                    toast::show_message(format!("无法打开图片：{err}"), toast::ToastTone::Error);
+                }
+                return;
+            }
+            Err(err) => last_error = Some(err.to_string()),
+        }
+    }
+    if let Some(err) = last_error {
+        toast::show_message(format!("无法打开图片：{err}"), toast::ToastTone::Error);
+    }
+}
+
+/// 图片编辑结果归档快照：保存/复制成功后随成品帧一起写入历史（「图片编辑」分类）。
+struct EditResultSnapshot {
+    raw_frame: CapturedFrame,
+    annotations: Vec<Annotation>,
+    next_step: u32,
+    origin: PhysicalPoint,
+}
+
+/// 先完成当前草稿并导出成品帧，再抓取归档所需快照（底图、标注、序号与原始位置）。
+fn export_with_snapshot(doc: &mut ImageEditorDoc) -> (CapturedFrame, EditResultSnapshot) {
+    let frame = doc.export_frame();
+    let snapshot = EditResultSnapshot {
+        raw_frame: doc.frame.clone(),
+        annotations: doc.canvas.items.clone(),
+        next_step: doc.canvas.next_step,
+        origin: doc.orig_origin,
+    };
+    (frame, snapshot)
+}
+
+fn archive_edited_result(frame: &CapturedFrame, snapshot: &EditResultSnapshot) {
+    let _ = crate::history::archive_editor_result_to_default(
+        frame,
+        Some(&snapshot.raw_frame),
+        &snapshot.annotations,
+        snapshot.next_step,
+        Some(snapshot.origin),
+    );
+}
+
 enum DeferredAction {
     None,
     Close,
     Minimize,
     SetTopmost(bool),
     Pin(CapturedFrame),
-    Save(CapturedFrame),
-    Copy(CapturedFrame),
+    Save {
+        frame: CapturedFrame,
+        snapshot: EditResultSnapshot,
+    },
+    Copy {
+        frame: CapturedFrame,
+        snapshot: EditResultSnapshot,
+    },
+    OpenFile,
+    PasteClipboard,
+    Split {
+        frame: CapturedFrame,
+        source_path: Option<PathBuf>,
+    },
 }
 
 fn execute_deferred(hwnd: HWND, action: DeferredAction) {
@@ -351,30 +516,41 @@ fn execute_deferred(hwnd: HWND, action: DeferredAction) {
                 );
             }
         }
-        DeferredAction::Save(frame) => match save_png_with_dialog(hwnd, &frame) {
-            Ok(Some(path)) => {
-                info!(?path, "saved edited image PNG");
-                let name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("已保存图片")
-                    .to_string();
-                toast::show_toast(
-                    "图片已保存".into(),
-                    format!("{name} · 点击打开位置"),
-                    Some(path),
-                );
+        DeferredAction::Save { frame, snapshot } => {
+            let cfg = crate::config::AppConfig::load();
+            let format = ImageFileFormat::from_key(&cfg.save_image_format);
+            let jpeg_quality = cfg.save_jpeg_quality.clamp(1, 100) as u8;
+            let png_level = PngCompressionLevel::from_key(&cfg.png_compression);
+            match save_image_with_dialog_named(hwnd, &frame, format, jpeg_quality, png_level, None)
+            {
+                Ok(Some(path)) => {
+                    info!(?path, "saved edited image");
+                    archive_edited_result(&frame, &snapshot);
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("已保存图片")
+                        .to_string();
+                    toast::show_toast(
+                        "图片已保存".into(),
+                        format!("{name} · 点击打开位置"),
+                        Some(path),
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    error!("failed to save edited image: {err}");
+                }
             }
-            Ok(None) => {}
-            Err(err) => error!("failed to save edited image PNG: {err}"),
-        },
-        DeferredAction::Copy(frame) => match write_image_to_clipboard(&frame) {
+        }
+        DeferredAction::Copy { frame, snapshot } => match write_image_to_clipboard(&frame) {
             Ok(()) => {
                 info!(
                     width = frame.width(),
                     height = frame.height(),
                     "copied edited image to clipboard"
                 );
+                archive_edited_result(&frame, &snapshot);
                 toast::show_toast(
                     "已复制到剪贴板".into(),
                     format!("{} × {} 像素", frame.width(), frame.height()),
@@ -383,6 +559,33 @@ fn execute_deferred(hwnd: HWND, action: DeferredAction) {
             }
             Err(err) => error!("failed to copy edited image: {err}"),
         },
+        DeferredAction::OpenFile => {
+            if let Err(err) = open_image_from_dialog(hwnd) {
+                error!("failed to open image from dialog: {err}");
+                toast::show_message(format!("无法打开图片：{err}"), toast::ToastTone::Error);
+            }
+        }
+        DeferredAction::PasteClipboard => match read_clipboard_content() {
+            Ok(Some(ClipboardContent::Image(frame))) => {
+                if let Err(err) = open_image_editor(frame) {
+                    error!("failed to open pasted image editor: {err}");
+                    toast::show_message(format!("无法打开图片：{err}"), toast::ToastTone::Error);
+                }
+            }
+            Ok(Some(ClipboardContent::Text(_))) | Ok(None) => {
+                toast::show_message("剪贴板中没有图片".into(), toast::ToastTone::Info);
+            }
+            Err(err) => {
+                error!("failed to read clipboard: {err}");
+                toast::show_message(format!("读取剪贴板失败：{err}"), toast::ToastTone::Error);
+            }
+        },
+        DeferredAction::Split { frame, source_path } => {
+            if let Err(err) = crate::split_ui::open_split_window(frame, source_path) {
+                error!("failed to open split window: {err}");
+                toast::show_message(format!("无法打开分割窗口：{err}"), toast::ToastTone::Error);
+            }
+        }
     }
 }
 
@@ -420,6 +623,46 @@ fn handle_control_click(st: &mut EditorWinState, ctrl: EditorControl) -> Deferre
             }
             DeferredAction::None
         }
+        EditorControl::RotateCcw => {
+            if st.doc.rotate_ccw() {
+                st.fit_to_canvas();
+                st.relayout();
+            }
+            DeferredAction::None
+        }
+        EditorControl::RotateCw => {
+            if st.doc.rotate_cw() {
+                st.fit_to_canvas();
+                st.relayout();
+            }
+            DeferredAction::None
+        }
+        EditorControl::FlipHorizontal => {
+            if st.doc.flip_horizontal() {
+                st.relayout();
+            }
+            DeferredAction::None
+        }
+        EditorControl::FlipVertical => {
+            if st.doc.flip_vertical() {
+                st.relayout();
+            }
+            DeferredAction::None
+        }
+        EditorControl::ExtendRows => {
+            if st.doc.extend_rows() {
+                st.fit_to_canvas();
+                st.relayout();
+            }
+            DeferredAction::None
+        }
+        EditorControl::ExtendColumns => {
+            if st.doc.extend_columns() {
+                st.fit_to_canvas();
+                st.relayout();
+            }
+            DeferredAction::None
+        }
         EditorControl::ConfirmCut => {
             if st.doc.apply_pending_cut() {
                 st.relayout();
@@ -427,8 +670,19 @@ fn handle_control_click(st: &mut EditorWinState, ctrl: EditorControl) -> Deferre
             DeferredAction::None
         }
         EditorControl::Pin => DeferredAction::Pin(st.doc.export_frame()),
-        EditorControl::Save => DeferredAction::Save(st.doc.export_frame()),
-        EditorControl::Copy => DeferredAction::Copy(st.doc.export_frame()),
+        EditorControl::Save => {
+            let (frame, snapshot) = export_with_snapshot(&mut st.doc);
+            DeferredAction::Save { frame, snapshot }
+        }
+        EditorControl::Copy => {
+            let (frame, snapshot) = export_with_snapshot(&mut st.doc);
+            DeferredAction::Copy { frame, snapshot }
+        }
+        EditorControl::OpenFile => DeferredAction::OpenFile,
+        EditorControl::Split => DeferredAction::Split {
+            frame: st.doc.export_frame(),
+            source_path: st.source_path.clone(),
+        },
         EditorControl::StyleColor(idx) => {
             if let Some(&c) = st.doc.canvas.palette.get(idx) {
                 st.doc.canvas.set_color(c);
@@ -796,6 +1050,11 @@ unsafe extern "system" fn editor_wnd_proc(
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_DROPFILES => {
+            let paths = collect_drop_paths(HDROP(wparam.0 as *mut core::ffi::c_void));
+            open_dropped_images(&paths);
+            LRESULT(0)
+        }
         WM_GETMINMAXINFO => {
             if let Ok(st) = cell.try_borrow() {
                 let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
@@ -1285,10 +1544,38 @@ unsafe extern "system" fn editor_wnd_proc(
                         st.relayout();
                         dirty = true;
                     }
+                } else if ctrl && vk == b'R' as u16 && shift {
+                    if st.doc.rotate_ccw() {
+                        st.fit_to_canvas();
+                        st.relayout();
+                        dirty = true;
+                    }
+                } else if ctrl && vk == b'R' as u16 {
+                    if st.doc.rotate_cw() {
+                        st.fit_to_canvas();
+                        st.relayout();
+                        dirty = true;
+                    }
+                } else if ctrl && vk == b'H' as u16 && shift {
+                    if st.doc.flip_horizontal() {
+                        st.relayout();
+                        dirty = true;
+                    }
+                } else if ctrl && vk == b'V' as u16 && shift {
+                    if st.doc.flip_vertical() {
+                        st.relayout();
+                        dirty = true;
+                    }
+                } else if ctrl && vk == b'V' as u16 {
+                    deferred = DeferredAction::PasteClipboard;
+                } else if ctrl && vk == b'O' as u16 && GetKeyState(VK_MENU.0 as i32) >= 0 {
+                    deferred = DeferredAction::OpenFile;
                 } else if ctrl && vk == b'C' as u16 {
-                    deferred = DeferredAction::Copy(st.doc.export_frame());
+                    let (frame, snapshot) = export_with_snapshot(&mut st.doc);
+                    deferred = DeferredAction::Copy { frame, snapshot };
                 } else if ctrl && vk == b'S' as u16 {
-                    deferred = DeferredAction::Save(st.doc.export_frame());
+                    let (frame, snapshot) = export_with_snapshot(&mut st.doc);
+                    deferred = DeferredAction::Save { frame, snapshot };
                 } else if ctrl && vk == b'0' as u16 {
                     st.fit_to_canvas();
                     st.relayout();
@@ -1386,5 +1673,76 @@ unsafe extern "system" fn editor_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_drop_list(paths: &[&str]) -> Vec<u16> {
+        let mut wide = Vec::new();
+        for path in paths {
+            wide.extend(path.encode_utf16());
+            wide.push(0);
+        }
+        wide.push(0);
+        wide
+    }
+
+    #[test]
+    fn parse_drop_paths_empty_inputs_return_empty() {
+        assert!(parse_drop_paths(&[]).is_empty());
+        assert!(parse_drop_paths(&[0]).is_empty());
+        assert!(parse_drop_paths(&[0, 0]).is_empty());
+    }
+
+    #[test]
+    fn parse_drop_paths_single_and_multiple_paths() {
+        let single = encode_drop_list(&[r"C:\shots\one.png"]);
+        assert_eq!(
+            parse_drop_paths(&single),
+            vec![PathBuf::from(r"C:\shots\one.png")]
+        );
+
+        let multiple = encode_drop_list(&[r"C:\shots\one.png", r"D:\pics\two shot.jpg"]);
+        assert_eq!(
+            parse_drop_paths(&multiple),
+            vec![
+                PathBuf::from(r"C:\shots\one.png"),
+                PathBuf::from(r"D:\pics\two shot.jpg"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_drop_paths_preserves_chinese_and_spaces() {
+        let wide = encode_drop_list(&[r"C:\截图\测试 图片.png"]);
+        assert_eq!(
+            parse_drop_paths(&wide),
+            vec![PathBuf::from(r"C:\截图\测试 图片.png")]
+        );
+    }
+
+    #[test]
+    fn parse_drop_paths_stops_at_double_nul_and_ignores_empty_items() {
+        let mut wide = vec![0u16];
+        wide.extend(r"C:\a.png".encode_utf16());
+        wide.push(0);
+        wide.extend([0u16, 0u16]);
+        wide.extend(r"C:\ignored.png".encode_utf16());
+        wide.push(0);
+        wide.push(0);
+        assert_eq!(parse_drop_paths(&wide), vec![PathBuf::from(r"C:\a.png")]);
+
+        // 未带结尾双 NUL 的输入也能保留末尾路径。
+        let mut without_terminator = Vec::new();
+        without_terminator.extend(r"C:\a.png".encode_utf16());
+        without_terminator.push(0);
+        without_terminator.extend(r"C:\b.png".encode_utf16());
+        assert_eq!(
+            parse_drop_paths(&without_terminator),
+            vec![PathBuf::from(r"C:\a.png"), PathBuf::from(r"C:\b.png")]
+        );
     }
 }

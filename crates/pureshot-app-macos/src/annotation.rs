@@ -580,6 +580,8 @@ fn hit_test(item: &Annotation, point: PhysicalPoint) -> bool {
         Annotation::Mosaic { rect, .. } => rect_contains_padded(*rect, px, py, 0.0),
         // 水印当前不由本编辑器创建；不做命中。
         Annotation::Watermark { .. } => false,
+        // 背景还原橡皮擦本编辑器尚未实现；不做命中（最小适配保证共享模型新变体可编译）。
+        Annotation::Restore { .. } => false,
     }
 }
 

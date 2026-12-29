@@ -298,13 +298,21 @@ pub const fn mosaic_effect_key(e: MosaicEffect) -> &'static str {
     match e {
         MosaicEffect::Pixelate => "pixelate",
         MosaicEffect::Blur => "blur",
+        MosaicEffect::Grayscale => "grayscale",
+        MosaicEffect::Invert => "invert",
+        MosaicEffect::Emboss => "emboss",
+        MosaicEffect::Brightness => "brightness",
     }
 }
 
-/// 解析马赛克效果，未知值回退像素化。
+/// 解析马赛克/滤镜效果，未知值回退像素化。
 pub fn parse_mosaic_effect(s: &str) -> MosaicEffect {
     match s {
         "blur" => MosaicEffect::Blur,
+        "grayscale" => MosaicEffect::Grayscale,
+        "invert" => MosaicEffect::Invert,
+        "emboss" => MosaicEffect::Emboss,
+        "brightness" => MosaicEffect::Brightness,
         _ => MosaicEffect::Pixelate,
     }
 }

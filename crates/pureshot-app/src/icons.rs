@@ -2118,10 +2118,189 @@ pub(crate) fn fill_triangle_aa(
     }
 }
 
+/// 图钉（重新贴图）：圆环钉帽 + 底部横托 + 向下竖针。
+fn draw_pin_icon(surface: &mut Surface<'_>, cx: f32, cy: f32, box_px: f32, color: Rgba) {
+    let hs = stroke_half(box_px, SW);
+    rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+        let ring = sd_circle(p, Vec2::new(12.0, 8.8), 3.4).abs() - hs;
+        let bar = sd_segment(p, Vec2::new(7.2, 13.3), Vec2::new(16.8, 13.3)) - hs;
+        let needle = sd_segment(p, Vec2::new(12.0, 13.3), Vec2::new(12.0, 20.4)) - hs;
+        ring.min(bar).min(needle)
+    });
+}
+
+/// 定位准星（原位贴图）：圆环 + 四向刻线 + 中心圆点。
+fn draw_target_icon(surface: &mut Surface<'_>, cx: f32, cy: f32, box_px: f32, color: Rgba) {
+    let hs = stroke_half(box_px, SW);
+    rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+        let mut d = sd_circle(p, Vec2::new(12.0, 12.0), 5.6).abs() - hs;
+        for (a, b) in [
+            (Vec2::new(12.0, 2.6), Vec2::new(12.0, 6.4)),
+            (Vec2::new(12.0, 17.6), Vec2::new(12.0, 21.4)),
+            (Vec2::new(2.6, 12.0), Vec2::new(6.4, 12.0)),
+            (Vec2::new(17.6, 12.0), Vec2::new(21.4, 12.0)),
+        ] {
+            d = d.min(sd_segment(p, a, b) - hs);
+        }
+        let dot = sd_circle(p, Vec2::new(12.0, 12.0), 1.1) - hs * 0.5;
+        d.min(dot)
+    });
+}
+
+/// 复制（两个错位叠放的圆角矩形，前框遮住后框重叠区域）。
+fn draw_copy_layers_icon(surface: &mut Surface<'_>, cx: f32, cy: f32, box_px: f32, color: Rgba) {
+    let hs = stroke_half(box_px, SW);
+    rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+        let back = sd_rounded_box(p, Vec2::new(14.4, 9.4), 5.4, 5.4, 1.8);
+        let front = sd_rounded_box(p, Vec2::new(9.6, 14.6), 5.4, 5.4, 1.8);
+        // 前框内部（含轮廓内缘）遮住后框描边，避免两个矩形线条相交。
+        let back_visible = (back.abs() - hs).max(-(front + hs));
+        let front_stroke = front.abs() - hs;
+        back_visible.min(front_stroke)
+    });
+}
+
+/// 另存/下载：向下箭头 + 底部托盘折线。
+fn draw_download_tray_icon(surface: &mut Surface<'_>, cx: f32, cy: f32, box_px: f32, color: Rgba) {
+    let hs = stroke_half(box_px, SW);
+    rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+        let shaft = sd_segment(p, Vec2::new(12.0, 3.6), Vec2::new(12.0, 13.8)) - hs;
+        let head = sd_segment(p, Vec2::new(7.6, 9.8), Vec2::new(12.0, 14.2)).min(sd_segment(
+            p,
+            Vec2::new(12.0, 14.2),
+            Vec2::new(16.4, 9.8),
+        )) - hs;
+        let tray = sd_segment(p, Vec2::new(4.6, 16.4), Vec2::new(4.6, 19.2))
+            .min(sd_segment(p, Vec2::new(4.6, 19.2), Vec2::new(19.4, 19.2)))
+            .min(sd_segment(p, Vec2::new(19.4, 19.2), Vec2::new(19.4, 16.4)))
+            - hs;
+        shaft.min(head).min(tray)
+    });
+}
+
+/// 多图拼接：上下两块等宽圆角画幅，中间留缝表示纵向拼接。
+fn draw_collage_layers_icon(surface: &mut Surface<'_>, cx: f32, cy: f32, box_px: f32, color: Rgba) {
+    let hs = stroke_half(box_px, SW);
+    rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+        let top = sd_rounded_box(p, Vec2::new(12.0, 7.9), 7.4, 3.4, 1.5).abs() - hs;
+        let bottom = sd_rounded_box(p, Vec2::new(12.0, 16.5), 7.4, 3.4, 1.5).abs() - hs;
+        top.min(bottom)
+    });
+}
+
+/// 垃圾桶（删除选中 / 清空全部）。
+fn draw_trash_icon(surface: &mut Surface<'_>, cx: f32, cy: f32, box_px: f32, color: Rgba) {
+    let hs = stroke_half(box_px, SW);
+    rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+        let lid = sd_segment(p, Vec2::new(4.4, 7.2), Vec2::new(19.6, 7.2)) - hs;
+        let handle = sd_segment(p, Vec2::new(9.6, 7.2), Vec2::new(9.6, 4.6))
+            .min(sd_segment(p, Vec2::new(9.6, 4.6), Vec2::new(14.4, 4.6)))
+            .min(sd_segment(p, Vec2::new(14.4, 4.6), Vec2::new(14.4, 7.2)))
+            - hs;
+        let body = sd_segment(p, Vec2::new(6.2, 7.2), Vec2::new(7.3, 19.6))
+            .min(sd_segment(p, Vec2::new(7.3, 19.6), Vec2::new(16.7, 19.6)))
+            .min(sd_segment(p, Vec2::new(16.7, 19.6), Vec2::new(17.8, 7.2)))
+            - hs;
+        let rib1 = sd_segment(p, Vec2::new(10.1, 10.4), Vec2::new(10.1, 16.8)) - hs * 0.85;
+        let rib2 = sd_segment(p, Vec2::new(13.9, 10.4), Vec2::new(13.9, 16.8)) - hs * 0.85;
+        lid.min(handle).min(body).min(rib1).min(rib2)
+    });
+}
+
+/// 历史窗口等独立面板操作按钮的通用线性图标（与既有 24×24 SDF 图标同一视觉规范）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UiActionGlyph {
+    Refresh,
+    SelectAll,
+    ClearAll,
+    ContinueEdit,
+    Preview,
+    Pin,
+    PinInPlace,
+    Copy,
+    SaveAs,
+    Collage,
+    BatchSave,
+    Delete,
+}
+
+/// 以 `box_px` 为图标盒边长，在 `(cx, cy)` 居中绘制操作按钮图标。
+pub(crate) fn draw_ui_action_glyph(
+    surface: &mut Surface<'_>,
+    glyph: UiActionGlyph,
+    cx: f32,
+    cy: f32,
+    box_px: f32,
+    color: Rgba,
+) {
+    match glyph {
+        UiActionGlyph::Refresh => draw_reset_icon(surface, cx, cy, box_px / 20.5, color),
+        UiActionGlyph::SelectAll => draw_checkmark_icon(surface, cx, cy, box_px, color),
+        UiActionGlyph::ClearAll | UiActionGlyph::Delete => {
+            draw_trash_icon(surface, cx, cy, box_px, color)
+        }
+        UiActionGlyph::ContinueEdit => draw_image_edit_icon(surface, cx, cy, box_px / 20.0, color),
+        UiActionGlyph::Preview => draw_eye_icon(surface, cx, cy, box_px / 20.5, true, color),
+        UiActionGlyph::Pin => draw_pin_icon(surface, cx, cy, box_px, color),
+        UiActionGlyph::PinInPlace => draw_target_icon(surface, cx, cy, box_px, color),
+        UiActionGlyph::Copy => draw_copy_layers_icon(surface, cx, cy, box_px, color),
+        UiActionGlyph::SaveAs | UiActionGlyph::BatchSave => {
+            draw_download_tray_icon(surface, cx, cy, box_px, color)
+        }
+        UiActionGlyph::Collage => draw_collage_layers_icon(surface, cx, cy, box_px, color),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::theme::{ACCENT, DANGER, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE};
+
+    #[test]
+    fn ui_action_glyphs_render_visible_pixels_within_box() {
+        const GLYPHS: [UiActionGlyph; 12] = [
+            UiActionGlyph::Refresh,
+            UiActionGlyph::SelectAll,
+            UiActionGlyph::ClearAll,
+            UiActionGlyph::ContinueEdit,
+            UiActionGlyph::Preview,
+            UiActionGlyph::Pin,
+            UiActionGlyph::PinInPlace,
+            UiActionGlyph::Copy,
+            UiActionGlyph::SaveAs,
+            UiActionGlyph::Collage,
+            UiActionGlyph::BatchSave,
+            UiActionGlyph::Delete,
+        ];
+        for glyph in GLYPHS {
+            let mut buf = vec![0u8; 40 * 40 * 4];
+            let mut surface = Surface::new(40, 40, &mut buf);
+            surface.fill_rect(0, 0, 40, 40, WHITE);
+            draw_ui_action_glyph(&mut surface, glyph, 20.0, 20.0, 18.0, TOOLBAR_ICON);
+            let mut count = 0usize;
+            let mut min_x = 40usize;
+            let mut max_x = 0usize;
+            let mut min_y = 40usize;
+            let mut max_y = 0usize;
+            for y in 0..40 {
+                for x in 0..40 {
+                    let idx = (y * 40 + x) * 4;
+                    if buf[idx] < 245 || buf[idx + 1] < 245 || buf[idx + 2] < 245 {
+                        count += 1;
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            assert!(count >= 24, "{glyph:?} rendered too few pixels: {count}");
+            assert!(
+                min_x >= 8 && max_x <= 32 && min_y >= 8 && max_y <= 32,
+                "{glyph:?} out of icon box: x {min_x}..={max_x}, y {min_y}..={max_y}"
+            );
+        }
+    }
 
     #[test]
     fn all_toolbar_icons_render_visible_pixels_and_centered_balance() {

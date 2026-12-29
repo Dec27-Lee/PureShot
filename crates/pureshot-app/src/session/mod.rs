@@ -12,10 +12,12 @@ pub(crate) use layout::compute_region_pill_local_rect;
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use pureshot_core::{
     CapturedFrame, MonitorInfo, PhysicalPoint, PhysicalRect, QrDetection, Rgba, SnapRegion,
 };
+use pureshot_ui::selection_aspect::{constrain_to_ratio, AspectRatio};
 use pureshot_ui::text::TextEngine;
 
 use crate::canvas::{
@@ -23,11 +25,133 @@ use crate::canvas::{
     ToolKind,
 };
 use crate::color_picker::{ColorPickerState, PickerFocus, PickerHit, PickerTarget};
-use crate::config::AnnotationPrefs;
+use crate::config::{AnnotationPrefs, SelectionPreset};
 use crate::size_editor::{SizeEditorHit, SizeEditorState};
 
 const HANDLE_HIT_RADIUS: i32 = 8;
 const MIN_SELECTION_PX: u32 = 2;
+
+/// 选区命名预设数量上限，与配置解码上限保持一致。
+pub const MAX_SELECTION_PRESETS: usize = 12;
+/// 选区预设名称最大字符数。
+pub const MAX_SELECTION_PRESET_NAME_CHARS: usize = 20;
+/// Esc 二次确认退出的有效时间窗口：两次按下间隔不超过该值才退出。
+pub const ESC_EXIT_CONFIRM_WINDOW: Duration = Duration::from_secs(2);
+
+/// Esc 二次确认退出状态机（纯状态，便于单测注入时间）。
+#[derive(Debug, Default)]
+pub struct EscExitGuard {
+    first_press_at: Option<Instant>,
+}
+
+impl EscExitGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.first_press_at = None;
+    }
+
+    /// 处理一次退出 Esc 按下：返回 `true` 表示应真正退出；`false` 表示本次仅进入或刷新二次确认。
+    pub fn should_exit(&mut self, now: Instant, require_confirm: bool) -> bool {
+        if !require_confirm {
+            self.first_press_at = None;
+            return true;
+        }
+        if let Some(at) = self.first_press_at {
+            if now.saturating_duration_since(at) <= ESC_EXIT_CONFIRM_WINDOW {
+                self.first_press_at = None;
+                return true;
+            }
+        }
+        self.first_press_at = Some(now);
+        false
+    }
+}
+
+/// 选区预设面板的点击/悬浮命中区域。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresetsHit {
+    Close,
+    SaveCurrent,
+    NameInput,
+    ConfirmSave,
+    CancelSave,
+    Apply(usize),
+    Delete(usize),
+    PanelBody,
+}
+
+/// 单个预设行布局（全局物理像素）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresetRowLayout {
+    pub index: usize,
+    pub apply_rect: PhysicalRect,
+    pub delete_rect: PhysicalRect,
+}
+
+/// 选区预设面板布局（全局物理像素）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresetsPanelLayout {
+    pub rect: PhysicalRect,
+    pub title_rect: PhysicalRect,
+    pub close_rect: PhysicalRect,
+    pub save_rect: Option<PhysicalRect>,
+    pub name_input_rect: Option<PhysicalRect>,
+    pub confirm_rect: Option<PhysicalRect>,
+    pub cancel_rect: Option<PhysicalRect>,
+    pub rows: Vec<PresetRowLayout>,
+    pub empty_rect: Option<PhysicalRect>,
+}
+
+/// 标注不透明度快捷键对应的百分比增量：`[` 降低 10 个百分点，`]` 提高 10 个百分点。
+pub fn opacity_shortcut_delta(vk: u16) -> Option<i32> {
+    match vk {
+        0xDB => Some(-10),
+        0xDD => Some(10),
+        _ => None,
+    }
+}
+
+/// 新增或同名覆盖选区预设；名称去首尾空白并截断至上限，列表满 12 条时拒绝新增。
+pub fn upsert_selection_preset(
+    presets: &mut Vec<SelectionPreset>,
+    name: &str,
+    rect: PhysicalRect,
+) -> Result<SelectionPreset, String> {
+    let trimmed: String = name
+        .trim()
+        .chars()
+        .take(MAX_SELECTION_PRESET_NAME_CHARS)
+        .collect();
+    let trimmed = trimmed.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("请输入预设名称".into());
+    }
+    let preset = SelectionPreset {
+        name: trimmed,
+        rect,
+    };
+    if let Some(existing) = presets.iter_mut().find(|p| p.name == preset.name) {
+        existing.rect = rect;
+    } else if presets.len() >= MAX_SELECTION_PRESETS {
+        return Err("最多保存 12 个选区预设".into());
+    } else {
+        presets.push(preset.clone());
+    }
+    Ok(preset)
+}
+
+/// 删除指定索引的选区预设，越界返回 `false`。
+pub fn remove_selection_preset(presets: &mut Vec<SelectionPreset>, index: usize) -> bool {
+    if index < presets.len() {
+        presets.remove(index);
+        true
+    } else {
+        false
+    }
+}
 
 thread_local! {
     /// 全局录屏快捷键触发后、下一次 `CaptureSession::new` 前的待生效标记。
@@ -379,6 +503,8 @@ pub enum StyleWidget {
     MosaicEffectPill,
     InlineMosaicSlider,
     AutoMaskBtn,
+    /// 橡皮擦模式下的「还原背景」切换按钮：擦除改为恢复底图像素。
+    EraserRestoreBg,
     ClearAllBtn,
     ActiveSwatch,
     ColorSwatch(usize),
@@ -423,7 +549,7 @@ pub enum PopupLayout {
     },
     MosaicEffects {
         rect: PhysicalRect,
-        items: [(MosaicEffect, PhysicalRect); 2],
+        items: Vec<(MosaicEffect, PhysicalRect)>,
     },
     Slider {
         target: SliderTarget,
@@ -469,6 +595,80 @@ pub enum CaptureOutcome {
     CopyColor(String),
     OpenHistory,
     Cancelled,
+}
+
+/// 截图态双击动作（设置项 `capture_double_click_action`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaptureDoubleClickAction {
+    #[default]
+    Copy,
+    Save,
+    Pin,
+    Ocr,
+    Cancel,
+    None,
+}
+
+impl CaptureDoubleClickAction {
+    pub fn from_key(key: &str) -> Self {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "save" => Self::Save,
+            "pin" => Self::Pin,
+            "ocr" => Self::Ocr,
+            "cancel" => Self::Cancel,
+            "none" => Self::None,
+            _ => Self::Copy,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Save => "save",
+            Self::Pin => "pin",
+            Self::Ocr => "ocr",
+            Self::Cancel => "cancel",
+            Self::None => "none",
+        }
+    }
+}
+
+/// 截图态中键动作（设置项 `capture_middle_click_action`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaptureMiddleClickAction {
+    #[default]
+    None,
+    Pin,
+    Copy,
+    Save,
+    Ocr,
+    Cancel,
+}
+
+impl CaptureMiddleClickAction {
+    pub fn from_key(key: &str) -> Self {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "pin" => Self::Pin,
+            "copy" => Self::Copy,
+            "save" => Self::Save,
+            "ocr" => Self::Ocr,
+            "cancel" => Self::Cancel,
+            _ => Self::None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Pin => "pin",
+            Self::Copy => "copy",
+            Self::Save => "save",
+            Self::Ocr => "ocr",
+            Self::Cancel => "cancel",
+        }
+    }
 }
 
 impl CaptureOutcome {
@@ -580,11 +780,21 @@ pub struct CaptureSession {
     pub snapshot: CapturedFrame,
     pub monitors: Vec<MonitorInfo>,
     pub snap_windows: Vec<SnapRegion>,
+    /// 像素级视觉区域兜底吸附候选（全局物理像素；仅在开启智能像素吸附后由后台检测写入）。
+    pub pixel_snap_regions: Vec<PhysicalRect>,
     pub snap_window_only: bool,
     pub show_guide_enabled: bool,
     pub show_ruler: bool,
     /// 一键框选直拷模式（默认 F4 触发）：框选/点选完区域立即复制到剪贴板并关闭，不弹出任何工具栏。
     pub quick_copy_mode: bool,
+    /// OCR 热键模式：框选松手后直接进入文字识别，不弹出工具栏。
+    pub auto_ocr_mode: bool,
+    /// 选区宽高比：自由或锁定比例；由设置页配置，按住 Shift 临时锁定当前比例。
+    pub selection_aspect: AspectRatio,
+    /// 截图态双击动作（默认复制图片）。
+    pub double_click_action: CaptureDoubleClickAction,
+    /// 截图态中键动作（默认无动作）。
+    pub middle_click_action: CaptureMiddleClickAction,
     /// 全局录屏快捷键模式：框选松手后直接开始录屏，不展示工具栏；未产生有效选区则不启动录制。
     pub record_hotkey_mode: bool,
     pub last_selection: Option<PhysicalRect>,
@@ -603,6 +813,18 @@ pub struct CaptureSession {
     pub hovered_action: Option<ToolbarAction>,
     pub hovered_style: Option<StyleWidget>,
     pub style_popover: StylePopover,
+    /// 持久化的选区命名预设（与配置 `selection_presets` 对应）。
+    pub selection_presets: Vec<SelectionPreset>,
+    /// 选区预设面板是否展开。
+    pub presets_panel_open: bool,
+    /// 预设面板内名称输入状态：`Some` 表示正在输入新预设名称。
+    pub presets_naming: Option<String>,
+    /// 光标是否悬浮在选区旁「预设」入口按钮上。
+    pub hovered_presets_btn: bool,
+    /// 预设面板内当前悬浮/命中的交互部件。
+    pub hovered_presets: Option<PresetsHit>,
+    /// 蒙层顶部短暂提示文案（如 Esc 二次确认、重新捕获结果）。
+    pub overlay_hint: Option<String>,
     pub color_picker: Option<ColorPickerState>,
     pub size_editor: Option<SizeEditorState>,
     pub hovered_size_badge: bool,
@@ -641,10 +863,15 @@ impl CaptureSession {
             snapshot,
             monitors,
             snap_windows,
+            pixel_snap_regions: Vec::new(),
             snap_window_only: false,
             show_guide_enabled: true,
             show_ruler: false,
             quick_copy_mode: false,
+            auto_ocr_mode: false,
+            selection_aspect: AspectRatio::Free,
+            double_click_action: CaptureDoubleClickAction::Copy,
+            middle_click_action: CaptureMiddleClickAction::None,
             record_hotkey_mode: false,
             last_selection: None,
             snap_level: 0,
@@ -661,6 +888,12 @@ impl CaptureSession {
             hovered_action: None,
             hovered_style: None,
             style_popover: StylePopover::None,
+            selection_presets: Vec::new(),
+            presets_panel_open: false,
+            presets_naming: None,
+            hovered_presets_btn: false,
+            hovered_presets: None,
+            overlay_hint: None,
             color_picker: None,
             size_editor: None,
             hovered_size_badge: false,
@@ -730,46 +963,77 @@ impl CaptureSession {
         }
     }
 
-    /// 收集鼠标下最前方顶层窗口内所有包含该点的候选区域（按面积从小到大去重排列）。
-    fn snap_candidates(&self, pt: PhysicalPoint) -> Vec<PhysicalRect> {
-        let Some(win) = self.snap_windows.iter().find(|w| w.bounds.contains(pt)) else {
-            return Vec::new();
-        };
-        if self.snap_window_only {
-            return vec![win.bounds];
-        }
-        let mut rects: Vec<PhysicalRect> = win
-            .elements
-            .iter()
-            .copied()
-            .filter(|r| r.contains(pt))
+    /// 写入后台像素级视觉检测得到的兜底吸附候选；保留既有 UIA 窗口/元素优先级的同时候选。
+    pub fn attach_pixel_snap_regions(&mut self, regions: Vec<PhysicalRect>) {
+        self.pixel_snap_regions = regions
+            .into_iter()
+            .filter(|r| !r.is_empty())
+            .take(pureshot_ui::visual_regions::MAX_VISUAL_REGIONS)
             .collect();
-        rects.push(win.bounds);
+        if self.selection.is_none() && matches!(self.drag, DragMode::Idle) {
+            self.hovered_snap = self.find_snap_rect(self.cursor);
+        }
+    }
+
+    /// 收集鼠标下最前方顶层窗口内所有包含该点的候选区域（按面积从小到大去重排列）。
+    ///
+    /// 像素级视觉区域仅作为 UIA 之外的补充候选参与层级切换，不影响「仅窗口」模式。
+    fn snap_candidates(&self, pt: PhysicalPoint) -> Vec<PhysicalRect> {
+        let win = self.snap_windows.iter().find(|w| w.bounds.contains(pt));
+        if self.snap_window_only {
+            return win.map(|w| vec![w.bounds]).unwrap_or_default();
+        }
+        let mut rects: Vec<PhysicalRect> = Vec::new();
+        if let Some(win) = win {
+            rects.extend(win.elements.iter().copied().filter(|r| r.contains(pt)));
+        }
+        rects.extend(
+            self.pixel_snap_regions
+                .iter()
+                .copied()
+                .filter(|r| r.contains(pt)),
+        );
+        if let Some(win) = win {
+            rects.push(win.bounds);
+        }
         rects.sort_by_key(|r| (r.width as u64) * (r.height as u64));
         rects.dedup();
         rects
     }
 
-    /// 先按 Z 轴命中鼠标下最前方的顶层窗口，再按当前层级选取对应的 UI 元素或整窗区域。
+    /// 先按 Z 轴命中鼠标下最前方的顶层窗口，再按当前层级选取对应的 UI 元素区域；
+    /// UIA 元素未命中时用像素级视觉区域兜底，最后回退到整窗区域。
     fn find_snap_rect(&self, pt: PhysicalPoint) -> Option<PhysicalRect> {
         // 默认层级 0（鼠标移动高频路径）直接零分配扫描最小面积命中区域。
         if self.snap_level == 0 {
-            let win = self.snap_windows.iter().find(|w| w.bounds.contains(pt))?;
-            if self.snap_window_only || win.elements.is_empty() {
+            let win = self.snap_windows.iter().find(|w| w.bounds.contains(pt));
+            let pixel_best = if self.snap_window_only {
+                None
+            } else {
+                self.pixel_snap_regions
+                    .iter()
+                    .copied()
+                    .filter(|r| r.contains(pt))
+                    .min_by_key(|r| (r.width as u64) * (r.height as u64))
+            };
+            let Some(win) = win else {
+                return pixel_best;
+            };
+            if self.snap_window_only {
                 return Some(win.bounds);
             }
-            let mut best = win.bounds;
-            let mut best_area = (best.width as u64) * (best.height as u64);
+            let mut best_element: Option<PhysicalRect> = None;
+            let mut best_area = u64::MAX;
             for &r in &win.elements {
                 if r.contains(pt) {
                     let area = (r.width as u64) * (r.height as u64);
                     if area < best_area {
-                        best = r;
+                        best_element = Some(r);
                         best_area = area;
                     }
                 }
             }
-            return Some(best);
+            return Some(best_element.or(pixel_best).unwrap_or(win.bounds));
         }
         let candidates = self.snap_candidates(pt);
         if candidates.is_empty() {
@@ -942,6 +1206,7 @@ impl CaptureSession {
         self.hovered_snap = None;
         self.drag = DragMode::Idle;
         self.style_popover = StylePopover::None;
+        self.close_presets_panel();
         self.clear_qr();
         self.hovered_action = self.hit_toolbar(self.cursor);
         Some(clamped)
@@ -1022,6 +1287,135 @@ impl CaptureSession {
         self.auto_mask_request = None;
     }
 
+    /// 当前是否存在值得二次确认退出的内容（有效选区或画布标注）。
+    pub fn has_exit_confirm_content(&self) -> bool {
+        self.selection.is_some() || !self.canvas.items.is_empty()
+    }
+
+    /// 设置蒙层顶部短暂提示文案（由壳层负责超时清除与重绘）。
+    pub fn set_overlay_hint(&mut self, text: impl Into<String>) {
+        self.overlay_hint = Some(text.into());
+    }
+
+    /// 清除蒙层顶部短暂提示文案。
+    pub fn clear_overlay_hint(&mut self) {
+        self.overlay_hint = None;
+    }
+
+    /// 打开选区预设面板；无选区、快速模式或贴图标注时不打开。
+    pub fn open_presets_panel(&mut self) -> bool {
+        if self.selection.is_none() || self.quick_copy_mode || self.pin_image_bounds.is_some() {
+            return false;
+        }
+        self.toolbar_menu = ToolbarMenu::None;
+        self.style_popover = StylePopover::None;
+        self.presets_panel_open = true;
+        self.presets_naming = None;
+        self.hovered_presets = None;
+        true
+    }
+
+    /// 关闭选区预设面板并退出名称输入状态。
+    pub fn close_presets_panel(&mut self) {
+        self.presets_panel_open = false;
+        self.presets_naming = None;
+        self.hovered_presets = None;
+    }
+
+    /// 切换选区预设面板展开状态，返回切换后是否展开。
+    pub fn toggle_presets_panel(&mut self) -> bool {
+        if self.presets_panel_open {
+            self.close_presets_panel();
+            false
+        } else {
+            self.open_presets_panel()
+        }
+    }
+
+    /// 进入「保存当前选区为预设」的名称输入状态，默认填入不重名的「预设 N」。
+    pub fn begin_preset_naming(&mut self) -> bool {
+        if self.selection.is_none() {
+            return false;
+        }
+        if self.selection_presets.len() >= MAX_SELECTION_PRESETS {
+            return false;
+        }
+        let mut n = self.selection_presets.len() + 1;
+        let mut name = format!("预设 {n}");
+        while self.selection_presets.iter().any(|p| p.name == name) {
+            n += 1;
+            name = format!("预设 {n}");
+        }
+        self.presets_naming = Some(name);
+        true
+    }
+
+    /// 向预设名称输入框追加一个字符，返回是否有变化。
+    pub fn presets_name_push_char(&mut self, ch: char) -> bool {
+        let Some(buf) = self.presets_naming.as_mut() else {
+            return false;
+        };
+        if ch.is_control() || buf.chars().count() >= MAX_SELECTION_PRESET_NAME_CHARS {
+            return false;
+        }
+        buf.push(ch);
+        true
+    }
+
+    /// 预设名称输入框退格删除一个字符，返回是否有变化。
+    pub fn presets_name_backspace(&mut self) -> bool {
+        let Some(buf) = self.presets_naming.as_mut() else {
+            return false;
+        };
+        buf.pop().is_some()
+    }
+
+    /// 取消名称输入并保留面板。
+    pub fn cancel_preset_naming(&mut self) {
+        self.presets_naming = None;
+    }
+
+    /// 确认保存当前选区为命名预设：写入内存列表并退出输入态，磁盘持久化由壳层负责。
+    pub fn save_preset_from_naming(&mut self) -> Result<SelectionPreset, String> {
+        let name = self
+            .presets_naming
+            .clone()
+            .ok_or_else(|| "未在输入预设名称".to_string())?;
+        let rect = self.selection.ok_or_else(|| "请先框选区域".to_string())?;
+        let saved = upsert_selection_preset(&mut self.selection_presets, &name, rect)?;
+        self.presets_naming = None;
+        Ok(saved)
+    }
+
+    /// 应用指定索引的选区预设：裁剪到当前虚拟桌面内并恢复为当前选区；
+    /// 预设区域不可用（越界/过小）时返回 `None` 且不改动当前状态。
+    pub fn apply_selection_preset(&mut self, index: usize) -> Option<PhysicalRect> {
+        if self.pin_image_bounds.is_some() {
+            return None;
+        }
+        let raw = self.selection_presets.get(index)?.rect;
+        let clamped = raw.intersect(&self.desktop_bounds())?;
+        if clamped.width < MIN_SELECTION_PX || clamped.height < MIN_SELECTION_PX {
+            return None;
+        }
+        self.selection = Some(clamped);
+        self.hovered_snap = None;
+        self.drag = DragMode::Idle;
+        self.style_popover = StylePopover::None;
+        self.toolbar_menu = ToolbarMenu::None;
+        self.clear_qr();
+        self.close_presets_panel();
+        self.hovered_action = self.hit_toolbar(self.cursor);
+        self.hovered_style = None;
+        self.hovered_size_badge = self.hit_size_badge(self.cursor).is_some();
+        Some(clamped)
+    }
+
+    /// 删除指定索引的选区预设，返回是否删除成功（磁盘持久化由壳层负责）。
+    pub fn delete_selection_preset(&mut self, index: usize) -> bool {
+        remove_selection_preset(&mut self.selection_presets, index)
+    }
+
     /// 设置录屏热键模式：启用时复用一键直拷的无工具栏布局，
     /// 用户框选松手后由 [`Self::finish_quick_copy_if_ready`] 直接产出录屏请求。
     pub fn set_record_hotkey_mode(&mut self, enabled: bool) {
@@ -1041,11 +1435,63 @@ impl CaptureSession {
                 .filter(|sel| !sel.is_empty())
                 .map(CaptureOutcome::RecordScreen);
         }
+        if self.auto_ocr_mode {
+            return self
+                .selection
+                .filter(|sel| !sel.is_empty())
+                .map(CaptureOutcome::ExtractTextImage);
+        }
         if self.quick_copy_mode {
             self.selection.map(CaptureOutcome::CopyImage)
         } else {
             None
         }
+    }
+
+    fn effective_selection_ratio(&self) -> Option<f32> {
+        if self.shift_down {
+            Some(self.selection_aspect.ratio().unwrap_or(1.0))
+        } else {
+            self.selection_aspect.ratio()
+        }
+    }
+
+    fn constrain_resize(
+        &self,
+        origin: PhysicalRect,
+        handle: ResizeHandle,
+        pt: PhysicalPoint,
+        bounds: PhysicalRect,
+    ) -> Option<PhysicalRect> {
+        let Some(ratio) = self.effective_selection_ratio() else {
+            return resize_rect(origin, handle, pt).intersect(&bounds);
+        };
+        let left = origin.x;
+        let top = origin.y;
+        let right = origin.right();
+        let bottom = origin.bottom();
+        let (anchor, target) = match handle {
+            ResizeHandle::TopLeft => (PhysicalPoint::new(right, bottom), pt),
+            ResizeHandle::TopRight => (PhysicalPoint::new(left, bottom), pt),
+            ResizeHandle::BottomLeft => (PhysicalPoint::new(right, top), pt),
+            ResizeHandle::BottomRight => (PhysicalPoint::new(left, top), pt),
+            // 四边手柄只沿被拖拽的轴取目标点，让该轴主导比例换算；
+            // 固定角取对边上的角，避免另一轴旧长度抢占主导轴导致拖不动。
+            ResizeHandle::Top => (
+                PhysicalPoint::new(left, bottom),
+                PhysicalPoint::new(left, pt.y),
+            ),
+            ResizeHandle::Bottom => (
+                PhysicalPoint::new(left, top),
+                PhysicalPoint::new(left, pt.y),
+            ),
+            ResizeHandle::Left => (
+                PhysicalPoint::new(right, top),
+                PhysicalPoint::new(pt.x, top),
+            ),
+            ResizeHandle::Right => (PhysicalPoint::new(left, top), PhysicalPoint::new(pt.x, top)),
+        };
+        Some(constrain_to_ratio(anchor, target, Some(ratio), bounds))
     }
 
     /// 立即按上次选区执行一次快速复制截图。
@@ -1057,6 +1503,7 @@ impl CaptureSession {
         self.show_guide_enabled
             && self.color_picker.is_none()
             && self.size_editor.is_none()
+            && !self.presets_panel_open
             && self.canvas.active_tool.is_none()
             && !self.canvas.is_editing_text()
     }
@@ -1093,6 +1540,7 @@ impl CaptureSession {
             PickerTarget::MainColor => self.canvas.active_display_color(),
             PickerTarget::LabelBox => self.canvas.label_box_color,
         };
+        self.close_presets_panel();
         self.toolbar_menu = ToolbarMenu::None;
         self.style_popover = StylePopover::None;
         self.hovered_action = None;
@@ -1124,6 +1572,7 @@ impl CaptureSession {
             .unwrap_or_else(|| (self.desktop_bounds(), 1.0));
         self.toolbar_menu = ToolbarMenu::None;
         self.style_popover = StylePopover::None;
+        self.close_presets_panel();
         self.color_picker = None;
         self.hovered_action = None;
         self.hovered_style = None;
@@ -1518,6 +1967,7 @@ impl CaptureSession {
             || self.canvas.active_tool.is_some()
             || self.color_picker.is_some()
             || self.size_editor.is_some()
+            || self.presets_panel_open
             || self.toolbar_menu != ToolbarMenu::None
         {
             return None;
@@ -1714,6 +2164,8 @@ impl CaptureSession {
     pub fn on_left_down(&mut self, pt: PhysicalPoint) {
         self.cursor = pt;
         self.toolbar_menu = ToolbarMenu::None;
+        self.hovered_presets_btn = false;
+        self.close_presets_panel();
         if self.pin_image_bounds.is_some() && self.hit_test(pt) == HitTarget::Outside {
             return;
         }
@@ -1937,6 +2389,10 @@ impl CaptureSession {
     pub fn on_mouse_move(&mut self, pt: PhysicalPoint) {
         self.cursor = pt;
         let bounds = self.desktop_bounds();
+        if !matches!(self.drag, DragMode::Idle) {
+            self.hovered_presets_btn = false;
+            self.hovered_presets = None;
+        }
 
         match self.drag {
             DragMode::Idle => {
@@ -1960,11 +2416,20 @@ impl CaptureSession {
                     self.hovered_action = None;
                     self.hovered_style = None;
                     self.hovered_size_badge = false;
+                    self.hovered_presets_btn = false;
+                    self.hovered_presets = None;
                 } else {
                     self.hovered_snap = None;
                     self.hovered_action = self.hit_toolbar(pt);
                     self.hovered_size_badge = self.hit_size_badge(pt).is_some();
                     self.update_style_hover(pt);
+                    self.hovered_presets_btn =
+                        !self.presets_panel_open && self.hit_presets_button(pt);
+                    self.hovered_presets = if self.presets_panel_open {
+                        self.hit_presets_panel(pt)
+                    } else {
+                        None
+                    };
                     if self.canvas.is_drawing_polyline() {
                         let clamp = self.selection.unwrap_or(bounds);
                         let clamped = PhysicalPoint::new(
@@ -1979,8 +2444,8 @@ impl CaptureSession {
             DragMode::Creating { anchor, .. } => {
                 if (pt.x - anchor.x).abs() >= 3 || (pt.y - anchor.y).abs() >= 3 {
                     self.hovered_snap = None;
-                    let raw = PhysicalRect::from_points(anchor, pt);
-                    self.selection = raw.intersect(&bounds);
+                    let ratio = self.effective_selection_ratio();
+                    self.selection = Some(constrain_to_ratio(anchor, pt, ratio, bounds));
                 }
             }
             DragMode::Moving { origin, grab } => {
@@ -1988,8 +2453,7 @@ impl CaptureSession {
                 self.selection = Some(moved.clamp_within(&bounds));
             }
             DragMode::Resizing { handle, origin } => {
-                let resized = resize_rect(origin, handle, pt);
-                self.selection = resized.intersect(&bounds);
+                self.selection = self.constrain_resize(origin, handle, pt, bounds);
             }
             DragMode::Drawing { anchor } => {
                 if matches!(
@@ -2285,6 +2749,15 @@ impl CaptureSession {
         {
             if (pt.x - anchor.x).abs() < 3 && (pt.y - anchor.y).abs() < 3 {
                 if let Some(snapped) = snap_candidate {
+                    let snapped = match self.effective_selection_ratio() {
+                        Some(ratio) => constrain_to_ratio(
+                            PhysicalPoint::new(snapped.x, snapped.y),
+                            PhysicalPoint::new(snapped.right(), snapped.bottom()),
+                            Some(ratio),
+                            self.desktop_bounds(),
+                        ),
+                        None => snapped,
+                    };
                     self.selection = Some(snapped);
                     self.hovered_snap = None;
                     self.hovered_action = self.hit_toolbar(pt);
@@ -2371,6 +2844,10 @@ impl CaptureSession {
             self.cancel_size_editor();
             return None;
         }
+        if self.presets_panel_open {
+            self.close_presets_panel();
+            return None;
+        }
         if self.toolbar_menu != ToolbarMenu::None {
             self.toolbar_menu = ToolbarMenu::None;
             return None;
@@ -2426,9 +2903,30 @@ impl CaptureSession {
             return None;
         }
         let sel = self.selection?;
-        sel.contains(pt).then_some(CaptureOutcome::CopyImage(
-            self.pin_image_bounds.unwrap_or(sel),
-        ))
+        if !sel.contains(pt) {
+            return None;
+        }
+        let rect = self.pin_image_bounds.unwrap_or(sel);
+        match self.double_click_action {
+            CaptureDoubleClickAction::Copy => Some(CaptureOutcome::CopyImage(rect)),
+            CaptureDoubleClickAction::Save => Some(CaptureOutcome::SaveImage(rect)),
+            CaptureDoubleClickAction::Pin => Some(CaptureOutcome::PinImage(rect)),
+            CaptureDoubleClickAction::Ocr => Some(CaptureOutcome::ExtractTextImage(rect)),
+            CaptureDoubleClickAction::Cancel => Some(CaptureOutcome::Cancelled),
+            CaptureDoubleClickAction::None => None,
+        }
+    }
+
+    /// 截图态中键动作：按配置映射为复制/保存/贴图/OCR/取消；默认无动作。
+    pub fn on_middle_click(&mut self, _pt: PhysicalPoint) -> Option<CaptureOutcome> {
+        match self.middle_click_action {
+            CaptureMiddleClickAction::None => None,
+            CaptureMiddleClickAction::Pin => self.confirm_pin(),
+            CaptureMiddleClickAction::Copy => self.confirm_copy(),
+            CaptureMiddleClickAction::Save => self.confirm_save(),
+            CaptureMiddleClickAction::Ocr => self.confirm_extract_text(),
+            CaptureMiddleClickAction::Cancel => Some(CaptureOutcome::Cancelled),
+        }
     }
 
     pub fn nudge(&mut self, dx: i32, dy: i32) {
@@ -2461,6 +2959,7 @@ impl CaptureSession {
         if self.pin_image_bounds.is_some() {
             return;
         }
+        self.close_presets_panel();
         self.clear_qr();
         self.selection = Some(self.desktop_bounds());
         self.drag = DragMode::Idle;
@@ -2588,6 +3087,97 @@ mod tests {
             }],
             PhysicalPoint::new(100, 100),
         )
+    }
+
+    #[test]
+    fn capture_action_keys_roundtrip_and_fallback_to_defaults() {
+        for action in [
+            CaptureDoubleClickAction::Copy,
+            CaptureDoubleClickAction::Save,
+            CaptureDoubleClickAction::Pin,
+            CaptureDoubleClickAction::Ocr,
+            CaptureDoubleClickAction::Cancel,
+            CaptureDoubleClickAction::None,
+        ] {
+            assert_eq!(CaptureDoubleClickAction::from_key(action.as_key()), action);
+        }
+        assert_eq!(
+            CaptureDoubleClickAction::from_key("unknown"),
+            CaptureDoubleClickAction::Copy
+        );
+        for action in [
+            CaptureMiddleClickAction::None,
+            CaptureMiddleClickAction::Pin,
+            CaptureMiddleClickAction::Copy,
+            CaptureMiddleClickAction::Save,
+            CaptureMiddleClickAction::Ocr,
+            CaptureMiddleClickAction::Cancel,
+        ] {
+            assert_eq!(CaptureMiddleClickAction::from_key(action.as_key()), action);
+        }
+        assert_eq!(
+            CaptureMiddleClickAction::from_key("unknown"),
+            CaptureMiddleClickAction::None
+        );
+    }
+
+    #[test]
+    fn double_click_and_middle_click_respect_configured_actions() {
+        let mut s = test_session();
+        let sel = PhysicalRect::new(300, 300, 200, 150);
+        s.selection = Some(sel);
+        let inside = PhysicalPoint::new(350, 350);
+        assert_eq!(
+            s.on_double_click(inside),
+            Some(CaptureOutcome::CopyImage(sel))
+        );
+
+        s.double_click_action = CaptureDoubleClickAction::Pin;
+        assert_eq!(
+            s.on_double_click(inside),
+            Some(CaptureOutcome::PinImage(sel))
+        );
+        s.double_click_action = CaptureDoubleClickAction::Save;
+        assert_eq!(
+            s.on_double_click(inside),
+            Some(CaptureOutcome::SaveImage(sel))
+        );
+        s.double_click_action = CaptureDoubleClickAction::Ocr;
+        assert_eq!(
+            s.on_double_click(inside),
+            Some(CaptureOutcome::ExtractTextImage(sel))
+        );
+        s.double_click_action = CaptureDoubleClickAction::Cancel;
+        assert_eq!(s.on_double_click(inside), Some(CaptureOutcome::Cancelled));
+        s.double_click_action = CaptureDoubleClickAction::None;
+        assert_eq!(s.on_double_click(inside), None);
+        // 点击选区外仍不触发双击动作。
+        assert_eq!(s.on_double_click(PhysicalPoint::new(10, 10)), None);
+
+        s.middle_click_action = CaptureMiddleClickAction::None;
+        assert_eq!(s.on_middle_click(inside), None);
+        s.middle_click_action = CaptureMiddleClickAction::Copy;
+        assert_eq!(
+            s.on_middle_click(inside),
+            Some(CaptureOutcome::CopyImage(sel))
+        );
+        s.middle_click_action = CaptureMiddleClickAction::Save;
+        assert_eq!(
+            s.on_middle_click(inside),
+            Some(CaptureOutcome::SaveImage(sel))
+        );
+        s.middle_click_action = CaptureMiddleClickAction::Pin;
+        assert_eq!(
+            s.on_middle_click(inside),
+            Some(CaptureOutcome::PinImage(sel))
+        );
+        s.middle_click_action = CaptureMiddleClickAction::Ocr;
+        assert_eq!(
+            s.on_middle_click(inside),
+            Some(CaptureOutcome::ExtractTextImage(sel))
+        );
+        s.middle_click_action = CaptureMiddleClickAction::Cancel;
+        assert_eq!(s.on_middle_click(inside), Some(CaptureOutcome::Cancelled));
     }
 
     fn test_session_on(bounds: PhysicalRect, dpi: u32) -> CaptureSession {
@@ -3393,6 +3983,141 @@ mod tests {
                 100, 120, 320, 240
             )))
         );
+    }
+
+    #[test]
+    fn aspect_ratio_constrains_creating_and_shift_locks_ratio() {
+        let mut s = test_session();
+        s.selection_aspect = AspectRatio::R16x9;
+
+        s.on_left_down(PhysicalPoint::new(100, 100));
+        s.on_mouse_move(PhysicalPoint::new(500, 300));
+        s.on_left_up(PhysicalPoint::new(500, 300));
+        assert_eq!(s.selection, Some(PhysicalRect::new(100, 100, 400, 225)));
+
+        // Free 下按住 Shift 等价 1:1。
+        let mut free = test_session();
+        free.shift_down = true;
+        free.on_left_down(PhysicalPoint::new(100, 100));
+        free.on_mouse_move(PhysicalPoint::new(300, 250));
+        free.on_left_up(PhysicalPoint::new(300, 250));
+        assert_eq!(free.selection, Some(PhysicalRect::new(100, 100, 200, 200)));
+
+        // 松开 Shift 且为 Free 时恢复自由框选。
+        free.shift_down = false;
+        free.on_left_down(PhysicalPoint::new(600, 600));
+        free.on_mouse_move(PhysicalPoint::new(700, 650));
+        free.on_left_up(PhysicalPoint::new(700, 650));
+        assert_eq!(free.selection, Some(PhysicalRect::new(600, 600, 100, 50)));
+    }
+
+    #[test]
+    fn aspect_ratio_resize_keeps_ratio_and_fixed_corners_for_all_handles() {
+        let origin = PhysicalRect::new(400, 300, 640, 360);
+        for handle in ResizeHandle::ALL {
+            let mut s = test_session();
+            s.selection = Some(origin);
+            s.selection_aspect = AspectRatio::R16x9;
+            let hp = handle.position_on(origin);
+            let target = match handle {
+                ResizeHandle::TopLeft => PhysicalPoint::new(hp.x - 60, hp.y - 40),
+                ResizeHandle::Top => PhysicalPoint::new(hp.x, hp.y - 60),
+                ResizeHandle::TopRight => PhysicalPoint::new(hp.x + 60, hp.y - 40),
+                ResizeHandle::Right => PhysicalPoint::new(hp.x + 60, hp.y),
+                ResizeHandle::BottomRight => PhysicalPoint::new(hp.x + 60, hp.y + 40),
+                ResizeHandle::Bottom => PhysicalPoint::new(hp.x, hp.y + 60),
+                ResizeHandle::BottomLeft => PhysicalPoint::new(hp.x - 60, hp.y + 40),
+                ResizeHandle::Left => PhysicalPoint::new(hp.x - 60, hp.y),
+            };
+            s.on_left_down(hp);
+            assert!(
+                matches!(s.drag, DragMode::Resizing { .. }),
+                "{handle:?} should start resizing"
+            );
+            s.on_mouse_move(target);
+            s.on_left_up(target);
+            let rect = s.selection.expect("selection after resize");
+            assert!(rect.width >= 1 && rect.height >= 1);
+            let actual = rect.width as f32 / rect.height as f32;
+            assert!(
+                (actual - 16.0 / 9.0).abs() < 0.03,
+                "{handle:?} produced ratio {actual}: {rect:?}"
+            );
+            let fixed_ok = match handle {
+                ResizeHandle::TopLeft => {
+                    rect.right() == origin.right() && rect.bottom() == origin.bottom()
+                }
+                ResizeHandle::Top => rect.x == origin.x && rect.bottom() == origin.bottom(),
+                ResizeHandle::TopRight => rect.x == origin.x && rect.bottom() == origin.bottom(),
+                ResizeHandle::Right => rect.x == origin.x && rect.y == origin.y,
+                ResizeHandle::BottomRight => rect.x == origin.x && rect.y == origin.y,
+                ResizeHandle::Bottom => rect.x == origin.x && rect.y == origin.y,
+                ResizeHandle::BottomLeft => rect.right() == origin.right() && rect.y == origin.y,
+                ResizeHandle::Left => rect.right() == origin.right() && rect.y == origin.y,
+            };
+            assert!(
+                fixed_ok,
+                "{handle:?} should keep opposite corner fixed, got {rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shift_during_free_resize_locks_square() {
+        let mut s = test_session();
+        let origin = PhysicalRect::new(100, 100, 400, 300);
+        s.selection = Some(origin);
+        s.shift_down = true;
+        let br = ResizeHandle::BottomRight.position_on(origin);
+        s.on_left_down(br);
+        s.on_mouse_move(PhysicalPoint::new(700, 600));
+        s.on_left_up(PhysicalPoint::new(700, 600));
+        assert_eq!(s.selection, Some(PhysicalRect::new(100, 100, 600, 600)));
+    }
+
+    #[test]
+    fn snap_candidate_is_adjusted_to_locked_ratio() {
+        let mut s = test_session();
+        s.selection_aspect = AspectRatio::Square;
+        s.on_mouse_move(PhysicalPoint::new(250, 300));
+        assert_eq!(s.hovered_snap, Some(PhysicalRect::new(200, 200, 180, 400)));
+        s.on_left_down(PhysicalPoint::new(250, 300));
+        s.on_left_up(PhysicalPoint::new(250, 300));
+        let rect = s.selection.expect("snapped selection");
+        assert_eq!(rect.width, rect.height);
+        assert_eq!(rect.x, 200);
+        assert_eq!(rect.y, 200);
+    }
+
+    #[test]
+    fn auto_ocr_mode_finishes_with_extract_text_and_hides_toolbar() {
+        let mut s = test_session();
+        s.auto_ocr_mode = true;
+        s.quick_copy_mode = true;
+
+        s.on_left_down(PhysicalPoint::new(100, 120));
+        s.on_mouse_move(PhysicalPoint::new(420, 360));
+        s.on_left_up(PhysicalPoint::new(420, 360));
+
+        assert!(s.toolbar_layout().is_none());
+        assert!(s.style_bar_layout().is_none());
+        assert_eq!(
+            s.finish_quick_copy_if_ready(),
+            Some(CaptureOutcome::ExtractTextImage(PhysicalRect::new(
+                100, 120, 320, 240
+            )))
+        );
+    }
+
+    #[test]
+    fn auto_ocr_mode_without_selection_returns_none() {
+        let mut s = test_session();
+        s.auto_ocr_mode = true;
+        s.quick_copy_mode = true;
+        s.on_left_down(PhysicalPoint::new(20, 20));
+        s.on_left_up(PhysicalPoint::new(20, 20));
+        assert_eq!(s.selection, None);
+        assert_eq!(s.finish_quick_copy_if_ready(), None);
     }
 
     #[test]
@@ -4407,5 +5132,235 @@ mod tests {
         let (_, snapped_end, _) = s.canvas.active_arrow().expect("snapped arrow");
         assert_eq!(snapped_end.y, 520);
         assert!(snapped_end.x > 330);
+    }
+
+    #[test]
+    fn esc_exit_guard_requires_second_press_within_window() {
+        let t0 = Instant::now();
+        let mut guard = EscExitGuard::new();
+        assert!(!guard.should_exit(t0, true));
+        assert!(guard.should_exit(t0 + Duration::from_millis(1500), true));
+        // 退出后重置：下一次仍需两次确认。
+        assert!(!guard.should_exit(t0 + Duration::from_millis(2000), true));
+        assert!(guard.should_exit(t0 + Duration::from_millis(3500), true));
+
+        // 超过 2 秒后重新按 Esc 不应直接退出，而是重新开始计时。
+        let mut guard = EscExitGuard::new();
+        assert!(!guard.should_exit(t0, true));
+        assert!(!guard.should_exit(t0 + Duration::from_millis(2001), true));
+        assert!(guard.should_exit(t0 + Duration::from_millis(3500), true));
+
+        // 配置关闭或无内容时直接放行，且不残留确认状态。
+        let mut guard = EscExitGuard::new();
+        assert!(guard.should_exit(t0, false));
+        assert!(guard.should_exit(t0 + Duration::from_secs(5), false));
+        assert!(!guard.should_exit(t0 + Duration::from_secs(6), true));
+        guard.reset();
+        assert!(!guard.should_exit(t0 + Duration::from_secs(7), true));
+    }
+
+    #[test]
+    fn opacity_shortcut_adjusts_last_annotation() {
+        assert_eq!(opacity_shortcut_delta(0xDB), Some(-10));
+        assert_eq!(opacity_shortcut_delta(0xDD), Some(10));
+        assert_eq!(opacity_shortcut_delta(b'[' as u16), None);
+        assert_eq!(opacity_shortcut_delta(b']' as u16), None);
+
+        let mut s = test_session();
+        s.selection = Some(PhysicalRect::new(100, 100, 700, 500));
+        s.canvas.toggle_tool(ToolKind::Shape);
+        s.on_left_down(PhysicalPoint::new(200, 200));
+        s.on_mouse_move(PhysicalPoint::new(400, 360));
+        s.on_left_up(PhysicalPoint::new(400, 360));
+        let before = s.canvas.render_fingerprint();
+        assert!(s.canvas.adjust_opacity(-10));
+        let lowered = s.canvas.render_fingerprint();
+        assert_ne!(lowered, before, "降低不透明度后画布指纹应变化");
+        assert!(s.canvas.adjust_opacity(10));
+        assert_eq!(
+            s.canvas.render_fingerprint(),
+            before,
+            "复原不透明度后应回到原状态"
+        );
+    }
+
+    #[test]
+    fn pixel_snap_regions_back_up_uia_and_stay_ignored_before_attach() {
+        let mut s = test_session();
+        let pixel_far = PhysicalRect::new(120, 100, 120, 60);
+        // 尚未注册像素区域时不吸附到该区域。
+        s.on_mouse_move(PhysicalPoint::new(150, 130));
+        assert_eq!(s.hovered_snap, None);
+
+        // 注册后在无 UIA 窗口覆盖处可吸附到像素区域。
+        s.attach_pixel_snap_regions(vec![pixel_far, PhysicalRect::new(220, 220, 60, 60)]);
+        s.on_mouse_move(PhysicalPoint::new(150, 130));
+        assert_eq!(s.hovered_snap, Some(pixel_far));
+
+        // 同时落在 UIA 元素与更小的像素区域内时，UIA 元素仍优先。
+        s.on_mouse_move(PhysicalPoint::new(250, 300));
+        assert_eq!(s.hovered_snap, Some(PhysicalRect::new(200, 200, 180, 400)));
+
+        // 未注册（如关闭 smart_pixel_snap 时走同一路径）的新会话不会吸附像素区域。
+        let mut plain = test_session_on(PhysicalRect::new(0, 0, 800, 600), 96);
+        plain.on_mouse_move(PhysicalPoint::new(150, 130));
+        assert_eq!(plain.hovered_snap, None);
+        assert!(plain.pixel_snap_regions.is_empty());
+        plain.attach_pixel_snap_regions(vec![pixel_far]);
+        plain.on_mouse_move(PhysicalPoint::new(150, 130));
+        assert_eq!(plain.hovered_snap, Some(pixel_far));
+    }
+
+    #[test]
+    fn selection_presets_upsert_limit_panel_naming_and_apply() {
+        let mut presets = Vec::new();
+        assert!(
+            upsert_selection_preset(&mut presets, "  ", PhysicalRect::new(0, 0, 10, 10)).is_err()
+        );
+        let saved = upsert_selection_preset(
+            &mut presets,
+            "  标题  ",
+            PhysicalRect::new(10, 20, 300, 200),
+        )
+        .expect("save preset");
+        assert_eq!(saved.name, "标题");
+        assert_eq!(presets.len(), 1);
+        // 同名覆盖矩形。
+        upsert_selection_preset(&mut presets, "标题", PhysicalRect::new(30, 40, 100, 80))
+            .expect("overwrite preset");
+        assert_eq!(presets.len(), 1);
+        assert_eq!(presets[0].rect, PhysicalRect::new(30, 40, 100, 80));
+        for i in 0..(MAX_SELECTION_PRESETS - 1) {
+            upsert_selection_preset(
+                &mut presets,
+                &format!("P{i}"),
+                PhysicalRect::new(0, 0, 100, 100),
+            )
+            .expect("fill preset");
+        }
+        assert_eq!(presets.len(), MAX_SELECTION_PRESETS);
+        assert!(
+            upsert_selection_preset(&mut presets, "第13个", PhysicalRect::new(0, 0, 100, 100))
+                .is_err()
+        );
+        assert!(!remove_selection_preset(&mut presets, 99));
+        assert!(remove_selection_preset(&mut presets, 0));
+
+        let mut s = test_session();
+        s.selection = Some(PhysicalRect::new(100, 100, 300, 200));
+        s.selection_presets = vec![SelectionPreset {
+            name: "区域A".into(),
+            rect: PhysicalRect::new(50, 60, 400, 300),
+        }];
+        let btn = s.presets_button_rect().expect("presets button");
+        assert!(s.hit_presets_button(center_of(btn)));
+        assert!(s.open_presets_panel());
+        let layout = s.presets_panel_layout().expect("presets panel layout");
+        assert!(layout.rect.x >= 0 && layout.rect.right() <= 1920);
+        assert!(layout.rect.y >= 0 && layout.rect.bottom() <= 1080);
+        let save = layout.save_rect.expect("save row");
+        assert_eq!(
+            s.hit_presets_panel(center_of(save)),
+            Some(PresetsHit::SaveCurrent)
+        );
+
+        assert!(s.begin_preset_naming());
+        assert_eq!(s.presets_naming.as_deref(), Some("预设 2"));
+        assert!(s.presets_name_push_char('X'));
+        assert!(s.presets_name_backspace());
+        assert_eq!(s.presets_naming.as_deref(), Some("预设 2"));
+        s.save_preset_from_naming().expect("save named preset");
+        assert_eq!(s.selection_presets.len(), 2);
+        assert_eq!(
+            s.selection_presets[1].rect,
+            PhysicalRect::new(100, 100, 300, 200)
+        );
+        assert!(s.presets_naming.is_none());
+
+        let layout = s.presets_panel_layout().unwrap();
+        assert_eq!(layout.rows.len(), 2);
+        let row0 = &layout.rows[0];
+        assert_eq!(
+            s.hit_presets_panel(center_of(row0.apply_rect)),
+            Some(PresetsHit::Apply(0))
+        );
+        assert_eq!(
+            s.hit_presets_panel(center_of(row0.delete_rect)),
+            Some(PresetsHit::Delete(0))
+        );
+        assert_eq!(
+            s.apply_selection_preset(0),
+            Some(PhysicalRect::new(50, 60, 400, 300))
+        );
+        assert_eq!(s.selection, Some(PhysicalRect::new(50, 60, 400, 300)));
+        assert!(!s.presets_panel_open);
+
+        // 完全在屏幕外的预设不可用且不改变当前选区。
+        s.selection_presets.push(SelectionPreset {
+            name: "屏外".into(),
+            rect: PhysicalRect::new(5000, 5000, 100, 100),
+        });
+        assert_eq!(s.apply_selection_preset(2), None);
+        assert_eq!(s.selection, Some(PhysicalRect::new(50, 60, 400, 300)));
+        assert!(s.delete_selection_preset(1));
+        assert_eq!(s.selection_presets.len(), 2);
+    }
+
+    #[test]
+    fn eraser_restore_bg_toggle_and_mosaic_popup_lists_six_effects() {
+        let mut s = test_session();
+        s.selection = Some(PhysicalRect::new(100, 100, 800, 600));
+        let _ = s.trigger_toolbar(ToolbarAction::Tool(ToolKind::Eraser));
+        let bar = s.style_bar_layout().expect("eraser style bar");
+        let toggle = bar
+            .items
+            .iter()
+            .find(|it| it.widget == StyleWidget::EraserRestoreBg)
+            .expect("eraser restore background toggle");
+        let toggle_pt = center_of(toggle.rect);
+        assert!(!s.canvas.eraser_restore_bg);
+        s.trigger_style_action(StyleAction::Widget(StyleWidget::EraserRestoreBg), toggle_pt);
+        assert!(s.canvas.eraser_restore_bg);
+        s.trigger_style_action(StyleAction::Widget(StyleWidget::EraserRestoreBg), toggle_pt);
+        assert!(!s.canvas.eraser_restore_bg);
+
+        let _ = s.trigger_toolbar(ToolbarAction::Tool(ToolKind::Mosaic));
+        let bar = s.style_bar_layout().expect("mosaic style bar");
+        let pill = bar
+            .items
+            .iter()
+            .find(|it| it.widget == StyleWidget::MosaicEffectPill)
+            .expect("mosaic effect pill");
+        s.trigger_style_action(
+            StyleAction::Widget(StyleWidget::MosaicEffectPill),
+            center_of(pill.rect),
+        );
+        assert_eq!(s.style_popover, StylePopover::MosaicEffect);
+        let selected_pt = match s.popup_layout().expect("mosaic popup layout") {
+            PopupLayout::MosaicEffects { rect, items } => {
+                assert_eq!(items.len(), MosaicEffect::ALL.len());
+                let effects: Vec<MosaicEffect> = items.iter().map(|(e, _)| *e).collect();
+                assert_eq!(effects, MosaicEffect::ALL.to_vec());
+                assert!(rect.x >= 0 && rect.right() <= 1920);
+                assert!(rect.y >= 0 && rect.bottom() <= 1080);
+                let target = items
+                    .iter()
+                    .find(|(e, _)| *e == MosaicEffect::Brightness)
+                    .expect("brightness effect item");
+                let tp = center_of(target.1);
+                assert_eq!(
+                    s.hit_style_bar(tp),
+                    Some(StyleAction::SelectMosaicEffect(MosaicEffect::Brightness))
+                );
+                tp
+            }
+            _ => panic!("expected mosaic effects popup"),
+        };
+        s.trigger_style_action(
+            StyleAction::SelectMosaicEffect(MosaicEffect::Brightness),
+            selected_pt,
+        );
+        assert_eq!(s.canvas.mosaic_effect, MosaicEffect::Brightness);
+        assert_eq!(s.style_popover, StylePopover::None);
     }
 }

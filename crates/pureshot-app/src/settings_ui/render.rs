@@ -287,6 +287,7 @@ pub(super) fn render_settings(st: &mut SettingsState, hdc: HDC) {
             show_ai_api_key: st.show_ai_api_key,
             ai_testing: st.ai_testing,
             ai_test_status: st.ai_test_status.as_ref(),
+            ai_profile_name_input: &st.ai_profile_name_input,
             show_translate_api_key: st.show_translate_api_key,
             translate_testing: st.translate_testing,
             translate_test_status: st.translate_test_status.as_ref(),

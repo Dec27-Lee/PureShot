@@ -1,6 +1,6 @@
 //! 轻量级非阻塞桌面完成提示浮窗（Toast）。
 //!
-//! 替代阻塞式系统 `MessageBoxW`，在主屏右下角弹出与 PureShot 统一风格的白底圆角通知卡片：
+//! 替代阻塞式系统 `MessageBoxW`，在触发操作所在屏幕的工作区中央弹出与 PureShot 统一风格的白底圆角通知卡片：
 //! - 支持自动定时消失（4.5 秒）、鼠标悬停暂停倒计时以及右上角显式关闭按钮；
 //! - 关联保存路径或动作时，左键单击卡片触发对应操作，点击关闭按钮、右键或超时即可关闭。
 
@@ -14,17 +14,17 @@ use pureshot_core::PhysicalRect;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, HDC, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow,
+    HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowRect,
-    KillTimer, PostMessageW, RegisterClassW, SetTimer, ShowWindow, SystemParametersInfoW,
-    CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
-    SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_DESTROY, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, KillTimer,
+    PostMessageW, RegisterClassW, SetTimer, ShowWindow, SystemParametersInfoW, CS_HREDRAW,
+    CS_VREDRAW, HTTRANSPARENT, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_SHOWNOACTIVATE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::floating_ui::{
@@ -171,7 +171,7 @@ pub fn close_toast() -> bool {
     }
 }
 
-/// 在主屏右下角弹出非阻塞通知卡片；若提供 `reveal_path`，点击卡片可在资源管理器中选中文件。
+/// 在触发操作所在屏幕的工作区中央弹出非阻塞通知卡片；若提供 `reveal_path`，点击卡片可在资源管理器中选中文件。
 pub fn show_toast(title: String, subtitle: String, reveal_path: Option<PathBuf>) {
     let action = match reveal_path {
         Some(p) => ToastAction::RevealFile(p),
@@ -180,7 +180,7 @@ pub fn show_toast(title: String, subtitle: String, reveal_path: Option<PathBuf>)
     show_toast_with_action(title, subtitle, action, DISMISS_MS, ToastTone::Success);
 }
 
-/// 在主屏右下角弹出可点击触发主控制器消息的提示卡片（例如发现新版本，点击直达设置更新页）。
+/// 在触发操作所在屏幕中央弹出可点击触发主控制器消息的提示卡片（例如发现新版本，点击直达设置更新页）。
 pub fn show_action_toast(title: String, subtitle: String, target_hwnd: HWND, msg: u32) {
     show_toast_with_action(
         title,
@@ -201,25 +201,16 @@ pub fn show_message(text: String, tone: ToastTone) {
 
 /// 同 [`show_message`]，可指定停留时长。
 pub fn show_message_ms(text: String, tone: ToastTone, ms: u32) {
-    show_toast_positioned(
-        text,
-        String::new(),
-        ToastAction::None,
-        ms,
-        false,
-        None,
-        tone,
-    );
+    show_toast_positioned(text, String::new(), ToastAction::None, ms, None, tone);
 }
 
-/// 在指定窗口内部（底部居中）弹出通知卡片，用于设置窗口内的操作反馈。
+/// 以指定窗口所在屏幕为落点，在屏幕工作区中央弹出通知卡片，用于窗口内的操作反馈。
 pub fn show_message_for_window(owner: HWND, text: String, tone: ToastTone) {
     show_toast_positioned(
         text,
         String::new(),
         ToastAction::None,
         3500,
-        false,
         Some(owner),
         tone,
     );
@@ -232,7 +223,7 @@ fn show_toast_with_action(
     dismiss_ms: u32,
     tone: ToastTone,
 ) {
-    show_toast_positioned(title, subtitle, action, dismiss_ms, false, None, tone);
+    show_toast_positioned(title, subtitle, action, dismiss_ms, None, tone);
 }
 
 fn show_toast_positioned(
@@ -240,7 +231,6 @@ fn show_toast_positioned(
     subtitle: String,
     action: ToastAction,
     dismiss_ms: u32,
-    centered: bool,
     anchor: Option<HWND>,
     tone: ToastTone,
 ) {
@@ -262,42 +252,10 @@ fn show_toast_positioned(
         }
     });
 
-    let scale = anchor
-        .map(window_scale_factor)
-        .unwrap_or_else(|| window_scale_factor(HWND::default()));
-    let work = anchor
-        .map(work_area_for_window)
-        .unwrap_or_else(primary_work_area);
+    let (work, scale) = toast_target_area(anchor);
     let (width, height) = toast_size(scale, &title, &subtitle);
     let dark = toast_dark_mode();
-    let margin = (18.0 * scale).round() as i32;
-    let (x, y) = if let Some(owner) = anchor {
-        let mut rc = RECT::default();
-        if unsafe { GetWindowRect(owner, &mut rc) }.is_ok() {
-            let x = rc.left + ((rc.right - rc.left) - width) / 2;
-            // 通知贴在窗口顶部栏（52dp）下方，与设置中心的顶部栏互不遮挡。
-            let y = rc.top + (60.0 * scale).round() as i32;
-            (
-                x.clamp(
-                    work.left + margin,
-                    (work.right - width - margin).max(work.left + margin),
-                ),
-                y.clamp(
-                    work.top + margin,
-                    (work.bottom - height - margin).max(work.top + margin),
-                ),
-            )
-        } else {
-            (work.right - width - margin, work.bottom - height - margin)
-        }
-    } else if centered {
-        (
-            work.left + ((work.right - work.left) - width) / 2,
-            work.top + ((work.bottom - work.top) - height) / 2,
-        )
-    } else {
-        (work.right - width - margin, work.bottom - height - margin)
-    };
+    let (x, y) = centered_toast_pos(work, width, height);
 
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(
@@ -390,6 +348,38 @@ fn primary_work_area() -> RECT {
             bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) },
         }
     }
+}
+
+/// 通知卡片落点：优先操作窗口所在显示器，其次鼠标所在显示器，最后主屏；一律取该屏工作区。
+fn toast_target_area(anchor: Option<HWND>) -> (RECT, f32) {
+    if let Some(owner) = anchor {
+        return (work_area_for_window(owner), window_scale_factor(owner));
+    }
+    let mut cursor = POINT::default();
+    if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+        let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool()
+            && info.rcWork.right > info.rcWork.left
+            && info.rcWork.bottom > info.rcWork.top
+        {
+            let scale = cursor_monitor()
+                .map(|(_, scale)| scale)
+                .unwrap_or_else(|| window_scale_factor(HWND::default()));
+            return (info.rcWork, scale);
+        }
+    }
+    (primary_work_area(), window_scale_factor(HWND::default()))
+}
+
+/// 工作区正中位置；卡片大于工作区时贴左上角，避免出现负坐标。
+fn centered_toast_pos(work: RECT, width: i32, height: i32) -> (i32, i32) {
+    let x = work.left + ((work.right - work.left) - width) / 2;
+    let y = work.top + ((work.bottom - work.top) - height) / 2;
+    (x.max(work.left), y.max(work.top))
 }
 
 fn reveal_in_explorer(path: &Path) {
@@ -778,30 +768,35 @@ pub fn hide_capture_feedback() -> bool {
 }
 
 fn capture_feedback_area() -> (RECT, f32) {
-    let mut cursor = POINT::default();
-    if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
-        if let Ok(monitors) = pureshot_platform::enumerate_monitors() {
-            if let Some(monitor) = monitors.iter().find(|monitor| {
-                let rect = monitor.bounds;
-                cursor.x >= rect.x
-                    && cursor.x < rect.x + rect.width as i32
-                    && cursor.y >= rect.y
-                    && cursor.y < rect.y + rect.height as i32
-            }) {
-                let rect = monitor.bounds;
-                return (
-                    RECT {
-                        left: rect.x,
-                        top: rect.y,
-                        right: rect.x + rect.width as i32,
-                        bottom: rect.y + rect.height as i32,
-                    },
-                    monitor.dpi as f32 / 96.0,
-                );
-            }
-        }
+    if let Some((bounds, scale)) = cursor_monitor() {
+        return (
+            RECT {
+                left: bounds.x,
+                top: bounds.y,
+                right: bounds.x + bounds.width as i32,
+                bottom: bounds.y + bounds.height as i32,
+            },
+            scale,
+        );
     }
     (primary_work_area(), window_scale_factor(HWND::default()))
+}
+
+/// 鼠标所在显示器：返回其边界与 DPI 缩放，供通知落点与截图反馈浮层共用。
+fn cursor_monitor() -> Option<(PhysicalRect, f32)> {
+    let mut cursor = POINT::default();
+    unsafe { GetCursorPos(&mut cursor) }.ok()?;
+    pureshot_platform::enumerate_monitors()
+        .ok()?
+        .iter()
+        .find(|monitor| {
+            let rect = monitor.bounds;
+            cursor.x >= rect.x
+                && cursor.x < rect.x + rect.width as i32
+                && cursor.y >= rect.y
+                && cursor.y < rect.y + rect.height as i32
+        })
+        .map(|monitor| (monitor.bounds, monitor.dpi as f32 / 96.0))
 }
 
 /// 立即关闭截图倒计时提示。
@@ -960,6 +955,33 @@ mod tests {
                 assert!(rc.x > (46.0 * scale) as i32);
             }
         }
+    }
+
+    #[test]
+    fn centered_toast_pos_centers_and_clamps_oversized_card() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(centered_toast_pos(work, 220, 44), (850, 498));
+        // 副屏负坐标同样居中，而不是回到主屏。
+        let left_monitor = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        assert_eq!(centered_toast_pos(left_monitor, 220, 44), (-1070, 498));
+        // 卡片大于工作区时贴左上角，不产生负偏移。
+        let small = RECT {
+            left: 0,
+            top: 0,
+            right: 200,
+            bottom: 40,
+        };
+        assert_eq!(centered_toast_pos(small, 420, 56), (0, 0));
     }
 
     #[test]

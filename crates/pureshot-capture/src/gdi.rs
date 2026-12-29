@@ -14,10 +14,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::error::CaptureError;
 
-struct ScreenDc(HDC);
+pub(crate) struct ScreenDc(pub(crate) HDC);
 
 impl ScreenDc {
-    fn acquire() -> Result<Self, CaptureError> {
+    pub(crate) fn acquire() -> Result<Self, CaptureError> {
         let dc = unsafe { GetDC(HWND::default()) };
         if dc.is_invalid() {
             return Err(CaptureError::Win32(windows::core::Error::from_win32()));
@@ -34,7 +34,7 @@ impl Drop for ScreenDc {
     }
 }
 
-struct MemoryDc(HDC);
+pub(crate) struct MemoryDc(pub(crate) HDC);
 
 impl Drop for MemoryDc {
     fn drop(&mut self) {
@@ -44,7 +44,7 @@ impl Drop for MemoryDc {
     }
 }
 
-struct OwnedBitmap(HBITMAP);
+pub(crate) struct OwnedBitmap(pub(crate) HBITMAP);
 
 impl Drop for OwnedBitmap {
     fn drop(&mut self) {

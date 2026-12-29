@@ -1,10 +1,13 @@
 use std::cell::RefCell;
 use std::mem::size_of;
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, Instant};
 
+use pureshot_capture::capture_desktop_with_cursor;
 use pureshot_core::{
     is_safe_http_url, CapturedFrame, MonitorInfo, PhysicalPoint, PhysicalRect, QrDetection,
     SnapRegion,
@@ -13,6 +16,7 @@ use pureshot_platform::{
     collect_window_elements, read_clipboard_content, write_text_to_clipboard, ClipboardContent,
     SnapWindow,
 };
+use pureshot_ui::selection_aspect::AspectRatio;
 use tracing::warn;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -27,29 +31,31 @@ use windows::Win32::UI::Input::Ime::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey,
-    HOT_KEY_MODIFIERS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_HOME,
-    VK_LEFT, VK_NEXT, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_PRIOR, VK_RETURN, VK_RIGHT,
-    VK_SHIFT, VK_TAB, VK_UP,
+    HOT_KEY_MODIFIERS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5,
+    VK_F6, VK_HOME, VK_LEFT, VK_NEXT, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, LoadCursorW,
-    PostMessageW, RegisterClassW, SetCursor, SetCursorPos, SetForegroundWindow, SetWindowLongPtrW,
-    ShowWindow, CS_DBLCLKS, GWLP_USERDATA, HCURSOR, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM,
-    IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_HIDE, SW_SHOW, WM_CHAR,
-    WM_ERASEBKGND, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, KillTimer,
+    LoadCursorW, PostMessageW, RegisterClassW, SetCursor, SetCursorPos, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, ShowWindow, CS_DBLCLKS, GWLP_USERDATA, HCURSOR, IDC_ARROW,
+    IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+    IDC_SIZEWE, SW_HIDE, SW_SHOW, WM_CHAR, WM_ERASEBKGND, WM_HOTKEY, WM_IME_STARTCOMPOSITION,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
+    WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::canvas::ToolKind;
+use crate::canvas::{Annotation, ToolKind};
 use crate::color_picker::PickerHit;
-use crate::config::AnnotationPrefs;
+use crate::config::{AnnotationPrefs, AppConfig, SelectionPreset};
 
 use crate::render::{render_monitor_incremental, MonitorCache, MonitorRenderState};
 use crate::session::{
-    ArrowHit, CaptureOutcome, CaptureSession, DragMode, HitTarget, PolylineHit, ResizeHandle,
-    ShapeHit, SizeEditorClickResult, StyleAction, StylePopover, StyleWidget, ToolbarAction,
-    ToolbarMenu,
+    opacity_shortcut_delta, ArrowHit, CaptureDoubleClickAction, CaptureMiddleClickAction,
+    CaptureOutcome, CaptureSession, DragMode, EscExitGuard, HitTarget, PolylineHit, PresetsHit,
+    ResizeHandle, ShapeHit, SizeEditorClickResult, StyleAction, StylePopover, StyleWidget,
+    ToolbarAction, ToolbarMenu,
 };
 use crate::size_editor::SizeEditorHit;
 use crate::text::FontSet;
@@ -58,7 +64,11 @@ pub const WM_CAPTURE_DONE: u32 = WM_USER + 201;
 const WM_SNAP_READY: u32 = WM_USER + 202;
 const WM_QR_READY: u32 = WM_USER + 207;
 const WM_AUTO_MASK_READY: u32 = WM_USER + 208;
+const WM_RECAPTURE_READY: u32 = WM_USER + 209;
+const WM_PIXEL_SNAP_READY: u32 = WM_USER + 210;
 const HOTKEY_ESC_OVERLAY: i32 = 0x5100;
+const TIMER_OVERLAY_HINT: usize = 0x5201;
+const RECAPTURE_HIDE_DELAY_MS: u64 = 120;
 
 const OVERLAY_CLASS: PCWSTR = w!("PureShot.OverlayWindow");
 static REGISTER_CLASS: Once = Once::new();
@@ -142,6 +152,15 @@ struct SharedState {
     qr_epoch: u64,
     pending_qr: PendingQrResult,
     pending_auto_mask: PendingAutoMask,
+    confirm_exit: bool,
+    esc_exit_guard: EscExitGuard,
+    presets_path: PathBuf,
+    capture_cursor: bool,
+    recapturing: bool,
+    /// 快照代次：重新捕获成功后递增，各窗口据此重建压暗底图缓存并强制全量重绘。
+    snapshot_epoch: u64,
+    pending_recapture: Arc<Mutex<Option<Result<CapturedFrame, String>>>>,
+    pending_pixel_snap: Arc<Mutex<Option<Vec<PhysicalRect>>>>,
 }
 
 pub struct PinViewport {
@@ -213,6 +232,59 @@ impl SharedState {
                 self.self_invalidated[i] = true;
             }
         }
+    }
+
+    /// 在蒙层顶部显示短暂提示，并设置定时器在 `ms` 毫秒后自动清除。
+    fn show_hint(&mut self, text: impl Into<String>, ms: u32) {
+        self.session.set_overlay_hint(text);
+        if let Some(&hwnd) = self.windows.first() {
+            unsafe {
+                let _ = SetTimer(hwnd, TIMER_OVERLAY_HINT, ms, None);
+            }
+        }
+        self.invalidate_all();
+    }
+
+    /// F5 重新捕获底图：隐藏全部蒙层窗口，等待合成器移除后再后台抓屏，
+    /// 完成后经 `WM_RECAPTURE_READY` 回主线程替换快照、重建缓存并恢复显示。
+    fn schedule_recapture(&mut self) {
+        if self.recapturing || self.pin_viewport.is_some() || self.windows.is_empty() {
+            return;
+        }
+        self.recapturing = true;
+        self.show_hint("正在重新捕获屏幕…", 1500);
+        for &hwnd in &self.windows {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        let monitors = self.session.monitors.clone();
+        let draw_cursor = self.capture_cursor;
+        let pending = Arc::clone(&self.pending_recapture);
+        let cancel = Arc::clone(&self.snap_cancel);
+        let notify_raw = self.windows[0].0 as isize;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(RECAPTURE_HIDE_DELAY_MS));
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let result =
+                capture_desktop_with_cursor(&monitors, draw_cursor).map_err(|err| err.to_string());
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Ok(mut guard) = pending.lock() {
+                *guard = Some(result);
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(notify_raw as *mut _),
+                    WM_RECAPTURE_READY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
     }
 
     fn pin_view_offset(&self) -> PhysicalPoint {
@@ -410,6 +482,7 @@ struct WindowCtx {
     render_state: MonitorRenderState,
     last_monitor_bounds: PhysicalRect,
     last_rendered_epoch: u64,
+    last_snapshot_epoch: u64,
     presented_once: bool,
 }
 
@@ -438,6 +511,17 @@ impl OverlayInner {
     }
 }
 
+/// 截图蒙层结束后的完整结果；`frame` 为按选区裁剪并合成标注后的成品帧，
+/// `raw_snapshot`/`annotations`/`next_step` 为合成前的原始快照与本次标注会话。
+pub struct OverlayResult {
+    pub frame: CapturedFrame,
+    pub outcome: Option<CaptureOutcome>,
+    pub prefs: AnnotationPrefs,
+    pub raw_snapshot: CapturedFrame,
+    pub annotations: Vec<Annotation>,
+    pub next_step: u32,
+}
+
 /// 截图蒙层启动偏好与初始状态配置。
 pub struct OverlayOptions {
     pub show_shortcut_guide: bool,
@@ -451,6 +535,14 @@ pub struct OverlayOptions {
     pub translate_target_lang: String,
     /// 选区完成后直接打开翻译窗口（全局翻译快捷键使用）。
     pub auto_translate: bool,
+    /// 选区宽高比（设置页配置；Shift 临时锁定当前比例）。
+    pub selection_aspect: AspectRatio,
+    /// 选区完成后直接进行 OCR（OCR 热键使用；与 quick_copy_mode 一起隐藏工具栏）。
+    pub auto_ocr_mode: bool,
+    /// 截图态双击动作。
+    pub double_click_action: CaptureDoubleClickAction,
+    /// 截图态中键动作。
+    pub middle_click_action: CaptureMiddleClickAction,
 }
 
 fn split_snap_windows(windows: Vec<SnapWindow>) -> (Vec<(isize, PhysicalRect)>, Vec<SnapRegion>) {
@@ -491,6 +583,7 @@ impl ActiveOverlay {
         let (uia_targets, regions) = split_snap_windows(snap_windows);
         let snap_cancel = Arc::new(AtomicBool::new(false));
         let pending_elements = Arc::new(Mutex::new(None));
+        let config = AppConfig::load();
 
         let mut session = CaptureSession::new(
             snapshot,
@@ -504,8 +597,13 @@ impl ActiveOverlay {
             options.last_selection,
         );
         session.quick_copy_mode = options.quick_copy_mode;
+        session.auto_ocr_mode = options.auto_ocr_mode;
+        session.selection_aspect = options.selection_aspect;
+        session.double_click_action = options.double_click_action;
+        session.middle_click_action = options.middle_click_action;
         session.translate_target_lang = options.translate_target_lang;
         session.apply_annotation_prefs(&options.annotation_prefs);
+        session.selection_presets = config.selection_presets.clone();
         if let Some(sel) = options.initial_selection {
             session.selection = Some(sel);
             session.hovered_snap = None;
@@ -516,6 +614,7 @@ impl ActiveOverlay {
             viewport.copy_visible_pixels(&mut session.snapshot, viewport.screen_rect);
         }
 
+        let pending_pixel_snap = Arc::new(Mutex::new(None));
         let shared = Rc::new(RefCell::new(SharedState {
             controller,
             session,
@@ -531,7 +630,16 @@ impl ActiveOverlay {
             qr_epoch: 0,
             pending_qr: Arc::new(Mutex::new(None)),
             pending_auto_mask: Arc::new(Mutex::new(None)),
+            confirm_exit: config.confirm_exit_shortcut,
+            esc_exit_guard: EscExitGuard::new(),
+            presets_path: AppConfig::config_path(),
+            capture_cursor: config.capture_cursor,
+            recapturing: false,
+            snapshot_epoch: 0,
+            pending_recapture: Arc::new(Mutex::new(None)),
+            pending_pixel_snap: Arc::clone(&pending_pixel_snap),
         }));
+        let smart_pixel_snap = config.smart_pixel_snap;
 
         let mut ctx_vec = Vec::with_capacity(monitors.len());
         for (idx, monitor) in monitors.iter().enumerate() {
@@ -557,6 +665,7 @@ impl ActiveOverlay {
                 render_state,
                 last_monitor_bounds: b,
                 last_rendered_epoch: 0,
+                last_snapshot_epoch: 0,
                 presented_once: false,
             });
         }
@@ -615,9 +724,10 @@ impl ActiveOverlay {
             // 后台异步扫描可见窗口的 UIA 控件树，完成后通知主线程刷新最小单元吸附。
             let notify_raw = focus_hwnd.0 as isize;
             if !uia_targets.is_empty() {
+                let cancel = Arc::clone(&snap_cancel);
                 std::thread::spawn(move || {
-                    let elements = collect_window_elements(&uia_targets, &snap_cancel);
-                    if snap_cancel.load(Ordering::Relaxed) {
+                    let elements = collect_window_elements(&uia_targets, &cancel);
+                    if cancel.load(Ordering::Relaxed) {
                         return;
                     }
                     if let Ok(mut guard) = pending_elements.lock() {
@@ -627,6 +737,30 @@ impl ActiveOverlay {
                         let _ = PostMessageW(
                             HWND(notify_raw as *mut _),
                             WM_SNAP_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                });
+            }
+
+            // 智能像素吸附兜底：开启后后台检测文本行/图标级视觉区域，不阻塞蒙层启动与交互。
+            if smart_pixel_snap && shared.borrow().pin_viewport.is_none() {
+                let frame = shared.borrow().session.snapshot.clone();
+                let pending = Arc::clone(&pending_pixel_snap);
+                let cancel = Arc::clone(&snap_cancel);
+                std::thread::spawn(move || {
+                    let regions = pureshot_ui::visual_regions::detect_frame_regions(&frame);
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Ok(mut guard) = pending.lock() {
+                        *guard = Some(regions);
+                    }
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(notify_raw as *mut _),
+                            WM_PIXEL_SNAP_READY,
                             WPARAM(0),
                             LPARAM(0),
                         );
@@ -658,7 +792,8 @@ impl ActiveOverlay {
         }
     }
 
-    pub fn take_result(mut self) -> (CapturedFrame, Option<CaptureOutcome>, AnnotationPrefs) {
+    /// 结束蒙层并返回完整结果：成品帧、原始快照与本次标注会话（历史可编辑会话使用）。
+    pub fn take_result(mut self) -> OverlayResult {
         let mut inner = self.inner.take().expect("active overlay already consumed");
         inner.destroy_windows();
         drop(inner.ctxs);
@@ -666,6 +801,10 @@ impl ActiveOverlay {
             .unwrap_or_else(|_| unreachable!("all overlay windows are destroyed"))
             .into_inner();
         let prefs = state.session.export_annotation_prefs();
+        let raw_snapshot = state
+            .pin_viewport
+            .as_ref()
+            .map_or_else(|| state.session.snapshot.clone(), |view| view.frame.clone());
         let mut snapshot = state
             .pin_viewport
             .map_or(state.session.snapshot, |view| view.frame);
@@ -674,7 +813,16 @@ impl ActiveOverlay {
             &mut state.session.canvas,
             &mut state.outcome,
         );
-        (snapshot, state.outcome, prefs)
+        let annotations = state.session.canvas.items.clone();
+        let next_step = state.session.canvas.next_step;
+        OverlayResult {
+            frame: snapshot,
+            outcome: state.outcome,
+            prefs,
+            raw_snapshot,
+            annotations,
+            next_step,
+        }
     }
 }
 
@@ -748,6 +896,63 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_PIXEL_SNAP_READY => {
+            let mut state = ctx.shared.borrow_mut();
+            let regions = state
+                .pending_pixel_snap
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some(regions) = regions {
+                state.session.attach_pixel_snap_regions(regions);
+                state.invalidate_all();
+            }
+            LRESULT(0)
+        }
+        WM_RECAPTURE_READY => {
+            let mut state = ctx.shared.borrow_mut();
+            let ready = state
+                .pending_recapture
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            state.recapturing = false;
+            // 先恢复窗口显示，失败时保持原底图继续标注。
+            for &w in &state.windows {
+                unsafe {
+                    let _ = ShowWindow(w, SW_SHOW);
+                }
+            }
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(hwnd);
+            }
+            match ready {
+                Some(Ok(frame)) => {
+                    state.session.snapshot = frame;
+                    state.snapshot_epoch = state.snapshot_epoch.wrapping_add(1);
+                    if state.session.selection.is_some() && state.pin_viewport.is_none() {
+                        state.schedule_qr_scan();
+                    }
+                    state.show_hint("已重新捕获屏幕", 1500);
+                }
+                Some(Err(reason)) => {
+                    warn!("recapture desktop failed: {reason}");
+                    state.show_hint("重新捕获失败，请重试", 2000);
+                }
+                None => state.invalidate_all(),
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_OVERLAY_HINT => {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_OVERLAY_HINT);
+            }
+            let mut state = ctx.shared.borrow_mut();
+            state.session.clear_overlay_hint();
+            state.invalidate_all();
+            LRESULT(0)
+        }
         WM_QR_READY => {
             let mut state = ctx.shared.borrow_mut();
             let ready = state.pending_qr.lock().ok().and_then(|mut g| g.take());
@@ -811,6 +1016,14 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
                 if let Some(slot) = shared.force_full_blit.get_mut(idx) {
                     *slot = false;
+                }
+                let snapshot_epoch = shared.snapshot_epoch;
+                if ctx.last_snapshot_epoch != snapshot_epoch {
+                    let monitor = &shared.session.monitors[idx];
+                    ctx.cache = MonitorCache::build(&shared.session.snapshot, monitor);
+                    ctx.render_state = MonitorRenderState::default();
+                    ctx.last_snapshot_epoch = snapshot_epoch;
+                    ctx.last_rendered_epoch = shared.render_epoch.wrapping_sub(1);
                 }
                 let epoch = shared.render_epoch;
                 if ctx.last_rendered_epoch != epoch {
@@ -908,7 +1121,14 @@ unsafe extern "system" fn overlay_wnd_proc(
                     Some(SizeEditorHit::ConfirmBtn) => IDC_HAND,
                     _ => IDC_ARROW,
                 }
-            } else if shared.session.hit_toolbar(gp).is_some()
+            } else if shared.session.presets_panel_open {
+                match shared.session.hit_presets_panel(gp) {
+                    Some(PresetsHit::NameInput) => IDC_IBEAM,
+                    Some(PresetsHit::PanelBody) | None => IDC_ARROW,
+                    Some(_) => IDC_HAND,
+                }
+            } else if shared.session.hit_presets_button(gp)
+                || shared.session.hit_toolbar(gp).is_some()
                 || shared.session.hit_style_bar(gp).is_some()
                 || shared.session.hit_size_badge(gp).is_some()
             {
@@ -987,6 +1207,10 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
                 let _ = SetFocus(hwnd);
                 shared.invalidate_all();
+                return LRESULT(0);
+            }
+            if handle_presets_click(&mut shared, pt) {
+                let _ = SetFocus(hwnd);
                 return LRESULT(0);
             }
             if shared.session.toolbar_menu != ToolbarMenu::None {
@@ -1095,6 +1319,14 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_MBUTTONDOWN => {
+            let pt = lparam_to_global(ctx, lparam);
+            let mut shared = ctx.shared.borrow_mut();
+            if let Some(outcome) = shared.session.on_middle_click(pt) {
+                shared.finish(outcome);
+            }
+            LRESULT(0)
+        }
         WM_RBUTTONUP => {
             let mut shared = ctx.shared.borrow_mut();
             if let Some(outcome) = shared.session.on_right_click() {
@@ -1112,6 +1344,9 @@ unsafe extern "system" fn overlay_wnd_proc(
             let mut shared = ctx.shared.borrow_mut();
             let step = delta.signum();
             let ctrl_down = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            if shared.session.presets_panel_open {
+                return LRESULT(0);
+            }
             if shared.pin_viewport.is_some() && shared.session.color_picker.is_none() && !ctrl_down
             {
                 let scale = shared.session.monitors[0].scale_factor().clamp(1.0, 3.0);
@@ -1185,6 +1420,12 @@ unsafe extern "system" fn overlay_wnd_proc(
                     }
                     return LRESULT(0);
                 }
+                if shared.session.presets_naming.is_some() {
+                    if shared.session.presets_name_push_char(ch) {
+                        shared.invalidate_all();
+                    }
+                    return LRESULT(0);
+                }
                 if shared.session.canvas.push_text_char(ch) {
                     shared.invalidate_all();
                     return LRESULT(0);
@@ -1214,6 +1455,84 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// 将选区预设写入指定配置文件：先加载磁盘上的完整配置再只替换预设字段，避免覆盖用户其他设置。
+fn persist_selection_presets_to(path: &Path, presets: &[SelectionPreset]) -> Result<(), String> {
+    let mut cfg = AppConfig::load_from(path);
+    cfg.selection_presets = presets.to_vec();
+    cfg.save_to(path).map_err(|err| err.to_string())
+}
+
+fn persist_presets(shared: &mut SharedState) {
+    if let Err(err) =
+        persist_selection_presets_to(&shared.presets_path, &shared.session.selection_presets)
+    {
+        warn!("persist selection presets failed: {err}");
+        shared.show_hint("预设写入配置失败", 2000);
+    }
+}
+
+fn commit_preset_save(shared: &mut SharedState) {
+    match shared.session.save_preset_from_naming() {
+        Ok(_) => {
+            persist_presets(shared);
+            shared.show_hint("已保存选区预设", 1500);
+        }
+        Err(msg) => shared.show_hint(msg, 1800),
+    }
+}
+
+/// 处理选区预设入口按钮与面板的左键点击；面板打开时拦截所有点击（点外关闭面板）。
+fn handle_presets_click(shared: &mut SharedState, pt: PhysicalPoint) -> bool {
+    if shared.session.presets_panel_open {
+        match shared.session.hit_presets_panel(pt) {
+            Some(PresetsHit::Close) => {
+                shared.session.close_presets_panel();
+                shared.invalidate_all();
+            }
+            Some(PresetsHit::SaveCurrent) => {
+                if shared.session.selection.is_none() {
+                    shared.show_hint("请先框选区域", 1800);
+                } else if !shared.session.begin_preset_naming() {
+                    shared.show_hint("最多保存 12 个选区预设", 1800);
+                } else {
+                    shared.invalidate_all();
+                }
+            }
+            Some(PresetsHit::NameInput) | Some(PresetsHit::PanelBody) => {}
+            Some(PresetsHit::ConfirmSave) => commit_preset_save(shared),
+            Some(PresetsHit::CancelSave) => {
+                shared.session.cancel_preset_naming();
+                shared.invalidate_all();
+            }
+            Some(PresetsHit::Apply(index)) => {
+                if shared.session.apply_selection_preset(index).is_some() {
+                    shared.schedule_qr_scan();
+                    shared.invalidate_all();
+                } else {
+                    shared.show_hint("预设区域不在当前屏幕内", 1800);
+                }
+            }
+            Some(PresetsHit::Delete(index)) => {
+                if shared.session.delete_selection_preset(index) {
+                    persist_presets(shared);
+                    shared.invalidate_all();
+                }
+            }
+            None => {
+                shared.session.close_presets_panel();
+                shared.invalidate_all();
+            }
+        }
+        return true;
+    }
+    if shared.session.hit_presets_button(pt) {
+        shared.session.toggle_presets_panel();
+        shared.invalidate_all();
+        return true;
+    }
+    false
 }
 
 fn execute_toolbar_action(shared: &mut SharedState, action: ToolbarAction) {
@@ -1253,6 +1572,10 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
     let shift_down = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
     let mut shared = ctx.shared.borrow_mut();
     shared.session.shift_down = shift_down;
+    if vk != VK_ESCAPE.0 {
+        // 按下 Esc 之外的其他键视为放弃本次退出确认，重新计时避免误退出。
+        shared.esc_exit_guard.reset();
+    }
 
     // 调色板弹窗打开时优先拦截键盘输入（吸管模式仅放行 Esc 与 Shift 切换颜色格式）。
     if shared.session.color_picker.is_some() {
@@ -1459,6 +1782,37 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
         return;
     }
 
+    // 正在输入选区预设名称时优先拦截键盘输入（字符经 WM_CHAR 进入，Enter 保存、Esc 取消、Backspace 退格）。
+    if shared.session.presets_naming.is_some() {
+        match vk {
+            x if x == VK_ESCAPE.0 => {
+                shared.session.cancel_preset_naming();
+                shared.invalidate_all();
+            }
+            x if x == VK_RETURN.0 => {
+                commit_preset_save(&mut shared);
+            }
+            x if x == VK_BACK.0 => {
+                if shared.session.presets_name_backspace() {
+                    shared.invalidate_all();
+                }
+            }
+            x if x == b'V' as u16 && ctrl_down => {
+                if let Ok(Some(ClipboardContent::Text(text))) = read_clipboard_content() {
+                    let mut changed = false;
+                    for ch in text.chars() {
+                        changed |= shared.session.presets_name_push_char(ch);
+                    }
+                    if changed {
+                        shared.invalidate_all();
+                    }
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
     // 正在输入文字时，屏蔽单键快捷键，Esc 仅结束本次文字输入。
     if shared.session.canvas.is_editing_text() {
         if vk == VK_ESCAPE.0 {
@@ -1539,11 +1893,48 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
 
     match vk {
         x if x == VK_ESCAPE.0 => {
-            if shared.session.toolbar_menu != ToolbarMenu::None {
+            if shared.session.presets_panel_open {
+                shared.session.close_presets_panel();
+                shared.invalidate_all();
+            } else if shared.session.toolbar_menu != ToolbarMenu::None {
                 shared.session.toolbar_menu = ToolbarMenu::None;
                 shared.invalidate_all();
             } else {
-                shared.finish(CaptureOutcome::Cancelled);
+                let require_confirm = shared.confirm_exit
+                    && shared.session.drag == DragMode::Idle
+                    && shared.session.has_exit_confirm_content();
+                if shared
+                    .esc_exit_guard
+                    .should_exit(Instant::now(), require_confirm)
+                {
+                    shared.finish(CaptureOutcome::Cancelled);
+                } else {
+                    shared.show_hint("再按一次 Esc 退出", 2000);
+                }
+            }
+        }
+        x if x == VK_F5.0 && !ctrl_down => {
+            shared.schedule_recapture();
+        }
+        x if x == VK_F6.0 && !ctrl_down => {
+            if shared.session.presets_panel_open {
+                shared.session.close_presets_panel();
+                shared.invalidate_all();
+            } else if shared.session.open_presets_panel() {
+                shared.invalidate_all();
+            } else if shared.session.selection.is_none() {
+                shared.show_hint("请先框选区域", 1600);
+            }
+        }
+        x if opacity_shortcut_delta(x).is_some()
+            && !ctrl_down
+            && shared.session.selection.is_some()
+            && shared.session.toolbar_menu == ToolbarMenu::None =>
+        {
+            if let Some(delta) = opacity_shortcut_delta(x) {
+                if shared.session.canvas.adjust_opacity(delta) {
+                    shared.invalidate_all();
+                }
             }
         }
         x if x == b'2' as u16 && shift_down && !ctrl_down && shared.session.selection.is_some() => {
@@ -1567,7 +1958,11 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
             shared.invalidate_all();
         }
         x if x == VK_RETURN.0 => {
-            if let Some(outcome) = shared.session.confirm_copy() {
+            let outcome = shared
+                .session
+                .finish_quick_copy_if_ready()
+                .or_else(|| shared.session.confirm_copy());
+            if let Some(outcome) = outcome {
                 shared.finish(outcome);
             }
         }
@@ -1810,6 +2205,14 @@ mod tests {
             qr_epoch: 0,
             pending_qr: Arc::new(Mutex::new(None)),
             pending_auto_mask: Arc::new(Mutex::new(None)),
+            confirm_exit: true,
+            esc_exit_guard: EscExitGuard::new(),
+            presets_path: PathBuf::new(),
+            capture_cursor: false,
+            recapturing: false,
+            snapshot_epoch: 0,
+            pending_recapture: Arc::new(Mutex::new(None)),
+            pending_pixel_snap: Arc::new(Mutex::new(None)),
         };
 
         let start = state.session.cursor;
@@ -1863,6 +2266,44 @@ mod tests {
             "未识别到敏感信息".to_string()
         );
         assert_eq!(auto_mask_toast_text(None), "识别失败，请重试".to_string());
+    }
+
+    #[test]
+    fn persist_selection_presets_merges_into_existing_config_file() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.temp/ws2-tests");
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let path = dir.join(format!("presets-{}.toml", std::process::id()));
+        // 预置一份带用户其他设置的配置，确认只替换预设字段。
+        let seeded = AppConfig {
+            show_shortcut_guide: false,
+            auto_save: true,
+            ..Default::default()
+        };
+        seeded.save_to(&path).expect("seed config");
+
+        let presets = vec![
+            SelectionPreset {
+                name: "左上卡片".into(),
+                rect: PhysicalRect::new(10, 20, 300, 200),
+            },
+            SelectionPreset {
+                name: "右下弹窗".into(),
+                rect: PhysicalRect::new(400, 500, 260, 180),
+            },
+        ];
+        persist_selection_presets_to(&path, &presets).expect("persist presets");
+
+        let loaded = AppConfig::load_from(&path);
+        assert_eq!(loaded.selection_presets, presets);
+        assert!(!loaded.show_shortcut_guide);
+        assert!(loaded.auto_save);
+
+        persist_selection_presets_to(&path, &presets[..1]).expect("persist delete");
+        let loaded = AppConfig::load_from(&path);
+        assert_eq!(loaded.selection_presets, presets[..1]);
+        assert!(!loaded.show_shortcut_guide);
+
+        let _ = std::fs::remove_file(&path);
     }
 
     /// 端到端探针：渲染一行手机号，确认系统 OCR + 敏感信息规则能产生打码区。

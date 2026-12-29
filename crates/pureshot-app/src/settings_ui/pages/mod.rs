@@ -5,10 +5,10 @@
 //! 输入框 / 操作按钮；目录类配置使用单行路径槽加尾部图标按钮。
 //!
 //! - 通用（开机自启、启动通知、明暗模式、历史条数、数据目录）；
-//! - 截图与贴图（快捷键提示卡、元素吸附、贴图光晕/双击/置顶）；
+//! - 截图与贴图（快捷键提示卡、元素吸附、选区宽高比、贴图光晕/双击/置顶）；
 //! - 标注（快捷色板、默认线宽/字号/圆角/描边、水印文案/角度/不透明度与重置）；
-//! - 保存（自动保存、保存目录、命名格式、文件名前缀与示例）；
-//! - 文字识别（引擎与状态、Windows 回退、本地/PP-OCR/AI 参数）；
+//! - 保存（自动保存、保存目录、文件名模板、文件名前缀、历史保留策略）；
+//! - 文字识别（引擎与状态、识别后动作、Windows 回退、本地/PP-OCR/AI 参数）；
 //! - 翻译（方式、目标语言、免 Key 渠道、AI 模型配置）；
 //! - 快捷键（全局热键录制与重置、内置快捷键参考表）；
 //! - 配置迁移（导出配置、导入配置）；
@@ -36,6 +36,8 @@ pub(super) struct TabView<'a> {
     pub show_ai_api_key: bool,
     pub ai_testing: bool,
     pub ai_test_status: Option<&'a (bool, String)>,
+    /// AI 档案名称输入框草稿。
+    pub ai_profile_name_input: &'a str,
     pub show_translate_api_key: bool,
     pub translate_testing: bool,
     pub translate_test_status: Option<&'a (bool, String)>,

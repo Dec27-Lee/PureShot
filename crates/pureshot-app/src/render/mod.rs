@@ -24,8 +24,8 @@ use crate::canvas::{
 };
 use crate::color_picker::{PickerColorFormat, PickerFocus, PickerHit};
 use crate::session::{
-    ArrowHit, CaptureSession, ColorFormat, DragMode, PolylineHit, PopupLayout, ShapeHit,
-    StylePopover, StyleWidget, ToolbarAction, ToolbarMenu,
+    ArrowHit, CaptureSession, ColorFormat, DragMode, PolylineHit, PopupLayout, PresetsHit,
+    PresetsPanelLayout, ShapeHit, StylePopover, StyleWidget, ToolbarAction, ToolbarMenu,
 };
 use crate::size_editor::{SizeEditorHit, SizeField};
 use crate::text::TextRun;
@@ -33,15 +33,15 @@ use crate::text::TextRun;
 use self::color_picker::{collect_color_picker_bounds, draw_color_picker};
 
 use self::overlays::{
-    collect_region_frame_bounds, collect_ruler_bounds, collect_size_editor_bounds,
-    compute_shortcut_guide_layout, draw_handle_hint, draw_magnifier, draw_pixel_ruler,
-    draw_region_frame, draw_shortcut_guide_with_layout, draw_size_editor, handle_hint_target,
-    magnifier_panel_rect,
+    collect_overlay_hint_bounds, collect_region_frame_bounds, collect_ruler_bounds,
+    collect_size_editor_bounds, compute_shortcut_guide_layout, draw_handle_hint, draw_magnifier,
+    draw_overlay_hint, draw_pixel_ruler, draw_region_frame, draw_shortcut_guide_with_layout,
+    draw_size_editor, handle_hint_target, magnifier_panel_rect, overlay_hint_layout,
 };
 use self::toolbar::{
     collect_active_shape_bounds, collect_arrow_handle_bounds, collect_mosaic_rect_bounds,
-    collect_polyline_handle_bounds, collect_style_bar_bounds, collect_toolbar_bounds,
-    draw_active_shape_handles, draw_style_bar, draw_toolbar,
+    collect_polyline_handle_bounds, collect_presets_bounds, collect_style_bar_bounds,
+    collect_toolbar_bounds, draw_active_shape_handles, draw_presets, draw_style_bar, draw_toolbar,
 };
 /// 预计算单块显示器的压暗底图，原始高亮像素直接从 `session.snapshot` 零拷贝读取，
 /// 兼顾高刷屏拖拽纯 memcpy 流畅度与较低截屏峰值内存（省去一整份全屏原图副本）。
@@ -98,7 +98,7 @@ pub struct RenderOutput {
     pub full_redraw: bool,
 }
 
-const LAYER_COUNT: usize = 12;
+const LAYER_COUNT: usize = 14;
 const LAYER_CANVAS: usize = 0;
 const LAYER_REGION: usize = 1;
 const LAYER_SHAPE_HANDLES: usize = 2;
@@ -111,6 +111,8 @@ const LAYER_COLOR_PICKER: usize = 8;
 const LAYER_SIZE_EDITOR: usize = 9;
 const LAYER_BRUSH_CURSOR: usize = 10;
 const LAYER_HANDLE_HINT: usize = 11;
+const LAYER_PRESETS: usize = 12;
+const LAYER_OVERLAY_HINT: usize = 13;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LayerKey {
@@ -207,6 +209,7 @@ enum LayerKey {
         mosaic_brush_size: u32,
         eraser_mode: StrokeMode,
         eraser_size: u32,
+        eraser_restore_bg: bool,
         preset_hover_idx: Option<usize>,
         active_shape_max_r: u32,
     },
@@ -254,6 +257,18 @@ enum LayerKey {
     },
     HandleHint {
         rect: PhysicalRect,
+    },
+    Presets {
+        button: Option<PhysicalRect>,
+        button_hovered: bool,
+        panel: Option<PresetsPanelLayout>,
+        naming: Option<String>,
+        hovered: Option<PresetsHit>,
+        names: Vec<String>,
+    },
+    OverlayHint {
+        rect: PhysicalRect,
+        text: String,
     },
 }
 
@@ -362,6 +377,12 @@ pub fn render_monitor(
         magnifier_rect,
     ) {
         draw_handle_hint(&mut surface, rect, label, scale, &mut texts);
+    }
+
+    draw_presets(&mut surface, session, mb, scale, &mut texts);
+
+    if let Some((rect_local, text)) = overlay_hint_layout(session, mb, scale) {
+        draw_overlay_hint(&mut surface, rect_local, &text, scale, &mut texts);
     }
 
     texts
@@ -684,6 +705,7 @@ pub fn render_monitor_incremental(
                         mosaic_brush_size: c.mosaic_brush_size,
                         eraser_mode: c.eraser_mode,
                         eraser_size: c.eraser_size,
+                        eraser_restore_bg: c.eraser_restore_bg,
                         preset_hover_idx,
                         active_shape_max_r,
                     };
@@ -825,6 +847,52 @@ pub fn render_monitor_incremental(
         if let Some(r) = shadow_bounds(rect, (2.0 * scale).round() as i32).intersect(&mon_local) {
             curr_rects[LAYER_HANDLE_HINT].push(r);
         }
+    }
+
+    // 12: 选区预设入口按钮与预设面板层
+    let presets_button = session.presets_button_rect();
+    let presets_panel = session.presets_panel_layout();
+    if presets_button.is_some() || presets_panel.is_some() {
+        let presets_names: Vec<String> = if presets_panel.is_some() {
+            session
+                .selection_presets
+                .iter()
+                .map(|p| p.name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        curr_keys[LAYER_PRESETS] = LayerKey::Presets {
+            button: presets_button,
+            button_hovered: session.hovered_presets_btn,
+            panel: presets_panel.clone(),
+            naming: session.presets_naming.clone(),
+            hovered: session.hovered_presets,
+            names: presets_names,
+        };
+        collect_presets_bounds(
+            presets_button,
+            presets_panel.as_ref(),
+            mb,
+            scale,
+            mon_local,
+            &mut curr_rects[LAYER_PRESETS],
+        );
+    }
+
+    // 13: 蒙层顶部短暂提示层（Esc 二次确认/预设与重新捕获反馈）
+    let overlay_hint = overlay_hint_layout(session, mb, scale);
+    if let Some((rect_local, text)) = &overlay_hint {
+        curr_keys[LAYER_OVERLAY_HINT] = LayerKey::OverlayHint {
+            rect: *rect_local,
+            text: text.clone(),
+        };
+        collect_overlay_hint_bounds(
+            *rect_local,
+            scale,
+            mon_local,
+            &mut curr_rects[LAYER_OVERLAY_HINT],
+        );
     }
 
     // 首帧未初始化时执行一次全屏渲染并保存状态。
@@ -993,6 +1061,14 @@ pub fn render_monitor_incremental(
     if redraw[LAYER_HANDLE_HINT] {
         if let Some((rect, label)) = hint_target {
             draw_handle_hint(&mut surface, rect, label, scale, &mut texts);
+        }
+    }
+    if redraw[LAYER_PRESETS] {
+        draw_presets(&mut surface, session, mb, scale, &mut texts);
+    }
+    if redraw[LAYER_OVERLAY_HINT] {
+        if let Some((rect_local, text)) = &overlay_hint {
+            draw_overlay_hint(&mut surface, *rect_local, text, scale, &mut texts);
         }
     }
 
@@ -1888,6 +1964,81 @@ mod tests {
         assert!(!session.brush_cursor_at(brush_pt));
         session.canvas.eraser_mode = StrokeMode::Brush;
         assert!(!session.brush_cursor_at(PhysicalPoint::new(brush_pt.x, sel.y - 40)));
+
+        // 5.13 橡皮擦还原背景开关、选区预设面板与顶部提示增量渲染校验
+        let restore_pt = session
+            .style_bar_layout()
+            .expect("eraser style bar")
+            .items
+            .iter()
+            .find(|it| it.widget == StyleWidget::EraserRestoreBg)
+            .map(|it| {
+                PhysicalPoint::new(
+                    it.rect.x + it.rect.width as i32 / 2,
+                    it.rect.y + it.rect.height as i32 / 2,
+                )
+            })
+            .expect("eraser restore bg widget");
+        session.on_mouse_move(restore_pt);
+        assert_step(
+            "eraser-restore-hover",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        session.trigger_style_action(
+            StyleAction::Widget(StyleWidget::EraserRestoreBg),
+            restore_pt,
+        );
+        assert!(session.canvas.eraser_restore_bg);
+        assert_step(
+            "eraser-restore-bg-on",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        session
+            .selection_presets
+            .push(crate::config::SelectionPreset {
+                name: "标题区域".into(),
+                rect: PhysicalRect::new(200, 150, 500, 240),
+            });
+        assert!(session.open_presets_panel());
+        assert_step(
+            "presets-panel-open",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        assert!(session.begin_preset_naming());
+        assert!(session.presets_name_push_char('A'));
+        assert_step(
+            "presets-naming",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        session.set_overlay_hint("再按一次 Esc 退出");
+        assert_step(
+            "overlay-hint-shown",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        session.clear_overlay_hint();
+        session.close_presets_panel();
+        assert_step(
+            "presets-closed-hint-cleared",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
 
         // 6. 像素标尺开关 + 取消选区
         session.toggle_ruler();

@@ -20,7 +20,7 @@ use crate::text::{measure_canvas_text_metrics_px, rasterize_text_mask};
 
 use super::{
     label_geometry, spotlight_dim_alpha, text_label_halo_color, Annotation, ArrowStyle, LineStyle,
-    ShapeKind, LABEL_BOX_RADIUS, LABEL_DOT_RADIUS, WHITE,
+    ShapeKind, StrokeMode, LABEL_BOX_RADIUS, LABEL_DOT_RADIUS, WHITE,
 };
 pub(super) fn draw_annotation(
     item: &Annotation,
@@ -259,6 +259,80 @@ pub(super) fn draw_annotation(
                 clip,
                 watermark_origin,
             );
+        }
+        // 背景还原需要 `render_onto` 入口处的原始基底缓冲，由 `draw_restore_annotation` 单独处理。
+        Annotation::Restore { .. } => {}
+    }
+}
+
+/// 背景还原橡皮擦：从入口基底缓冲 `base` 把对应区域的原始像素写回 `bgra`，覆盖此前绘制的标注。
+///
+/// `mode` 为 `Rect` 时按 `rect` 写回，为 `Brush` 时按每个 `points` 为圆心、`brush_radius`
+/// 为半径的圆形掩码写回；两种模式均裁剪到目标缓冲边界与 `clip`。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_restore_annotation(
+    mode: StrokeMode,
+    rect: PhysicalRect,
+    points: &[PhysicalPoint],
+    brush_radius: f32,
+    base: &[u8],
+    bgra: &mut [u8],
+    width: usize,
+    height: usize,
+    origin: PhysicalPoint,
+    clip: Option<PhysicalRect>,
+) {
+    if width == 0 || height == 0 || base.len() != bgra.len() {
+        return;
+    }
+    let in_clip = |px: i32, py: i32| match clip {
+        Some(cl) => cl.contains(PhysicalPoint::new(origin.x + px, origin.y + py)),
+        None => true,
+    };
+    match mode {
+        StrokeMode::Rect => {
+            let x0 = (rect.x - origin.x).max(0);
+            let y0 = (rect.y - origin.y).max(0);
+            let x1 = (rect.right() - origin.x).min(width as i32);
+            let y1 = (rect.bottom() - origin.y).min(height as i32);
+            if x1 <= x0 || y1 <= y0 {
+                return;
+            }
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    if !in_clip(px, py) {
+                        continue;
+                    }
+                    let idx = (py as usize * width + px as usize) * 4;
+                    bgra[idx..idx + 4].copy_from_slice(&base[idx..idx + 4]);
+                }
+            }
+        }
+        StrokeMode::Brush => {
+            let r = brush_radius;
+            if !r.is_finite() || r <= 0.0 {
+                return;
+            }
+            let r2 = r * r;
+            for p in points {
+                let cx = (p.x - origin.x) as f32;
+                let cy = (p.y - origin.y) as f32;
+                let x0 = ((cx - r - 0.5).floor() as i32).max(0);
+                let y0 = ((cy - r - 0.5).floor() as i32).max(0);
+                let x1 = ((cx + r + 0.5).ceil() as i32).min(width as i32);
+                let y1 = ((cy + r + 0.5).ceil() as i32).min(height as i32);
+                for py in y0..y1 {
+                    let dy = py as f32 + 0.5 - cy;
+                    for px in x0..x1 {
+                        let dx = px as f32 + 0.5 - cx;
+                        if dx * dx + dy * dy > r2 || !in_clip(px, py) {
+                            continue;
+                        }
+                        let idx = (py as usize * width + px as usize) * 4;
+                        bgra[idx..idx + 4].copy_from_slice(&base[idx..idx + 4]);
+                    }
+                }
+            }
         }
     }
 }

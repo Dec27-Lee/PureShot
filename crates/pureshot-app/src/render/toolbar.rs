@@ -15,14 +15,15 @@ use crate::icons::{
     draw_toolbar_icon, fill_triangle_aa,
 };
 use crate::session::{
-    ArrowHit, CaptureSession, DragMode, PolylineHit, PopupLayout, ResizeHandle, ShapeHit,
-    SliderTarget, StylePopover, StyleWidget, ToolbarAction, ToolbarMenu, ToolbarMenuItem,
+    ArrowHit, CaptureSession, DragMode, PolylineHit, PopupLayout, PresetsHit, PresetsPanelLayout,
+    ResizeHandle, ShapeHit, SliderTarget, StylePopover, StyleWidget, ToolbarAction, ToolbarMenu,
+    ToolbarMenuItem,
 };
 use crate::text::{measure_text_width, TextAlign, TextRun, TextStyle};
 use crate::theme::{
     ToolbarTheme, ACCENT, ACCENT_SOFT, DANGER, GLASS_BG, GLASS_BORDER, SUCCESS_GREEN, SUCCESS_SOFT,
-    TEXT_HINT, TEXT_PRIMARY, TOOLBAR_ACTIVE, TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_GRIP,
-    TOOLBAR_HOVER, TOOLBAR_ICON, TOOLBAR_ICON_DISABLED, WHITE,
+    TEXT_HINT, TEXT_PRIMARY, TEXT_SECONDARY, TOOLBAR_ACTIVE, TOOLBAR_BG, TOOLBAR_BORDER,
+    TOOLBAR_GRIP, TOOLBAR_HOVER, TOOLBAR_ICON, TOOLBAR_ICON_DISABLED, WHITE,
 };
 
 use super::color_picker::draw_swatch_checkerboard;
@@ -413,6 +414,273 @@ pub(super) fn collect_style_bar_bounds(
             );
         }
         push_clamped(out, sb, mon_local);
+    }
+}
+
+pub(super) fn collect_presets_bounds(
+    button: Option<PhysicalRect>,
+    panel: Option<&PresetsPanelLayout>,
+    mb: PhysicalRect,
+    scale: f32,
+    mon_local: PhysicalRect,
+    out: &mut Vec<PhysicalRect>,
+) {
+    if let Some(btn) = button {
+        let local = PhysicalRect::new(btn.x - mb.x, btn.y - mb.y, btn.width, btn.height);
+        push_clamped(
+            out,
+            shadow_bounds(local, (2.0 * scale).round() as i32),
+            mon_local,
+        );
+    }
+    if let Some(panel) = panel {
+        let local = PhysicalRect::new(
+            panel.rect.x - mb.x,
+            panel.rect.y - mb.y,
+            panel.rect.width,
+            panel.rect.height,
+        );
+        push_clamped(
+            out,
+            shadow_bounds(local, (3.0 * scale).round() as i32),
+            mon_local,
+        );
+    }
+}
+
+/// 绘制选区旁「预设」入口按钮与选区预设面板（新增/保存/应用/删除）。
+pub(super) fn draw_presets(
+    surface: &mut Surface<'_>,
+    session: &CaptureSession,
+    mb: PhysicalRect,
+    scale: f32,
+    texts: &mut Vec<TextRun>,
+) {
+    if let Some(btn_global) = session.presets_button_rect() {
+        if btn_global.intersect(&mb).is_some() {
+            let local = PhysicalRect::new(
+                btn_global.x - mb.x,
+                btn_global.y - mb.y,
+                btn_global.width,
+                btn_global.height,
+            );
+            let radius = local.height as f32 * 0.5;
+            surface.draw_soft_shadow(local, radius, (2.0 * scale).round() as i32);
+            surface.fill_rounded_rect(local, radius, GLASS_BG);
+            let active = session.presets_panel_open;
+            let hovered = session.hovered_presets_btn;
+            surface.stroke_rounded_rect(
+                local,
+                radius,
+                if active || hovered { 1.5 } else { 1.0 },
+                if active || hovered {
+                    ACCENT
+                } else {
+                    GLASS_BORDER
+                },
+            );
+            texts.push(TextRun {
+                x: local.x,
+                y: local.y,
+                width: local.width as i32,
+                height: local.height as i32,
+                text: "预设".into(),
+                style: TextStyle::UiSemibold,
+                align: TextAlign::Center,
+                color: if active { ACCENT } else { TEXT_PRIMARY },
+            });
+        }
+    }
+    let Some(panel) = session.presets_panel_layout() else {
+        return;
+    };
+    if panel.rect.intersect(&mb).is_none() {
+        return;
+    }
+    let to_local = |r: PhysicalRect| PhysicalRect::new(r.x - mb.x, r.y - mb.y, r.width, r.height);
+    let local_pop = to_local(panel.rect);
+    let radius = 10.0 * scale;
+    surface.draw_soft_shadow(local_pop, radius, (3.0 * scale).round() as i32);
+    surface.fill_rounded_rect(local_pop, radius, TOOLBAR_BG);
+    surface.stroke_rounded_rect(local_pop, radius, 1.0, TOOLBAR_BORDER);
+
+    let title = to_local(panel.title_rect);
+    texts.push(TextRun {
+        x: title.x,
+        y: title.y,
+        width: (title.width as i32 - (26.0 * scale).round() as i32).max(40),
+        height: title.height as i32,
+        text: "选区预设".into(),
+        style: TextStyle::UiSemibold,
+        align: TextAlign::Left,
+        color: TEXT_PRIMARY,
+    });
+
+    let close = to_local(panel.close_rect);
+    let close_hover = session.hovered_presets == Some(PresetsHit::Close);
+    if close_hover {
+        surface.fill_rounded_rect(close, 6.0 * scale, TOOLBAR_HOVER);
+    }
+    texts.push(TextRun {
+        x: close.x,
+        y: close.y,
+        width: close.width as i32,
+        height: close.height as i32,
+        text: "×".into(),
+        style: TextStyle::UiValue,
+        align: TextAlign::Center,
+        color: if close_hover { TEXT_PRIMARY } else { TEXT_HINT },
+    });
+
+    if let (Some(input), Some(confirm), Some(cancel)) =
+        (panel.name_input_rect, panel.confirm_rect, panel.cancel_rect)
+    {
+        let input_local = to_local(input);
+        surface.fill_rounded_rect(input_local, 6.0 * scale, TOOLBAR_HOVER);
+        surface.stroke_rounded_rect(input_local, 6.0 * scale, 1.0, ACCENT);
+        let text = session.presets_naming.clone().unwrap_or_default();
+        let shown = if text.is_empty() {
+            "输入预设名称".to_string()
+        } else {
+            format!("{text} |")
+        };
+        texts.push(TextRun {
+            x: input_local.x + (8.0 * scale).round() as i32,
+            y: input_local.y,
+            width: (input_local.width as i32 - (16.0 * scale).round() as i32).max(20),
+            height: input_local.height as i32,
+            text: shown,
+            style: TextStyle::UiRegular,
+            align: TextAlign::Left,
+            color: if text.is_empty() {
+                TEXT_HINT
+            } else {
+                TEXT_PRIMARY
+            },
+        });
+
+        let confirm_local = to_local(confirm);
+        let confirm_hover = session.hovered_presets == Some(PresetsHit::ConfirmSave);
+        surface.fill_rounded_rect(
+            confirm_local,
+            6.0 * scale,
+            if confirm_hover {
+                TOOLBAR_ACTIVE
+            } else {
+                ACCENT
+            },
+        );
+        texts.push(TextRun {
+            x: confirm_local.x,
+            y: confirm_local.y,
+            width: confirm_local.width as i32,
+            height: confirm_local.height as i32,
+            text: "保存".into(),
+            style: TextStyle::UiCaption,
+            align: TextAlign::Center,
+            color: if confirm_hover { ACCENT } else { WHITE },
+        });
+
+        let cancel_local = to_local(cancel);
+        let cancel_hover = session.hovered_presets == Some(PresetsHit::CancelSave);
+        surface.fill_rounded_rect(
+            cancel_local,
+            6.0 * scale,
+            if cancel_hover {
+                TOOLBAR_ACTIVE
+            } else {
+                TOOLBAR_HOVER
+            },
+        );
+        texts.push(TextRun {
+            x: cancel_local.x,
+            y: cancel_local.y,
+            width: cancel_local.width as i32,
+            height: cancel_local.height as i32,
+            text: "取消".into(),
+            style: TextStyle::UiCaption,
+            align: TextAlign::Center,
+            color: if cancel_hover { ACCENT } else { TEXT_SECONDARY },
+        });
+    } else if let Some(save) = panel.save_rect {
+        let save_local = to_local(save);
+        let save_hover = session.hovered_presets == Some(PresetsHit::SaveCurrent);
+        surface.fill_rounded_rect(
+            save_local,
+            6.0 * scale,
+            if save_hover {
+                TOOLBAR_ACTIVE
+            } else {
+                TOOLBAR_HOVER
+            },
+        );
+        texts.push(TextRun {
+            x: save_local.x + (8.0 * scale).round() as i32,
+            y: save_local.y,
+            width: (save_local.width as i32 - (16.0 * scale).round() as i32).max(20),
+            height: save_local.height as i32,
+            text: "＋ 保存当前选区为预设".into(),
+            style: TextStyle::UiCaption,
+            align: TextAlign::Center,
+            color: if save_hover { ACCENT } else { TOOLBAR_ICON },
+        });
+    }
+
+    if let Some(empty) = panel.empty_rect {
+        let empty_local = to_local(empty);
+        texts.push(TextRun {
+            x: empty_local.x + (4.0 * scale).round() as i32,
+            y: empty_local.y,
+            width: (empty_local.width as i32 - (8.0 * scale).round() as i32).max(20),
+            height: empty_local.height as i32,
+            text: "暂无预设，保存当前选区后显示在这里".into(),
+            style: TextStyle::UiCaption,
+            align: TextAlign::Left,
+            color: TEXT_HINT,
+        });
+    }
+
+    for row in &panel.rows {
+        let Some(preset) = session.selection_presets.get(row.index) else {
+            continue;
+        };
+        let apply_local = to_local(row.apply_rect);
+        let apply_hover = session.hovered_presets == Some(PresetsHit::Apply(row.index));
+        if apply_hover {
+            surface.fill_rounded_rect(apply_local, 6.0 * scale, TOOLBAR_HOVER);
+        }
+        let name = truncate_single_line(
+            &preset.name,
+            apply_local.width as f32 - 14.0 * scale,
+            TextStyle::UiRegular,
+            scale,
+        );
+        texts.push(TextRun {
+            x: apply_local.x + (6.0 * scale).round() as i32,
+            y: apply_local.y,
+            width: (apply_local.width as i32 - (10.0 * scale).round() as i32).max(20),
+            height: apply_local.height as i32,
+            text: name,
+            style: TextStyle::UiRegular,
+            align: TextAlign::Left,
+            color: if apply_hover { ACCENT } else { TOOLBAR_ICON },
+        });
+
+        let delete_local = to_local(row.delete_rect);
+        let delete_hover = session.hovered_presets == Some(PresetsHit::Delete(row.index));
+        if delete_hover {
+            surface.fill_rounded_rect(delete_local, 6.0 * scale, TOOLBAR_HOVER);
+        }
+        texts.push(TextRun {
+            x: delete_local.x,
+            y: delete_local.y,
+            width: delete_local.width as i32,
+            height: delete_local.height as i32,
+            text: "删除".into(),
+            style: TextStyle::UiCaption,
+            align: TextAlign::Center,
+            color: DANGER,
+        });
     }
 }
 
@@ -1622,6 +1890,24 @@ pub(super) fn draw_style_bar(
                     style: TextStyle::UiCaption,
                     align: TextAlign::Center,
                     color: DANGER,
+                });
+            }
+            StyleWidget::EraserRestoreBg => {
+                let active = session.canvas.eraser_restore_bg;
+                if active {
+                    surface.fill_rounded_rect(local, 6.0 * scale, TOOLBAR_ACTIVE);
+                } else if is_hovered {
+                    surface.fill_rounded_rect(local, 6.0 * scale, TOOLBAR_HOVER);
+                }
+                texts.push(TextRun {
+                    x: local.x,
+                    y: local.y,
+                    width: local.width as i32,
+                    height: local.height as i32,
+                    text: "还原背景".into(),
+                    style: TextStyle::UiCaption,
+                    align: TextAlign::Center,
+                    color: if active { ACCENT } else { TOOLBAR_ICON },
                 });
             }
             StyleWidget::LabelBoxSwatch => {

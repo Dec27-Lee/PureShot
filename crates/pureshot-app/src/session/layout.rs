@@ -15,9 +15,10 @@ use crate::text::{measure_text_width, TextStyle};
 use crate::theme::ToolbarTheme;
 
 use super::{
-    CaptureOutcome, CaptureSession, DragMode, PopupLayout, QrMenuLayout, SliderTarget, StyleAction,
-    StyleBarLayout, StyleItem, StylePopover, StyleWidget, ToolbarAction, ToolbarButton,
-    ToolbarLayout, ToolbarMenu, ToolbarMenuItem, ToolbarMenuLayout,
+    CaptureOutcome, CaptureSession, DragMode, PopupLayout, PresetRowLayout, PresetsHit,
+    PresetsPanelLayout, QrMenuLayout, SliderTarget, StyleAction, StyleBarLayout, StyleItem,
+    StylePopover, StyleWidget, ToolbarAction, ToolbarButton, ToolbarLayout, ToolbarMenu,
+    ToolbarMenuItem, ToolbarMenuLayout,
 };
 
 /// 计算选区左上角「宽 × 高」胶囊在单块显示器局部坐标系下的精确位置，供渲染与点击命中检测共享。
@@ -387,6 +388,10 @@ impl CaptureSession {
             || self
                 .style_bar_layout()
                 .is_some_and(|l| l.bar_rect.contains(pt))
+            || self.presets_button_rect().is_some_and(|r| r.contains(pt))
+            || self
+                .presets_panel_layout()
+                .is_some_and(|p| p.rect.contains(pt))
             || self.point_in_toolbar_menu(pt)
             || self
                 .popup_layout()
@@ -621,6 +626,10 @@ impl CaptureSession {
                     StyleWidget::ThicknessBtn,
                     (64.0 * scale).round() as i32,
                 )));
+                specs.push(Some((
+                    StyleWidget::EraserRestoreBg,
+                    (78.0 * scale).round() as i32,
+                )));
                 specs.push(None);
                 specs.push(Some((
                     StyleWidget::ClearAllBtn,
@@ -776,15 +785,16 @@ impl CaptureSession {
                 let pad = (6.0 * scale).round() as i32;
                 let iw = (108.0 * scale).round() as i32;
                 let ih = (28.0 * scale).round() as i32;
+                let count = MosaicEffect::ALL.len() as i32;
                 let pw = iw + pad * 2;
-                let ph = ih * 2 + pad * 2;
+                let ph = ih * count + pad * 2;
                 let (px, py) = place(anchor_x(StyleWidget::MosaicEffectPill), pw, ph);
-                let mut items = [(MosaicEffect::Pixelate, PhysicalRect::default()); 2];
+                let mut items = Vec::with_capacity(MosaicEffect::ALL.len());
                 for (i, &ef) in MosaicEffect::ALL.iter().enumerate() {
-                    items[i] = (
+                    items.push((
                         ef,
                         PhysicalRect::new(px + pad, py + pad + i as i32 * ih, iw as u32, ih as u32),
-                    );
+                    ));
                 }
                 Some(PopupLayout::MosaicEffects {
                     rect: PhysicalRect::new(px, py, pw as u32, ph as u32),
@@ -1230,6 +1240,10 @@ impl CaptureSession {
                     self.canvas.clear_annotations();
                     self.style_popover = StylePopover::None;
                 }
+                StyleWidget::EraserRestoreBg => {
+                    self.canvas.eraser_restore_bg = !self.canvas.eraser_restore_bg;
+                    self.style_popover = StylePopover::None;
+                }
                 StyleWidget::LabelBoxSwatch => {
                     let anchor = self
                         .style_bar_layout()
@@ -1538,6 +1552,200 @@ impl CaptureSession {
         let local = compute_region_pill_local_rect(sel, mb, scale, &label)?;
         let global = PhysicalRect::new(mb.x + local.x, mb.y + local.y, local.width, local.height);
         global.contains(pt).then_some(global)
+    }
+
+    /// 选区旁「预设」入口按钮的全局矩形；仅在常规截图存在选区且工具栏可见时显示。
+    pub fn presets_button_rect(&self) -> Option<PhysicalRect> {
+        if self.quick_copy_mode || self.pin_image_bounds.is_some() {
+            return None;
+        }
+        let sel = self.selection?;
+        // 复用工具栏的可见阶段判断：拖拽创建/移动/缩放选区等阶段不显示悬浮入口。
+        self.toolbar_layout()?;
+        let monitor = self.monitor_for(PhysicalPoint::new(sel.right() - 1, sel.bottom() - 1))?;
+        let mb = monitor.bounds;
+        let scale = monitor.scale_factor().clamp(1.0, 3.0);
+        let label = self.region_label(sel);
+        let pill_local = compute_region_pill_local_rect(sel, mb, scale, &label)?;
+        let pill = PhysicalRect::new(
+            mb.x + pill_local.x,
+            mb.y + pill_local.y,
+            pill_local.width,
+            pill_local.height,
+        );
+        let w = ((54.0 * scale).round() as i32).max(30);
+        let gap = (6.0 * scale).round() as i32;
+        let mut x = pill.right() + gap;
+        if x + w > mb.right() - 4 {
+            x = pill.x - gap - w;
+        }
+        let x = x.clamp(mb.x + 4, (mb.right() - w - 4).max(mb.x + 4));
+        Some(PhysicalRect::new(x, pill.y, w as u32, pill.height))
+    }
+
+    /// 光标是否命中选区旁「预设」入口按钮。
+    pub fn hit_presets_button(&self, pt: PhysicalPoint) -> bool {
+        self.presets_button_rect()
+            .is_some_and(|rect| rect.contains(pt))
+    }
+
+    /// 计算选区预设面板布局；面板未打开或无选区时返回 `None`。
+    pub fn presets_panel_layout(&self) -> Option<PresetsPanelLayout> {
+        if !self.presets_panel_open {
+            return None;
+        }
+        let sel = self.selection?;
+        if self.pin_image_bounds.is_some() || self.quick_copy_mode {
+            return None;
+        }
+        let anchor = self.presets_button_rect().unwrap_or(sel);
+        let mon = self.monitor_for(PhysicalPoint::new(anchor.x, anchor.y))?;
+        let mb = mon.bounds;
+        let scale = mon.scale_factor().clamp(1.0, 3.0);
+        let pad = (10.0 * scale).round() as i32;
+        let gap = (4.0 * scale).round() as i32;
+        let title_h = (26.0 * scale).round() as i32;
+        let input_h = (30.0 * scale).round() as i32;
+        let row_h = (30.0 * scale).round() as i32;
+        let empty_h = (28.0 * scale).round() as i32;
+        let pw = ((268.0 * scale).round() as i32).min((mb.width as i32 - 16).max(200));
+        let inner_w = (pw - pad * 2).max(120);
+        let naming = self.presets_naming.is_some();
+        let row_count = self.selection_presets.len();
+        let rows_block_h = if row_count == 0 {
+            gap + empty_h
+        } else {
+            gap + row_count as i32 * row_h + (row_count as i32 - 1) * gap
+        };
+        let ph = pad * 2 + title_h + gap + input_h + rows_block_h;
+        let block_gap = (8.0 * scale).round() as i32;
+        let px = anchor
+            .x
+            .clamp(mb.x + 8, (mb.right() - pw - 8).max(mb.x + 8));
+        let below_y = anchor.bottom() + block_gap;
+        let above_y = anchor.y - block_gap - ph;
+        let py = if below_y + ph + 8 <= mb.bottom() {
+            below_y
+        } else if above_y >= mb.y + 8 {
+            above_y
+        } else {
+            below_y.min((mb.bottom() - ph - 8).max(mb.y + 8))
+        };
+        let py = py.clamp(mb.y + 8, (mb.bottom() - ph - 8).max(mb.y + 8));
+        let rect = PhysicalRect::new(px, py, pw as u32, ph as u32);
+
+        let inner_x = px + pad;
+        let mut y = py + pad;
+        let title_rect = PhysicalRect::new(inner_x, y, inner_w as u32, title_h as u32);
+        let close_sz = (22.0 * scale).round() as i32;
+        let close_rect = PhysicalRect::new(
+            title_rect.right() - close_sz,
+            y + (title_h - close_sz) / 2,
+            close_sz as u32,
+            close_sz as u32,
+        );
+        y += title_h + gap;
+
+        let (save_rect, name_input_rect, confirm_rect, cancel_rect) = if naming {
+            let btn_w = (46.0 * scale).round() as i32;
+            let cancel_w = (46.0 * scale).round() as i32;
+            let gap_x = (6.0 * scale).round() as i32;
+            let input_w = (inner_w - btn_w - cancel_w - gap_x * 2).max(40);
+            let input = PhysicalRect::new(inner_x, y, input_w as u32, input_h as u32);
+            let confirm = PhysicalRect::new(input.right() + gap_x, y, btn_w as u32, input_h as u32);
+            let cancel =
+                PhysicalRect::new(confirm.right() + gap_x, y, cancel_w as u32, input_h as u32);
+            (None, Some(input), Some(confirm), Some(cancel))
+        } else {
+            let save = PhysicalRect::new(inner_x, y, inner_w as u32, input_h as u32);
+            (Some(save), None, None, None)
+        };
+        y += input_h + gap;
+
+        let mut rows = Vec::new();
+        let mut empty_rect = None;
+        if row_count == 0 {
+            empty_rect = Some(PhysicalRect::new(
+                inner_x,
+                y,
+                inner_w as u32,
+                empty_h as u32,
+            ));
+        } else {
+            let delete_w = (44.0 * scale).round() as i32;
+            for index in 0..row_count {
+                let delete_rect = PhysicalRect::new(
+                    inner_x + inner_w - delete_w,
+                    y,
+                    delete_w as u32,
+                    row_h as u32,
+                );
+                let apply_rect = PhysicalRect::new(
+                    inner_x,
+                    y,
+                    (inner_w - delete_w - gap).max(20) as u32,
+                    row_h as u32,
+                );
+                rows.push(PresetRowLayout {
+                    index,
+                    apply_rect,
+                    delete_rect,
+                });
+                y += row_h + gap;
+            }
+        }
+
+        Some(PresetsPanelLayout {
+            rect,
+            title_rect,
+            close_rect,
+            save_rect,
+            name_input_rect,
+            confirm_rect,
+            cancel_rect,
+            rows,
+            empty_rect,
+        })
+    }
+
+    /// 鼠标在预设面板内的命中检测；面板外返回 `None`。
+    pub fn hit_presets_panel(&self, pt: PhysicalPoint) -> Option<PresetsHit> {
+        let layout = self.presets_panel_layout()?;
+        if !layout.rect.contains(pt) {
+            return None;
+        }
+        if layout.close_rect.contains(pt) {
+            return Some(PresetsHit::Close);
+        }
+        if let Some(r) = layout.save_rect {
+            if r.contains(pt) {
+                return Some(PresetsHit::SaveCurrent);
+            }
+        }
+        if let Some(r) = layout.name_input_rect {
+            if r.contains(pt) {
+                return Some(PresetsHit::NameInput);
+            }
+        }
+        if let Some(r) = layout.confirm_rect {
+            if r.contains(pt) {
+                return Some(PresetsHit::ConfirmSave);
+            }
+        }
+        if let Some(r) = layout.cancel_rect {
+            if r.contains(pt) {
+                return Some(PresetsHit::CancelSave);
+            }
+        }
+        for row in &layout.rows {
+            if row.delete_rect.contains(pt) {
+                return Some(PresetsHit::Delete(row.index));
+            }
+            if row.apply_rect.contains(pt) {
+                return Some(PresetsHit::Apply(row.index));
+            }
+        }
+        Some(PresetsHit::PanelBody)
     }
 }
 

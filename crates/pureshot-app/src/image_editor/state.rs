@@ -2,13 +2,21 @@
 //!
 //! 刻意与 Win32 窗口消息和软件光栅化彻底解耦，确保坐标映射、裁切拼接与跨标注撤销栈均可独立单元测试。
 
-use pureshot_core::{CapturedFrame, PhysicalPoint, PhysicalRect};
+use pureshot_core::{CapturedFrame, PhysicalPoint, PhysicalRect, Rgba};
+use pureshot_ui::canvas::transform::{
+    flip_annotations_horizontal, flip_annotations_vertical, rotate_annotations_90_ccw,
+    rotate_annotations_90_cw,
+};
 
 use crate::canvas::{Annotation, AnnotationCanvas, ToolKind};
 
 pub const MIN_ZOOM: f32 = 0.10;
 pub const MAX_ZOOM: f32 = 5.0;
 const MAX_IMAGE_UNDO: usize = 12;
+/// 「扩展行 / 扩展列」每次在图像底部或右侧新增的条带像素宽度。
+pub const EXTEND_STRIP_PX: u32 = 32;
+/// 扩展条带填充的白色背景。
+const EXTEND_BACKGROUND: Rgba = Rgba::new(255, 255, 255, 255);
 
 /// 编辑器工具集合（未选中任何工具时默认处于鼠标拖拽平移 + 滚轮缩放模式）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,6 +264,10 @@ pub struct ImageEditorDoc {
     pub crop_rect: Option<PhysicalRect>,
     image_undo: Vec<ImageSnapshot>,
     image_redo: Vec<ImageSnapshot>,
+    /// 图像几何变换（旋转/翻转/扩展）后回填到画布、但没有画布内部快照对应的标注快照。
+    /// 仅当 `canvas.items` 与 `canvas.next_step` 仍与该快照完全一致时，撤销优先回退图像级历史，
+    /// 避免 `AnnotationCanvas::undo` 在无内部快照时退化为逐条弹出标注。
+    canvas_items_without_history: Option<(Vec<Annotation>, u32)>,
 }
 
 impl ImageEditorDoc {
@@ -276,7 +288,20 @@ impl ImageEditorDoc {
             crop_rect: None,
             image_undo: Vec::new(),
             image_redo: Vec::new(),
+            canvas_items_without_history: None,
         }
+    }
+
+    /// 打开历史可编辑会话：在原始帧上恢复已提交标注与下一个序号，供继续编辑。
+    pub fn new_with_session(
+        frame: CapturedFrame,
+        annotations: Vec<Annotation>,
+        next_step: u32,
+    ) -> Self {
+        let mut doc = Self::new(frame);
+        doc.canvas.items = annotations;
+        doc.canvas.next_step = next_step;
+        doc
     }
 
     pub fn width(&self) -> u32 {
@@ -434,6 +459,7 @@ impl ImageEditorDoc {
 
         self.frame = next_frame;
         self.canvas.clear_annotations();
+        self.canvas_items_without_history = None;
         self.strip = None;
         self.crop_rect = None;
         self.frame_epoch = self.frame_epoch.wrapping_add(1);
@@ -448,10 +474,26 @@ impl ImageEditorDoc {
         !self.canvas.redo_stack.is_empty() || !self.image_redo.is_empty()
     }
 
-    pub fn undo(&mut self) -> bool {
-        if self.canvas.undo() {
-            return true;
-        }
+    /// 画布是否存在未提交的绘制草稿或文字编辑态（此时撤销应先由画布自身处理）。
+    fn canvas_has_inflight_edit(&self) -> bool {
+        let c = &self.canvas;
+        c.draft.is_some()
+            || c.polyline_draft.is_some()
+            || c.eraser_rect.is_some()
+            || c.is_editing_text()
+    }
+
+    /// 画布标注是否仍与“图像变换后回填、无画布内部历史”的快照完全一致。
+    fn canvas_matches_synced_snapshot(&self) -> bool {
+        self.canvas_items_without_history
+            .as_ref()
+            .is_some_and(|(items, next_step)| {
+                *next_step == self.canvas.next_step && *items == self.canvas.items
+            })
+    }
+
+    /// 弹出一份图像撤销快照并原子恢复其中的帧、标注与下一个序号。
+    fn undo_image_snapshot(&mut self) -> bool {
         let Some(prev) = self.image_undo.pop() else {
             return false;
         };
@@ -468,10 +510,28 @@ impl ImageEditorDoc {
         self.canvas.clear_annotations();
         self.canvas.items = prev.items;
         self.canvas.next_step = prev.next_step;
+        self.canvas_items_without_history =
+            Some((self.canvas.items.clone(), self.canvas.next_step));
         self.strip = None;
         self.crop_rect = None;
         self.frame_epoch = self.frame_epoch.wrapping_add(1);
         true
+    }
+
+    pub fn undo(&mut self) -> bool {
+        // 图像变换回填的标注没有画布内部快照：在标注未被改动时优先整体回退图像变换。
+        if !self.canvas_has_inflight_edit() && self.canvas_matches_synced_snapshot() {
+            if self.undo_image_snapshot() {
+                return true;
+            }
+            // 图像撤销栈已空：清除同步标记，退回画布既有撤销行为。
+            self.canvas_items_without_history = None;
+            return self.canvas.undo();
+        }
+        if self.canvas.undo() {
+            return true;
+        }
+        self.undo_image_snapshot()
     }
 
     pub fn redo(&mut self) -> bool {
@@ -494,10 +554,103 @@ impl ImageEditorDoc {
         self.canvas.clear_annotations();
         self.canvas.items = next.items;
         self.canvas.next_step = next.next_step;
+        self.canvas_items_without_history =
+            Some((self.canvas.items.clone(), self.canvas.next_step));
         self.strip = None;
         self.crop_rect = None;
         self.frame_epoch = self.frame_epoch.wrapping_add(1);
         true
+    }
+
+    /// 统一提交一次图像级几何变换（旋转/翻转/扩展）：
+    /// 先提交正在编辑的文字/折线草稿，像素变换失败时保持全部状态不变并返回 `false`；
+    /// 成功时把变换前的帧与标注压入图像撤销栈、同步变换矢量标注坐标，并重置画布内部撤销历史。
+    fn commit_geometry_change(
+        &mut self,
+        build_frame: impl FnOnce(&CapturedFrame) -> Result<CapturedFrame, String>,
+        transform_items: impl FnOnce(&mut [Annotation]),
+    ) -> bool {
+        self.canvas.commit_text();
+        self.canvas.commit_polyline();
+        let Ok(next_frame) = build_frame(&self.frame) else {
+            return false;
+        };
+        let items_before = self.canvas.items.clone();
+        let next_step = self.canvas.next_step;
+        let mut next_items = items_before.clone();
+        transform_items(&mut next_items);
+
+        if self.image_undo.len() >= MAX_IMAGE_UNDO {
+            self.image_undo.remove(0);
+        }
+        self.image_undo.push(ImageSnapshot {
+            frame: self.frame.clone(),
+            items: items_before,
+            next_step,
+        });
+        self.image_redo.clear();
+
+        self.frame = next_frame;
+        self.canvas.clear_annotations();
+        self.canvas.items = next_items;
+        self.canvas.next_step = next_step;
+        self.canvas_items_without_history = Some((self.canvas.items.clone(), next_step));
+        self.strip = None;
+        self.crop_rect = None;
+        self.frame_epoch = self.frame_epoch.wrapping_add(1);
+        true
+    }
+
+    /// 顺时针旋转 90°：像素与全部矢量标注同步旋转，可整体撤销。
+    pub fn rotate_cw(&mut self) -> bool {
+        let (w, h) = (self.width(), self.height());
+        self.commit_geometry_change(pureshot_core::rotate90_cw, |items| {
+            rotate_annotations_90_cw(items, w, h);
+        })
+    }
+
+    /// 逆时针旋转 90°：像素与全部矢量标注同步旋转，可整体撤销。
+    pub fn rotate_ccw(&mut self) -> bool {
+        let (w, h) = (self.width(), self.height());
+        self.commit_geometry_change(pureshot_core::rotate90_ccw, |items| {
+            rotate_annotations_90_ccw(items, w, h);
+        })
+    }
+
+    /// 水平翻转（左右镜像）：像素与全部矢量标注同步镜像，可整体撤销。
+    pub fn flip_horizontal(&mut self) -> bool {
+        let w = self.width();
+        self.commit_geometry_change(pureshot_core::flip_horizontal, |items| {
+            flip_annotations_horizontal(items, w);
+        })
+    }
+
+    /// 垂直翻转（上下镜像）：像素与全部矢量标注同步镜像，可整体撤销。
+    pub fn flip_vertical(&mut self) -> bool {
+        let h = self.height();
+        self.commit_geometry_change(pureshot_core::flip_vertical, |items| {
+            flip_annotations_vertical(items, h);
+        })
+    }
+
+    /// 向下扩展 `EXTEND_STRIP_PX` 像素白色条带（条带扩展），原图与标注位置不变，可整体撤销。
+    pub fn extend_rows(&mut self) -> bool {
+        self.commit_geometry_change(
+            |frame| {
+                pureshot_core::extend_canvas(frame, 0, 0, 0, EXTEND_STRIP_PX, EXTEND_BACKGROUND)
+            },
+            |_| {},
+        )
+    }
+
+    /// 向右扩展 `EXTEND_STRIP_PX` 像素白色条带（条带扩展），原图与标注位置不变，可整体撤销。
+    pub fn extend_columns(&mut self) -> bool {
+        self.commit_geometry_change(
+            |frame| {
+                pureshot_core::extend_canvas(frame, 0, 0, EXTEND_STRIP_PX, 0, EXTEND_BACKGROUND)
+            },
+            |_| {},
+        )
     }
 
     /// 先完成当前草稿，再导出包含全部矢量标注的原始分辨率图像帧。
@@ -949,6 +1102,54 @@ mod tests {
     }
 
     #[test]
+    fn new_with_session_restores_annotations_and_export_matches_manual_composite() {
+        use crate::canvas::{ArrowStyle, LineStyle, ShapeKind};
+        use pureshot_core::Rgba;
+
+        let mut raw = make_test_frame(120, 80);
+        raw.bounds = PhysicalRect::new(0, 0, 120, 80);
+        let color = Rgba::new(0xD9, 0x4B, 0x38, 0xFF);
+        let annotations = vec![
+            Annotation::Shape {
+                kind: ShapeKind::Rect,
+                rect: PhysicalRect::new(20, 15, 50, 35),
+                color,
+                thickness: 4.0,
+                line_style: LineStyle::Solid,
+                filled: true,
+                corner_radius: 0.0,
+            },
+            Annotation::Arrow {
+                start: PhysicalPoint::new(10, 10),
+                end: PhysicalPoint::new(95, 65),
+                control: None,
+                color,
+                thickness: 3.0,
+                style: ArrowStyle::FilledSingle,
+            },
+        ];
+
+        let mut doc = ImageEditorDoc::new_with_session(raw.clone(), annotations.clone(), 7);
+        assert_eq!(doc.canvas.items, annotations);
+        assert_eq!(doc.canvas.next_step, 7);
+        assert_eq!(doc.frame.bounds, PhysicalRect::new(0, 0, 120, 80));
+        assert_eq!(doc.orig_origin, PhysicalPoint::new(0, 0));
+
+        let exported = doc.export_frame();
+        let mut expected = raw.clone();
+        let mut reference = AnnotationCanvas::default();
+        reference.items = annotations;
+        reference.next_step = 7;
+        reference.composite_onto_frame(&mut expected);
+        assert_ne!(
+            expected.bgra, raw.bgra,
+            "restored annotations must visibly change exported pixels"
+        );
+        assert_eq!(exported.bgra, expected.bgra);
+        assert_eq!(exported.bounds, expected.bounds);
+    }
+
+    #[test]
     fn export_frame_finishes_draft_when_items_already_exist() {
         let mut doc = ImageEditorDoc::new(make_test_frame(100, 80));
         doc.select_tool(Some(EditorTool::Annotate(ToolKind::Step)));
@@ -973,5 +1174,304 @@ mod tests {
         assert!(doc.canvas.draft.is_none());
         assert_eq!(doc.canvas.items.len(), 2);
         assert_eq!(actual.bgra, expected.bgra);
+    }
+
+    fn step_center(doc: &ImageEditorDoc, idx: usize) -> PhysicalPoint {
+        match &doc.canvas.items[idx] {
+            Annotation::Step { center, .. } => *center,
+            other => panic!("expected step annotation, got {other:?}"),
+        }
+    }
+
+    fn pixel_bgra(frame: &CapturedFrame, x: u32, y: u32) -> [u8; 4] {
+        let off = ((y * frame.width() + x) * 4) as usize;
+        [
+            frame.bgra[off],
+            frame.bgra[off + 1],
+            frame.bgra[off + 2],
+            frame.bgra[off + 3],
+        ]
+    }
+
+    fn draw_step(doc: &mut ImageEditorDoc, at: PhysicalPoint) {
+        doc.select_tool(Some(EditorTool::Annotate(ToolKind::Step)));
+        doc.canvas.begin_draw(at);
+    }
+
+    #[test]
+    fn rotate_cw_transforms_pixels_and_annotations_and_undo_redo_atomically() {
+        let mut doc = ImageEditorDoc::new(make_test_frame(100, 80));
+        let original_frame = doc.frame.clone();
+        draw_step(&mut doc, PhysicalPoint::new(30, 30));
+        let original_items = doc.canvas.items.clone();
+
+        assert!(doc.rotate_cw());
+        assert_eq!((doc.width(), doc.height()), (80, 100));
+        assert_eq!(doc.frame.bounds, PhysicalRect::new(0, 0, 80, 100));
+        // 源图 100x80：顺时针 (x, y) -> (80 - y, x)，(30, 30) -> (50, 30)
+        assert_eq!(step_center(&doc, 0), PhysicalPoint::new(50, 30));
+        // 像素与纯函数一致：旧 (0, 0) 位于新 (79, 0)
+        let rotated = pureshot_core::rotate90_cw(&original_frame).unwrap();
+        assert_eq!(doc.frame.bgra, rotated.bgra);
+        assert_eq!(
+            pixel_bgra(&doc.frame, 79, 0),
+            pixel_bgra(&original_frame, 0, 0)
+        );
+
+        assert!(doc.undo());
+        assert_eq!((doc.width(), doc.height()), (100, 80));
+        assert_eq!(doc.frame.bgra, original_frame.bgra);
+        assert_eq!(doc.canvas.items, original_items);
+        assert_eq!(step_center(&doc, 0), PhysicalPoint::new(30, 30));
+
+        assert!(doc.redo());
+        assert_eq!((doc.width(), doc.height()), (80, 100));
+        assert_eq!(doc.frame.bgra, rotated.bgra);
+        assert_eq!(step_center(&doc, 0), PhysicalPoint::new(50, 30));
+    }
+
+    #[test]
+    fn rotate_undo_prefers_whole_image_over_canvas_fallback_pop() {
+        let mut doc = ImageEditorDoc::new(make_test_frame(100, 80));
+        let original_frame = doc.frame.clone();
+        draw_step(&mut doc, PhysicalPoint::new(30, 30));
+        let original_items = doc.canvas.items.clone();
+
+        // 旋转前已有画布内部撤销历史（绘制 Step 时压入）；旋转后该历史必须失效，
+        // 第一次撤销应整体回到旋转前，而不是只弹出画布最后一项。
+        assert!(doc.rotate_cw());
+        assert!(doc.undo());
+        assert_eq!((doc.width(), doc.height()), (100, 80));
+        assert_eq!(doc.frame.bgra, original_frame.bgra);
+        assert_eq!(doc.canvas.items, original_items);
+
+        // 变换后再画一笔：撤销先撤新标注，再撤销旋转整体，最后才退回画布旧行为。
+        assert!(doc.redo());
+        draw_step(&mut doc, PhysicalPoint::new(10, 10));
+        assert_eq!(doc.canvas.items.len(), 2);
+        assert!(doc.undo());
+        assert_eq!((doc.width(), doc.height()), (80, 100));
+        assert_eq!(doc.canvas.items.len(), 1);
+        assert_eq!(step_center(&doc, 0), PhysicalPoint::new(50, 30));
+        assert!(doc.undo());
+        assert_eq!((doc.width(), doc.height()), (100, 80));
+        assert_eq!(doc.frame.bgra, original_frame.bgra);
+        assert_eq!(doc.canvas.items, original_items);
+        assert!(doc.redo());
+        assert_eq!((doc.width(), doc.height()), (80, 100));
+        assert_eq!(doc.canvas.items.len(), 1);
+    }
+
+    #[test]
+    fn consecutive_rotations_undo_and_redo_one_by_one() {
+        let mut doc = ImageEditorDoc::new(make_test_frame(100, 80));
+        assert!(doc.rotate_cw());
+        assert!(doc.rotate_cw());
+        assert_eq!((doc.width(), doc.height()), (100, 80));
+
+        assert!(doc.undo());
+        assert_eq!((doc.width(), doc.height()), (80, 100));
+        assert!(doc.undo());
+        assert_eq!((doc.width(), doc.height()), (100, 80));
+        // 已回退到最初状态，没有图像历史也没有标注，不能再撤销。
+        assert!(!doc.undo());
+
+        assert!(doc.redo());
+        assert_eq!((doc.width(), doc.height()), (80, 100));
+        assert!(doc.redo());
+        assert_eq!((doc.width(), doc.height()), (100, 80));
+    }
+
+    #[test]
+    fn rotate_ccw_and_flips_transform_and_round_trip() {
+        use crate::canvas::ArrowStyle;
+        use pureshot_core::{flip_horizontal, flip_vertical};
+
+        let mut raw = make_test_frame(60, 40);
+        raw.bounds = PhysicalRect::new(0, 0, 60, 40);
+        let arrow = Annotation::Arrow {
+            start: PhysicalPoint::new(10, 5),
+            end: PhysicalPoint::new(50, 35),
+            control: Some(PhysicalPoint::new(30, 10)),
+            color: Rgba::new(0xD9, 0x4B, 0x38, 0xFF),
+            thickness: 3.0,
+            style: ArrowStyle::OpenSingle,
+        };
+        let mut doc = ImageEditorDoc::new_with_session(raw.clone(), vec![arrow.clone()], 4);
+        let expected_source = doc.frame.clone();
+
+        // 逆时针：(x, y) -> (y, 60 - x)
+        assert!(doc.rotate_ccw());
+        assert_eq!((doc.width(), doc.height()), (40, 60));
+        match &doc.canvas.items[0] {
+            Annotation::Arrow {
+                start,
+                end,
+                control,
+                ..
+            } => {
+                assert_eq!(*start, PhysicalPoint::new(5, 50));
+                assert_eq!(*end, PhysicalPoint::new(35, 10));
+                assert_eq!(*control, Some(PhysicalPoint::new(10, 30)));
+            }
+            other => panic!("arrow expected, got {other:?}"),
+        }
+        assert_eq!(
+            doc.frame.bgra,
+            pureshot_core::rotate90_ccw(&expected_source).unwrap().bgra
+        );
+        assert_eq!(doc.canvas.next_step, 4);
+
+        assert!(doc.undo());
+        assert_eq!((doc.width(), doc.height()), (60, 40));
+        assert_eq!(doc.canvas.items, vec![arrow.clone()]);
+
+        // 水平翻转：x -> 60 - x
+        let before_flip_h = doc.frame.clone();
+        assert!(doc.flip_horizontal());
+        assert_eq!(
+            doc.frame.bgra,
+            flip_horizontal(&before_flip_h).unwrap().bgra
+        );
+        match &doc.canvas.items[0] {
+            Annotation::Arrow {
+                start,
+                end,
+                control,
+                ..
+            } => {
+                assert_eq!(*start, PhysicalPoint::new(50, 5));
+                assert_eq!(*end, PhysicalPoint::new(10, 35));
+                assert_eq!(*control, Some(PhysicalPoint::new(30, 10)));
+            }
+            other => panic!("arrow expected, got {other:?}"),
+        }
+        // 再翻转一次恢复原标注
+        assert!(doc.flip_horizontal());
+        assert_eq!(doc.canvas.items, vec![arrow.clone()]);
+
+        // 垂直翻转：y -> 40 - y
+        let before_flip_v = doc.frame.clone();
+        assert!(doc.flip_vertical());
+        assert_eq!(doc.frame.bgra, flip_vertical(&before_flip_v).unwrap().bgra);
+        match &doc.canvas.items[0] {
+            Annotation::Arrow {
+                start,
+                end,
+                control,
+                ..
+            } => {
+                assert_eq!(*start, PhysicalPoint::new(10, 35));
+                assert_eq!(*end, PhysicalPoint::new(50, 5));
+                assert_eq!(*control, Some(PhysicalPoint::new(30, 30)));
+            }
+            other => panic!("arrow expected, got {other:?}"),
+        }
+        assert!(doc.flip_vertical());
+        assert_eq!(doc.canvas.items, vec![arrow]);
+    }
+
+    #[test]
+    fn extend_rows_and_columns_add_white_strips_and_keep_annotations() {
+        use crate::canvas::ArrowStyle;
+
+        let mut doc = ImageEditorDoc::new(make_test_frame(20, 10));
+        let original_frame = doc.frame.clone();
+        let arrow = Annotation::Arrow {
+            start: PhysicalPoint::new(2, 3),
+            end: PhysicalPoint::new(15, 7),
+            control: None,
+            color: Rgba::new(0xD9, 0x4B, 0x38, 0xFF),
+            thickness: 2.0,
+            style: ArrowStyle::OpenSingle,
+        };
+        doc.canvas.items = vec![arrow.clone()];
+        doc.canvas.next_step = 5;
+
+        assert!(doc.extend_rows());
+        assert_eq!((doc.width(), doc.height()), (20, 10 + EXTEND_STRIP_PX));
+        assert_eq!(
+            doc.frame.bounds,
+            PhysicalRect::new(0, 0, 20, 10 + EXTEND_STRIP_PX)
+        );
+        assert_eq!(doc.canvas.items, vec![arrow.clone()]);
+        // 原像素保留在顶部，底部 32 行全部填充白色
+        for y in 0..10u32 {
+            for x in 0..20u32 {
+                assert_eq!(
+                    pixel_bgra(&doc.frame, x, y),
+                    pixel_bgra(&original_frame, x, y)
+                );
+            }
+        }
+        for y in 10..(10 + EXTEND_STRIP_PX) {
+            for x in 0..20u32 {
+                assert_eq!(pixel_bgra(&doc.frame, x, y), [255, 255, 255, 255]);
+            }
+        }
+
+        assert!(doc.extend_columns());
+        let w_after_rows = 20u32;
+        let h_after_rows = 10 + EXTEND_STRIP_PX;
+        let w_after_cols = w_after_rows + EXTEND_STRIP_PX;
+        assert_eq!((doc.width(), doc.height()), (w_after_cols, h_after_rows));
+        for y in 0..h_after_rows {
+            for x in w_after_rows..w_after_cols {
+                assert_eq!(pixel_bgra(&doc.frame, x, y), [255, 255, 255, 255]);
+            }
+            if y < 10 {
+                // 原图区域（未扩展行/列）逐像素保持原值
+                for x in 0..20u32 {
+                    assert_eq!(
+                        pixel_bgra(&doc.frame, x, y),
+                        pixel_bgra(&original_frame, x, y)
+                    );
+                }
+            } else {
+                // 先扩展的行与新扩展列都是白色
+                for x in 0..w_after_rows {
+                    assert_eq!(pixel_bgra(&doc.frame, x, y), [255, 255, 255, 255]);
+                }
+            }
+        }
+        assert_eq!(doc.canvas.items, vec![arrow.clone()]);
+        assert_eq!(doc.canvas.next_step, 5);
+
+        // 导出帧恢复原始全局原点，尺寸包含扩展条带
+        let exported = doc.export_frame();
+        assert_eq!(
+            exported.bounds,
+            PhysicalRect::new(100, 50, w_after_cols, h_after_rows)
+        );
+
+        // 撤销/重做按整体扩展步进
+        assert!(doc.undo());
+        assert_eq!((doc.width(), doc.height()), (w_after_rows, h_after_rows));
+        assert!(doc.undo());
+        assert_eq!((doc.width(), doc.height()), (20, 10));
+        assert_eq!(doc.frame.bgra, original_frame.bgra);
+        assert!(doc.redo());
+        assert_eq!((doc.width(), doc.height()), (w_after_rows, h_after_rows));
+    }
+
+    #[test]
+    fn transform_failure_leaves_state_untouched() {
+        let broken = CapturedFrame {
+            bounds: PhysicalRect::new(0, 0, 100, 80),
+            bgra: vec![0u8; 16],
+        };
+        let mut doc = ImageEditorDoc::new(broken);
+        assert!(!doc.rotate_cw());
+        assert!(!doc.rotate_ccw());
+        assert!(!doc.flip_horizontal());
+        assert!(!doc.flip_vertical());
+        assert!(!doc.extend_rows());
+        assert!(!doc.extend_columns());
+        assert_eq!((doc.width(), doc.height()), (100, 80));
+        assert!(!doc.can_undo());
+        assert!(!doc.can_redo());
+        assert!(doc.canvas.items.is_empty());
+        // 失败变换不会推进帧版本，也不会压入图像撤销栈
+        assert_eq!(doc.frame_epoch, 1);
     }
 }

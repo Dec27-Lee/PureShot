@@ -1,9 +1,10 @@
 use std::mem::size_of;
+use std::path::PathBuf;
 use std::ptr::copy_nonoverlapping;
 
 use pureshot_core::{CapturedFrame, PhysicalRect};
 use windows::core::w;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{GlobalFree, BOOL, HANDLE, HGLOBAL, HWND, POINT};
 use windows::Win32::Graphics::Gdi::{
     BITMAPINFOHEADER, BITMAPV5HEADER, BI_BITFIELDS, BI_RGB, LCS_GM_IMAGES,
 };
@@ -14,11 +15,13 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
+use windows::Win32::UI::Shell::DROPFILES;
 
 use crate::error::PlatformError;
 
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
 const CF_DIBV5: u32 = 17;
 const LCS_SRGB: u32 = 0x7352_4742;
 
@@ -77,6 +80,54 @@ pub fn write_text_to_clipboard(text: &str) -> Result<(), PlatformError> {
         EmptyClipboard().map_err(|e| PlatformError::Clipboard(format!("EmptyClipboard: {e}")))?;
     }
     set_clipboard_bytes(CF_UNICODETEXT, bytes)
+}
+
+/// 构造 `CF_HDROP` 剪贴板数据：`DROPFILES` 头 + UTF-16 路径（NUL 分隔、末尾额外 NUL）。
+///
+/// 纯函数，空列表返回空 `Vec`；供测试与 [`write_files_to_clipboard`] 共用。
+pub fn build_hdrop_bytes(paths: &[PathBuf]) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+
+    if paths.is_empty() {
+        return Vec::new();
+    }
+
+    let mut wide: Vec<u16> = Vec::new();
+    for path in paths {
+        wide.extend(path.as_os_str().encode_wide());
+        wide.push(0);
+    }
+    wide.push(0);
+
+    let header = size_of::<DROPFILES>();
+    let drop = DROPFILES {
+        pFiles: header as u32,
+        pt: POINT { x: 0, y: 0 },
+        fNC: BOOL(0),
+        fWide: BOOL(1),
+    };
+    let header_bytes =
+        unsafe { std::slice::from_raw_parts(&drop as *const DROPFILES as *const u8, header) };
+
+    let mut bytes = Vec::with_capacity(header + wide.len() * 2);
+    bytes.extend_from_slice(header_bytes);
+    for unit in wide {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+/// 把文件路径以 `CF_HDROP` 写入剪贴板，可被资源管理器 / 飞书 / 微信粘贴为文件。
+pub fn write_files_to_clipboard(paths: &[PathBuf]) -> Result<(), PlatformError> {
+    if paths.is_empty() {
+        return Err(PlatformError::Clipboard("没有可复制的文件".into()));
+    }
+    let data = build_hdrop_bytes(paths);
+    let _guard = ClipboardGuard::open()?;
+    unsafe {
+        EmptyClipboard().map_err(|e| PlatformError::Clipboard(format!("EmptyClipboard: {e}")))?;
+    }
+    set_clipboard_bytes(CF_HDROP, &data)
 }
 
 /// 读取剪贴板内容（优先位图，其次 Unicode 文本），用于一键贴图。
@@ -270,4 +321,102 @@ fn build_dibv5_bytes(frame: &CapturedFrame) -> Vec<u8> {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::ffi::OsStrExt;
+
+    const HEADER_LEN: usize = 20;
+
+    fn header_u32(bytes: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("4 bytes"))
+    }
+
+    fn payload_units(bytes: &[u8]) -> Vec<u16> {
+        bytes[HEADER_LEN..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk))
+            .collect()
+    }
+
+    #[test]
+    fn build_hdrop_bytes_empty_list_returns_empty() {
+        assert!(build_hdrop_bytes(&[]).is_empty());
+    }
+
+    #[test]
+    fn build_hdrop_bytes_single_path_header_and_utf16_payload() {
+        assert_eq!(size_of::<DROPFILES>(), HEADER_LEN);
+        let path = PathBuf::from(r"C:\shots\one.png");
+        let bytes = build_hdrop_bytes(std::slice::from_ref(&path));
+
+        assert_eq!(header_u32(&bytes, 0), HEADER_LEN as u32); // pFiles 偏移
+        assert_eq!(header_u32(&bytes, 4), 0); // pt.x
+        assert_eq!(header_u32(&bytes, 8), 0); // pt.y
+        assert_eq!(header_u32(&bytes, 12), 0); // fNC = FALSE
+        assert_eq!(header_u32(&bytes, 16), 1); // fWide = TRUE
+
+        let mut expected: Vec<u16> = path.as_os_str().encode_wide().collect();
+        expected.push(0);
+        expected.push(0);
+        assert_eq!(payload_units(&bytes), expected);
+        assert_eq!(bytes.len(), HEADER_LEN + expected.len() * 2);
+        assert_eq!(&bytes[bytes.len() - 4..], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn build_hdrop_bytes_multiple_paths_split_by_nul_and_end_with_double_nul() {
+        let first = PathBuf::from(r"C:\shots\first.png");
+        let second = PathBuf::from(r"C:\shots\second shot.jpg");
+        let bytes = build_hdrop_bytes(&[first.clone(), second.clone()]);
+
+        assert_eq!(header_u32(&bytes, 0), HEADER_LEN as u32);
+        assert_eq!(header_u32(&bytes, 16), 1);
+
+        let mut expected: Vec<u16> = first.as_os_str().encode_wide().collect();
+        expected.push(0);
+        expected.extend(second.as_os_str().encode_wide());
+        expected.push(0);
+        expected.push(0);
+        let units = payload_units(&bytes);
+        assert_eq!(units, expected);
+        assert_eq!(bytes.len(), HEADER_LEN + expected.len() * 2);
+
+        let nul_positions: Vec<usize> = units
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, unit)| (*unit == 0).then_some(idx))
+            .collect();
+        assert_eq!(nul_positions.len(), 3);
+        assert_eq!(
+            &nul_positions[1..],
+            &[units.len() - 2, units.len() - 1],
+            "末尾应为双 NUL"
+        );
+        assert_ne!(units[units.len() - 3], 0);
+    }
+
+    #[test]
+    fn build_hdrop_bytes_encodes_chinese_paths_as_utf16() {
+        let path = PathBuf::from(r"C:\截图\测试 图片.png");
+        let bytes = build_hdrop_bytes(std::slice::from_ref(&path));
+
+        let units = payload_units(&bytes);
+        let mut expected: Vec<u16> = path.as_os_str().encode_wide().collect();
+        expected.push(0);
+        expected.push(0);
+        assert_eq!(units, expected);
+        assert!(units.contains(&('截' as u16)));
+        assert!(units.contains(&('图' as u16)));
+        assert_eq!(
+            String::from_utf16(&units[..units.len() - 2]).expect("valid utf16"),
+            r"C:\截图\测试 图片.png"
+        );
+        assert_eq!(bytes.len(), HEADER_LEN + units.len() * 2);
+        assert_eq!(&bytes[bytes.len() - 4..], &[0, 0, 0, 0]);
+    }
 }

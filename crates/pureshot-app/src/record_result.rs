@@ -60,6 +60,7 @@ use crate::theme::{
     ACCENT, ACCENT_HOVER, ACCENT_SOFT, DANGER, TEXT_MUTED, TOOLBAR_BG, TOOLBAR_BORDER,
     TOOLBAR_HOVER, TOOLBAR_ICON_DISABLED, WHITE,
 };
+use crate::toast::{show_message_for_window, ToastTone};
 
 const CARD_CLASS: windows::core::PCWSTR = w!("PureShot.RecordResultWindow");
 static REGISTER_CARD: Once = Once::new();
@@ -257,7 +258,6 @@ struct CardState {
     timeline_bgra: Vec<u8>,
     hovered: Option<CardAction>,
     tracking: bool,
-    copied: bool,
     is_mp4: bool,
     duration_ms: u64,
     position_ms: u64,
@@ -280,6 +280,7 @@ struct CardState {
     scrub_resume: bool,
     last_scrub_seek: Option<Instant>,
     export: Option<ClipExport>,
+    /// 持久状态说明（如「GIF 不支持预览与剪辑」）；一次性操作反馈走悬浮气泡。
     status: Option<String>,
 }
 
@@ -320,7 +321,6 @@ impl CardState {
             ],
             hovered: None,
             tracking: false,
-            copied: false,
             is_mp4,
             duration_ms,
             position_ms: 0,
@@ -613,7 +613,6 @@ fn apply_range_action(st: &mut CardState, action: CardAction) {
             if st.in_ms >= st.out_ms {
                 st.out_ms = st.duration_ms;
             }
-            st.status = None;
         }
         CardAction::SetOut => {
             let position = st.position_ms.min(st.duration_ms);
@@ -621,12 +620,10 @@ fn apply_range_action(st: &mut CardState, action: CardAction) {
             if st.out_ms <= st.in_ms {
                 st.in_ms = 0;
             }
-            st.status = None;
         }
         CardAction::ResetRange => {
             st.in_ms = 0;
             st.out_ms = st.duration_ms;
-            st.status = None;
         }
         _ => {}
     }
@@ -904,7 +901,11 @@ fn start_preview_with_width(st: &mut CardState, target: u32) {
         });
     if spawned.is_err() {
         st.preview_pending = false;
-        st.status = Some("无法预览：预览线程启动失败".into());
+        show_message_for_window(
+            st.hwnd,
+            "无法预览：预览线程启动失败".into(),
+            ToastTone::Error,
+        );
     }
 }
 
@@ -964,7 +965,6 @@ fn adopt_preview_result(st: &mut CardState) {
                 }
             }
             st.duration_ms = duration;
-            st.status = None;
             if let Some((position, playing)) = st.reopen_restore.take() {
                 // 窗口放大触发的重开：保留用户当前位置与播放状态，入/出点只做夹取。
                 let position = position.min(duration);
@@ -975,7 +975,11 @@ fn adopt_preview_result(st: &mut CardState) {
                 session.request_seek(position);
                 if playing {
                     if let Err(err) = session.play() {
-                        st.status = Some(format!("无法开始播放：{err}"));
+                        show_message_for_window(
+                            st.hwnd,
+                            format!("无法开始播放：{err}"),
+                            ToastTone::Error,
+                        );
                     }
                 }
                 st.was_playing = session.is_playing();
@@ -990,7 +994,11 @@ fn adopt_preview_result(st: &mut CardState) {
                     }
                     Err(err) => {
                         st.was_playing = false;
-                        st.status = Some(format!("无法开始播放：{err}"));
+                        show_message_for_window(
+                            st.hwnd,
+                            format!("无法开始播放：{err}"),
+                            ToastTone::Error,
+                        );
                     }
                 }
             }
@@ -1000,10 +1008,18 @@ fn adopt_preview_result(st: &mut CardState) {
             }
         }
         Some(Err(err)) => {
-            st.status = Some(format!("无法预览，可用系统播放器打开：{err}"));
+            show_message_for_window(
+                st.hwnd,
+                format!("无法预览，可用系统播放器打开：{err}"),
+                ToastTone::Error,
+            );
         }
         None => {
-            st.status = Some("无法预览，可用系统播放器打开".into());
+            show_message_for_window(
+                st.hwnd,
+                "无法预览，可用系统播放器打开".into(),
+                ToastTone::Error,
+            );
         }
     }
 }
@@ -1484,9 +1500,6 @@ fn status_text(st: &CardState) -> String {
     }
     if let Some(status) = &st.status {
         return status.clone();
-    }
-    if st.copied {
-        return "已复制到剪贴板".into();
     }
     let mut text = format!("{} · {}", st.name, st.meta);
     if st.session.is_some() && (st.in_ms > 0 || st.out_ms < st.duration_ms) {
@@ -1985,9 +1998,10 @@ fn toggle_playback(st: &mut CardState) -> Option<PathBuf> {
             match session.play() {
                 Ok(()) => {
                     st.was_playing = session.is_playing();
-                    st.status = None;
                 }
-                Err(err) => st.status = Some(format!("播放失败：{err}")),
+                Err(err) => {
+                    show_message_for_window(st.hwnd, format!("播放失败：{err}"), ToastTone::Error);
+                }
             }
         }
         None
@@ -2007,7 +2021,6 @@ fn seek_to(st: &mut CardState, target_ms: u64) {
     session.request_seek(target);
     st.position_ms = target;
     st.last_timer_pos = target;
-    st.status = None;
 }
 
 fn start_clip_export(st: &mut CardState) {
@@ -2017,11 +2030,8 @@ fn start_clip_export(st: &mut CardState) {
         st.export.is_some(),
         valid_clip_range(st.in_ms, st.out_ms, st.duration_ms),
     ) {
-        st.status = Some(
-            disabled_hint(st, CardAction::SaveClip)
-                .unwrap_or("当前状态不能导出剪辑")
-                .into(),
-        );
+        let hint = disabled_hint(st, CardAction::SaveClip).unwrap_or("当前状态不能导出剪辑");
+        show_message_for_window(st.hwnd, hint.into(), ToastTone::Info);
         return;
     }
 
@@ -2092,10 +2102,13 @@ fn start_clip_export(st: &mut CardState) {
                 progress: 0,
                 resume_playback,
             });
-            st.status = None;
         }
         Err(err) => {
-            st.status = Some(format!("无法启动导出线程：{err}"));
+            show_message_for_window(
+                st.hwnd,
+                format!("无法启动导出线程：{err}"),
+                ToastTone::Error,
+            );
             if resume_playback {
                 if let Some(session) = st.session.as_mut() {
                     let _ = session.play();
@@ -2119,10 +2132,14 @@ fn finish_clip_export(st: &mut CardState) {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
-            st.status = Some(format!("已保存剪辑：{name}"));
+            show_message_for_window(st.hwnd, format!("已保存剪辑：{name}"), ToastTone::Success);
         }
-        Some(Err(message)) => st.status = Some(message),
-        None => st.status = Some("导出已结束".into()),
+        Some(Err(message)) => {
+            show_message_for_window(st.hwnd, message, ToastTone::Error);
+        }
+        None => {
+            show_message_for_window(st.hwnd, "导出已结束".into(), ToastTone::Info);
+        }
     }
     if export.resume_playback {
         if let Some(session) = st.session.as_mut() {
@@ -2183,8 +2200,7 @@ fn handle_click(hwnd: HWND, pt: PhysicalPoint) {
         };
         if !action_enabled(st, action) {
             if let Some(hint) = disabled_hint(st, action) {
-                st.status = Some(hint.into());
-                changed = true;
+                show_message_for_window(hwnd, hint.into(), ToastTone::Info);
             }
             return;
         }
@@ -2205,7 +2221,7 @@ fn handle_click(hwnd: HWND, pt: PhysicalPoint) {
                 if let Some(export) = &st.export {
                     export.cancel.store(true, Ordering::Relaxed);
                 }
-                st.status = Some("正在取消导出…".into());
+                show_message_for_window(hwnd, "正在取消导出…".into(), ToastTone::Info);
                 changed = true;
             }
             CardAction::Reveal => reveal = Some(st.path.clone()),
@@ -2223,16 +2239,14 @@ fn handle_click(hwnd: HWND, pt: PhysicalPoint) {
     if let Some(path) = copy {
         if copy_file_to_clipboard(hwnd, &path) {
             close_card();
+            // 窗口已销毁，改按鼠标所在屏幕定位。
             crate::toast::show_message("已复制到剪贴板".into(), crate::toast::ToastTone::Success);
         } else {
-            ACTIVE_CARD.with(|slot| {
-                let mut slot = slot.borrow_mut();
-                if let Some(st) = slot.as_mut() {
-                    st.copied = false;
-                    st.status = Some("复制失败，请用「打开文件夹」".into());
-                }
-            });
-            invalidate_all(hwnd);
+            show_message_for_window(
+                hwnd,
+                "复制失败，请用「打开文件夹」".into(),
+                ToastTone::Error,
+            );
         }
     }
     if let Some(path) = external {
@@ -2454,12 +2468,12 @@ fn on_timer(hwnd: HWND) {
             if let Some(st) = slot.as_mut() {
                 st.session = None;
                 st.was_playing = false;
-                st.status = Some(message);
                 unsafe {
                     let _ = KillTimer(hwnd, TIMER_PLAYBACK);
                 }
             }
         });
+        show_message_for_window(hwnd, message, ToastTone::Info);
         invalidate_all(hwnd);
         return;
     }

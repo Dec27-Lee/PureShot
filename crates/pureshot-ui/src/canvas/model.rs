@@ -278,7 +278,7 @@ pub struct PolylineDraft {
     pub drag_start: PhysicalPoint,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Annotation {
     Shape {
         kind: ShapeKind,
@@ -352,6 +352,14 @@ pub enum Annotation {
         effect: MosaicEffect,
         strength: u32,
     },
+    /// 背景还原橡皮擦：把原始底图对应矩形/笔刷区域的像素画回，覆盖此前绘制的标注；
+    /// `mode` 为 Rect 时使用 `rect`，为 Brush 时使用 `points` + `brush_radius`。
+    Restore {
+        mode: StrokeMode,
+        rect: PhysicalRect,
+        points: Vec<PhysicalPoint>,
+        brush_radius: f32,
+    },
     Watermark {
         text: String,
         color: Rgba,
@@ -363,3 +371,6 @@ pub enum Annotation {
         offset_y: i32,
     },
 }
+
+// 标注中的 f32 字段只取有限线宽/圆角值；为满足会话解码结果等类型的 Eq 约束手动实现。
+impl Eq for Annotation {}

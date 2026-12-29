@@ -35,7 +35,11 @@ pub const CMD_IGNORE_UPDATE: usize = 1010;
 pub const CMD_DISABLE_UPDATE_NOTIFY: usize = 1011;
 pub const CMD_DELAYED_CAPTURE_BASE: usize = 1012;
 pub const CAPTURE_DELAY_SECONDS: [u32; 3] = [3, 5, 10];
+pub const CMD_OPEN_IMAGE: usize = 1030;
 pub const CMD_RECENT_COLOR_BASE: usize = 1100;
+pub const CMD_RESTORE_CLOSED_PIN_BASE: usize = 1200;
+const CLOSED_PIN_MENU_LIMIT: usize = 8;
+const CLOSED_PIN_LABEL_MAX_CHARS: usize = 60;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -122,6 +126,29 @@ impl TrayIcon {
         pins_hidden: bool,
         recent_colors: &[String],
         available_update: Option<&str>,
+    ) {
+        Self::show_context_menu_with_closed_pins(
+            hwnd,
+            capture_hotkey,
+            pin_hotkey,
+            toggle_pins_hotkey,
+            pins_hidden,
+            recent_colors,
+            available_update,
+            &[],
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_context_menu_with_closed_pins(
+        hwnd: HWND,
+        capture_hotkey: &str,
+        pin_hotkey: Option<&str>,
+        toggle_pins_hotkey: Option<&str>,
+        pins_hidden: bool,
+        recent_colors: &[String],
+        available_update: Option<&str>,
+        recent_closed_pins: &[String],
     ) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
@@ -229,6 +256,39 @@ impl TrayIcon {
                 CMD_RESTORE_PIN,
                 PCWSTR(restore_label.as_ptr()),
             );
+            if recent_closed_pins.len() > 1 {
+                if let Ok(closed_menu) = CreatePopupMenu() {
+                    for (idx, label) in recent_closed_pins
+                        .iter()
+                        .take(CLOSED_PIN_MENU_LIMIT)
+                        .enumerate()
+                    {
+                        let truncated: String =
+                            label.chars().take(CLOSED_PIN_LABEL_MAX_CHARS).collect();
+                        let item: Vec<u16> = format!("{truncated}\0").encode_utf16().collect();
+                        let _ = AppendMenuW(
+                            closed_menu,
+                            MF_STRING,
+                            CMD_RESTORE_CLOSED_PIN_BASE + idx,
+                            PCWSTR(item.as_ptr()),
+                        );
+                    }
+                    let sub_label: Vec<u16> =
+                        format!("最近关闭的贴图 ({})\0", recent_closed_pins.len())
+                            .encode_utf16()
+                            .collect();
+                    if AppendMenuW(
+                        menu,
+                        MF_POPUP,
+                        closed_menu.0 as usize,
+                        PCWSTR(sub_label.as_ptr()),
+                    )
+                    .is_err()
+                    {
+                        let _ = DestroyMenu(closed_menu);
+                    }
+                }
+            }
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
@@ -256,6 +316,13 @@ impl TrayIcon {
                     );
                 }
             }
+            let open_image_label: Vec<u16> = "打开图片...\0".encode_utf16().collect();
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_OPEN_IMAGE,
+                PCWSTR(open_image_label.as_ptr()),
+            );
             let _ = AppendMenuW(menu, MF_STRING, CMD_HISTORY, PCWSTR(history_label.as_ptr()));
             let _ = AppendMenuW(
                 menu,

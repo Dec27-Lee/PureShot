@@ -7,17 +7,19 @@
 //! - 停止录制后在后台完成 MP4 尾帧封装或 GIF LZW 写入，通过 `WM_RECORD_FINISHED`
 //!   异步通知主控制器弹出非阻塞完成卡片。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use pureshot_capture::RecordingCapturer;
 use pureshot_core::{CapturedFrame, PhysicalRect};
-use pureshot_platform::local_datetime_stamp;
-use pureshot_recorder::{AudioSelection, GifRecorder, Mp4Recorder, RecordConfig, RecordFormat};
+use pureshot_recorder::audio::AudioLevels;
+use pureshot_recorder::{
+    AudioSelection, GifRecorder, Mp4Options, Mp4Recorder, RecordConfig, RecordFormat, VideoCodec,
+};
 use tracing::{error, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_USER};
@@ -100,6 +102,13 @@ impl ActiveEncoder {
             }
         }
     }
+
+    fn levels(&self) -> AudioLevels {
+        match self {
+            Self::Mp4 { recorder, .. } => recorder.levels(),
+            Self::Gif { .. } => AudioLevels::default(),
+        }
+    }
 }
 
 /// 后台录屏线程控制句柄。
@@ -107,6 +116,7 @@ pub(super) struct RecorderWorker {
     stop: Arc<AtomicBool>,
     save_on_stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    levels: Arc<Mutex<AudioLevels>>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -115,26 +125,34 @@ impl RecorderWorker {
         let stop = Arc::new(AtomicBool::new(false));
         let save_on_stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
+        let levels = Arc::new(Mutex::new(AudioLevels::default()));
 
         let stop_t = Arc::clone(&stop);
         let save_t = Arc::clone(&save_on_stop);
         let paused_t = Arc::clone(&paused);
+        let levels_t = Arc::clone(&levels);
 
         let join = thread::Builder::new()
             .name("pureshot-recorder".into())
-            .spawn(move || run_worker_loop(params, stop_t, save_t, paused_t))
+            .spawn(move || run_worker_loop(params, stop_t, save_t, paused_t, levels_t))
             .ok();
 
         Self {
             stop,
             save_on_stop,
             paused,
+            levels,
             join,
         }
     }
 
     pub(super) fn set_paused(&self, is_paused: bool) {
         self.paused.store(is_paused, Ordering::Release);
+    }
+
+    /// 最近一次编码线程从 MP4 音频采集器读取的峰值/削波；GIF 或未就绪时为默认值。
+    pub(super) fn levels(&self) -> AudioLevels {
+        self.levels.lock().map(|guard| *guard).unwrap_or_default()
     }
 
     /// 请求停止并在后台保存成品；立刻返回不阻塞 UI，保存完成后由 `WM_RECORD_FINISHED` 通知主线程。
@@ -155,31 +173,47 @@ impl Drop for RecorderWorker {
 
 fn build_record_save_path(format: RecordFormat) -> PathBuf {
     let cfg = AppConfig::load();
-    let prefix = if cfg.file_prefix.trim().is_empty() {
-        "PureShot"
-    } else {
-        cfg.file_prefix.trim()
-    };
-    let stamp = if cfg.save_name_format == "timestamp" {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs().to_string())
-            .unwrap_or_else(|_| "0".into())
-    } else {
-        local_datetime_stamp()
-    };
-    let filename = format!("{prefix}_Record_{stamp}.{}", format.extension());
-
-    let configured_dir = PathBuf::from(&cfg.save_dir);
-    if !cfg.save_dir.trim().is_empty() && std::fs::create_dir_all(&configured_dir).is_ok() {
-        return configured_dir.join(filename);
-    }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
+    let fallback_dir = std::env::var("USERPROFILE").ok().map(|profile| {
         let pics = PathBuf::from(&profile).join("Pictures");
         if pics.is_dir() {
-            return pics.join(filename);
+            pics
+        } else {
+            PathBuf::from(profile)
         }
-        return PathBuf::from(profile).join(filename);
+    });
+    build_record_save_path_with(&cfg, format, fallback_dir.as_deref())
+}
+
+/// 纯保存路径构造：按「自定义录屏目录 → 截图保存目录 → 兜底目录 → 当前目录」顺序解析目录，
+/// 文件名由录屏模板（空则沿用截图模板）展开。
+fn build_record_save_path_with(
+    cfg: &AppConfig,
+    format: RecordFormat,
+    fallback_pictures_dir: Option<&Path>,
+) -> PathBuf {
+    let filename = cfg.format_record_save_name(format.extension());
+    let try_dir = |dir: &str| -> Option<PathBuf> {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(trimmed);
+        std::fs::create_dir_all(&path).ok().map(|()| path)
+    };
+    if !cfg.record_save_dir.trim().is_empty() {
+        match try_dir(&cfg.record_save_dir) {
+            Some(dir) => return dir.join(&filename),
+            None => warn!(
+                dir = %cfg.record_save_dir,
+                "failed to create record_save_dir, falling back"
+            ),
+        }
+    }
+    if let Some(dir) = try_dir(&cfg.save_dir) {
+        return dir.join(&filename);
+    }
+    if let Some(dir) = fallback_pictures_dir {
+        return dir.join(&filename);
     }
     PathBuf::from(filename)
 }
@@ -208,19 +242,56 @@ struct EncodeParams {
     hud: Arc<InputHudShared>,
     glyphs: Arc<HudGlyphCache>,
     controller_hwnd: isize,
+    levels: Arc<Mutex<AudioLevels>>,
+}
+
+/// 从应用配置构造 MP4 编码选项（录屏编码设置持久化在 `record_*` 字段中）。
+fn mp4_options_from_config(cfg: &AppConfig) -> Mp4Options {
+    Mp4Options::from_config_values(
+        &cfg.record_codec,
+        cfg.record_hardware_encode,
+        &cfg.record_quality,
+        cfg.record_max_size,
+        &cfg.record_encoding_preset,
+    )
 }
 
 fn build_encoder(params: &EncodeParams) -> ActiveEncoder {
     match params.format {
         RecordFormat::Mp4 => {
+            let cfg = AppConfig::load();
+            let options = mp4_options_from_config(&cfg);
             let path = build_record_save_path(RecordFormat::Mp4);
-            match Mp4Recorder::create(
+            let mut created = Mp4Recorder::create_with_options(
                 &path,
                 params.rect.width,
                 params.rect.height,
                 params.fps,
                 &params.audio,
-            ) {
+                &options,
+            );
+            // H.265 初始化失败（无 HEVC MFT / 硬件不支持）时自动回退 H.264 重试。
+            if let Err(err) = &created {
+                if options.codec == VideoCodec::H265 {
+                    warn!(
+                        error = %err,
+                        "H.265 encoder init failed, falling back to H.264"
+                    );
+                    let fallback = Mp4Options {
+                        codec: VideoCodec::H264,
+                        ..options
+                    };
+                    created = Mp4Recorder::create_with_options(
+                        &path,
+                        params.rect.width,
+                        params.rect.height,
+                        params.fps,
+                        &params.audio,
+                        &fallback,
+                    );
+                }
+            }
+            match created {
                 Ok(recorder) => ActiveEncoder::Mp4 { recorder, path },
                 Err(err) => {
                     error!("MP4 recorder init failed, falling back to GIF: {err}");
@@ -311,6 +382,10 @@ fn run_encode_loop(
                     ));
                 }
                 encoder.push_frame(&frame, duration_ms);
+                let levels = encoder.levels();
+                if let Ok(mut shared) = params.levels.lock() {
+                    *shared = levels;
+                }
                 frames += 1;
                 // 归还像素缓冲给采集线程复用；接收端已关闭说明录制结束，忽略即可。
                 let _ = free_tx.send(frame.bgra);
@@ -361,6 +436,7 @@ fn run_worker_loop(
     stop: Arc<AtomicBool>,
     save_on_stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    levels: Arc<Mutex<AudioLevels>>,
 ) {
     let mut capturer = match RecordingCapturer::new(params.rect) {
         Ok(c) => c,
@@ -400,6 +476,7 @@ fn run_worker_loop(
         hud: Arc::clone(&params.hud),
         glyphs: Arc::clone(&params.glyphs),
         controller_hwnd: params.controller_hwnd,
+        levels,
     };
     let dropped_frames = Arc::new(AtomicU32::new(0));
     let encoder_save = Arc::clone(&save_on_stop);
@@ -634,5 +711,181 @@ fn post_notice(controller_hwnd: isize, notice: RecordFinishNotice) {
             WPARAM(0),
             LPARAM(payload as isize),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pureshot_recorder::AudioSource;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(".temp")
+            .join(format!(
+                "pureshot_record_save_{tag}_{}_{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn config_in(base: &Path) -> AppConfig {
+        AppConfig {
+            save_dir: base.join("pictures").to_string_lossy().into_owned(),
+            file_prefix: "Shot".into(),
+            save_name_format: "{prefix}_{datetime}".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn record_save_path_uses_and_creates_custom_record_dir() {
+        let base = temp_dir("custom");
+        let custom = base.join("records").join("nested");
+        let mut cfg = config_in(&base);
+        cfg.record_save_dir = custom.to_string_lossy().into_owned();
+
+        let path = build_record_save_path_with(&cfg, RecordFormat::Mp4, Some(base.as_path()));
+        assert_eq!(path.parent(), Some(custom.as_path()));
+        assert!(custom.is_dir(), "自定义录屏目录应自动创建");
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("Shot_"), "实际：{name}");
+        assert!(name.ends_with(".mp4"), "实际：{name}");
+        assert!(!name.contains('{'), "模板占位符必须展开：{name}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn record_save_path_falls_back_to_save_dir_when_custom_dir_fails() {
+        let base = temp_dir("fallback");
+        let blocker = base.join("blocker");
+        fs::write(&blocker, b"not a directory").unwrap();
+        let fallback_shots = base.join("shots");
+        let mut cfg = config_in(&base);
+        cfg.record_save_dir = blocker.join("records").to_string_lossy().into_owned();
+        cfg.save_dir = fallback_shots.to_string_lossy().into_owned();
+
+        let path = build_record_save_path_with(&cfg, RecordFormat::Gif, Some(base.as_path()));
+        assert_eq!(path.parent(), Some(fallback_shots.as_path()));
+        assert!(fallback_shots.is_dir(), "回退到 save_dir 时应创建目录");
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(name.ends_with(".gif"), "实际：{name}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn record_save_path_falls_back_to_pictures_when_both_dirs_unusable() {
+        let base = temp_dir("pictures");
+        let pictures = base.join("Pictures");
+        fs::create_dir_all(&pictures).unwrap();
+        let mut cfg = config_in(&base);
+        cfg.save_dir.clear();
+        cfg.record_name_template = "{prefix}_录像".into();
+
+        let path = build_record_save_path_with(&cfg, RecordFormat::Mp4, Some(pictures.as_path()));
+        assert_eq!(path.parent(), Some(pictures.as_path()));
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("Shot_录像"), "实际：{name}");
+        assert!(name.ends_with(".mp4"), "实际：{name}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn empty_record_template_inherits_save_name_format() {
+        let base = temp_dir("inherit");
+        let mut cfg = config_in(&base);
+        cfg.save_dir.clear();
+        cfg.save_name_format = "MyShot_{prefix}_{date}".into();
+        cfg.record_name_template = "   ".into();
+
+        let mp4 = build_record_save_path_with(&cfg, RecordFormat::Mp4, Some(base.as_path()));
+        assert_eq!(mp4.parent(), Some(base.as_path()));
+        let mp4_name = mp4.file_name().unwrap().to_string_lossy();
+        assert!(mp4_name.starts_with("MyShot_Shot_"), "实际：{mp4_name}");
+        assert!(mp4_name.ends_with(".mp4"), "实际：{mp4_name}");
+
+        // 旧版 save_name_format = "timestamp" 在录屏模板为空时同样兼容展开。
+        cfg.save_name_format = "timestamp".into();
+        let gif = build_record_save_path_with(&cfg, RecordFormat::Gif, Some(base.as_path()));
+        let gif_name = gif.file_name().unwrap().to_string_lossy();
+        let stem = gif_name.strip_suffix(".gif").expect("gif 扩展名");
+        let stamp = stem.strip_prefix("Shot_").expect("前缀应展开");
+        assert!(
+            !stamp.is_empty() && stamp.chars().all(|c| c.is_ascii_digit()),
+            "实际：{gif_name}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn custom_record_name_template_applies_mp4_and_gif_extensions() {
+        let base = temp_dir("template");
+        let mut cfg = config_in(&base);
+        cfg.save_dir.clear();
+        cfg.save_name_format = "Shot_{timestamp}".into();
+        cfg.record_name_template = "{prefix}_录像".into();
+
+        let mp4 = build_record_save_path_with(&cfg, RecordFormat::Mp4, Some(base.as_path()));
+        assert_eq!(
+            mp4.file_name().and_then(|name| name.to_str()),
+            Some("Shot_录像.mp4")
+        );
+        let gif = build_record_save_path_with(&cfg, RecordFormat::Gif, Some(base.as_path()));
+        assert_eq!(
+            gif.file_name().and_then(|name| name.to_str()),
+            Some("Shot_录像.gif")
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn default_gain_and_audio_selection_are_zero_db() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.record_audio_gain_system, 0);
+        assert_eq!(cfg.record_audio_gain_mic, 0);
+        assert!(cfg.record_save_dir.is_empty());
+        assert!(cfg.record_name_template.is_empty());
+
+        let selection = AudioSelection::default();
+        assert_eq!(selection.system_gain_db, 0.0);
+        assert_eq!(selection.mic_gain_db, 0.0);
+        let both = AudioSelection::new(AudioSource::Both).with_gains(-6.0, 6.0);
+        assert_eq!(both.system_gain_db, -6.0);
+        assert_eq!(both.mic_gain_db, 6.0);
+    }
+
+    #[test]
+    fn mp4_options_are_built_from_record_config_fields() {
+        let defaults = mp4_options_from_config(&AppConfig::default());
+        assert_eq!(defaults.codec, VideoCodec::H264);
+        assert!(defaults.hardware);
+        assert_eq!(defaults.quality, pureshot_recorder::EncodeQuality::Balanced);
+        assert_eq!(defaults.max_size, 0);
+        assert_eq!(defaults.preset, pureshot_recorder::EncodingPreset::Balanced);
+
+        let cfg = AppConfig {
+            record_codec: "h265".into(),
+            record_hardware_encode: false,
+            record_quality: "high".into(),
+            record_max_size: 1920,
+            record_encoding_preset: "speed".into(),
+            ..AppConfig::default()
+        };
+        let options = mp4_options_from_config(&cfg);
+        assert_eq!(options.codec, VideoCodec::H265);
+        assert!(!options.hardware);
+        assert_eq!(options.quality, pureshot_recorder::EncodeQuality::High);
+        assert_eq!(options.max_size, 1920);
+        assert_eq!(options.preset, pureshot_recorder::EncodingPreset::Speed);
     }
 }

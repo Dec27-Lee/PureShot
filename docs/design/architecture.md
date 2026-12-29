@@ -114,8 +114,9 @@ render_monitor_incremental —— 11 个图层按画家顺序合成：
 | 历史 | `history_ui.rs` | 截图历史列表 |
 | 区域录屏 | `record_ui/` | 工具栏 + HUD + 后台编码线程 |
 | 翻译 | `translate_ui.rs` | 识别结果与译文对照 |
-| 图片编辑器 | `image_editor/` | 长截图结果编辑、裁剪、标注 |
+| 图片编辑器 | `image_editor/` | 长截图结果编辑、裁剪、标注；打开本地图片、拖放/粘贴导入、长图分割入口 |
 | 长截图 | `stitch_ui.rs` | 滚动抓屏与拼接控制 |
+| 长图分割 | `split_ui.rs` | 方向/等分/精确/网格、可编辑分割线与 PNG 子目录导出 |
 
 主控制器 `AppController`（`main.rs`）持有托盘、全局热键、配置、历史与更新状态；
 所有窗口通过 `PostMessage` / 共享状态与主控制器通信。
@@ -123,9 +124,13 @@ render_monitor_incremental —— 11 个图层按画家顺序合成：
 ### 1.5 当前配置与持久化
 
 `AppConfig`（`config.rs`）是零依赖手写 TOML，落盘 `%APPDATA%\PureShot\config.toml`；
-截图历史 `HistoryStore`（TSV 索引 + PNG 帧）落盘 `%APPDATA%\PureShot\history`。
+截图历史 `HistoryStore`（TSV 索引 + PNG 帧；可编辑会话另存 `shot_<id>_raw.png` + `shot_<id>.anno`）落盘 `%APPDATA%\PureShot\history`；
+活动贴图与最近关闭归档落盘 `%APPDATA%\PureShot\pins`（`index.tsv` + PNG，`closed/` 为关闭归档小环）。
+共享纯模块：`pureshot-core::image_ops`（长图分割/网格切片）、`pureshot-core::frame`（PNG 压缩级别、BMP 编码）、
+`pureshot-ui::canvas::session_io`（标注会话序列化与平移）、`pureshot-ui::canvas::frame_style`（成品圆角/边框/阴影）、
+`pureshot-ui::selection_aspect`、`pureshot-ui::save_name`、`pureshot-ocr::text_format`（OCR 文本整理）。
 录屏浮窗会绕过主程序内存副本直接写盘，主程序保存时必须走 `save_merging_record_prefs()`，
-避免把录屏偏好覆盖回旧值。
+避免把录屏偏好（含两路音频增益）覆盖回旧值。
 
 ## 2. 目标双平台架构（尚未完全实施）
 

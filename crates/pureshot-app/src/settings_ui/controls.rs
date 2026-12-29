@@ -9,6 +9,8 @@
 use std::borrow::Cow;
 
 use pureshot_core::{PhysicalRect, Rgba};
+use pureshot_ocr::AiProviderPreset;
+use pureshot_ui::selection_aspect::AspectRatio;
 
 use crate::config::AppConfig;
 use crate::floating_ui::{
@@ -26,10 +28,14 @@ use crate::theme::{PanelTheme, DANGER_BTN_HOVER, WHITE};
 
 use super::state::InputId;
 use super::{
-    ControlId, DropdownId, HitItem, SettingsTab, TipItem, AI_PROTOCOL_OPTIONS,
-    ANNO_CORNER_RADIUS_OPTIONS, ANNO_TEXT_SIZE_OPTIONS, ANNO_THICKNESS_OPTIONS,
-    HISTORY_LIMIT_OPTIONS, OCR_OPTIONS, PIN_CARD_STYLE_OPTIONS, PIN_DBLCLK_OPTIONS,
-    SAVE_NAME_FORMAT_OPTIONS, SNAP_MODE_OPTIONS, TRANSLATE_ENGINE_OPTIONS,
+    ControlId, DropdownId, HitItem, SettingsTab, TipItem, AI_PROFILE_UNSAVED_LABEL,
+    AI_PROTOCOL_OPTIONS, ANNO_CORNER_RADIUS_OPTIONS, ANNO_TEXT_SIZE_OPTIONS,
+    ANNO_THICKNESS_OPTIONS, CAPTURE_DOUBLE_CLICK_OPTIONS, CAPTURE_MIDDLE_CLICK_OPTIONS,
+    DELAY_CAPTURE_OPTIONS, HISTORY_LIMIT_OPTIONS, HISTORY_MODE_OPTIONS, OCR_AFTER_ACTION_OPTIONS,
+    OCR_FORMATTING_OPTIONS, OCR_OPTIONS, OCR_PUNCTUATION_OPTIONS, PIN_CARD_STYLE_OPTIONS,
+    PIN_DBLCLK_OPTIONS, PIN_MIDDLE_CLICK_OPTIONS, PNG_COMPRESSION_OPTIONS,
+    SAVE_IMAGE_FORMAT_OPTIONS, SELECTION_STYLE_OPTIONS, SILENT_ACTION_OPTIONS,
+    SILENT_POST_ACTION_OPTIONS, SNAP_MODE_OPTIONS, TRANSLATE_ENGINE_OPTIONS,
     TRANSLATE_FREE_PRIORITY_OPTIONS, TRANSLATE_LANG_OPTIONS, UPDATE_INTERVAL_OPTIONS,
     WATERMARK_ANGLE_OPTIONS, WATERMARK_OPACITY_OPTIONS,
 };
@@ -1110,6 +1116,49 @@ pub(super) fn draw_overlay_layer(
     }
 }
 
+/// 由「键/标签」选项表构造下拉菜单所需的标签列表与当前选中下标。
+fn keyed_dropdown_options(
+    options: &[(&'static str, &'static str)],
+    current: &str,
+    fallback_idx: usize,
+) -> (Vec<&'static str>, usize) {
+    (
+        options.iter().map(|(_, label)| *label).collect(),
+        options
+            .iter()
+            .position(|(key, _)| *key == current)
+            .unwrap_or(fallback_idx),
+    )
+}
+
+/// AI 档案下拉的标签列表与当前选中下标：首项为「未保存（当前配置）」，
+/// 其后按保存顺序列出已保存档案；激活档案不在列表中时回退首项。
+fn ai_profile_dropdown_options(cfg: &AppConfig) -> (Vec<&str>, usize) {
+    let mut labels: Vec<&str> = Vec::with_capacity(cfg.ai_profiles.len() + 1);
+    labels.push(AI_PROFILE_UNSAVED_LABEL);
+    labels.extend(cfg.ai_profiles.iter().map(|p| p.name.as_str()));
+    let active = cfg.ai_active_profile.trim();
+    let idx = cfg
+        .ai_profiles
+        .iter()
+        .position(|p| p.name == active)
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    (labels, idx)
+}
+
+/// AI 厂商预设下拉的标签列表与当前选中下标。
+fn ai_provider_dropdown_options(cfg: &AppConfig) -> (Vec<&'static str>, usize) {
+    let current = cfg.normalized_ai_provider();
+    (
+        AiProviderPreset::ALL.iter().map(|p| p.label).collect(),
+        AiProviderPreset::ALL
+            .iter()
+            .position(|p| p.id == current)
+            .unwrap_or(0),
+    )
+}
+
 fn draw_dropdown_menu(
     snap: &OverlaySnapshot<'_>,
     overlay_surface: &mut Surface<'_>,
@@ -1147,11 +1196,25 @@ fn draw_dropdown_menu(
                 .position(|(k, _)| *k == cfg.pin_double_click)
                 .unwrap_or(0),
         ),
-        DropdownId::SaveNameFormat => (
-            SAVE_NAME_FORMAT_OPTIONS.iter().map(|(_, l)| *l).collect(),
-            SAVE_NAME_FORMAT_OPTIONS
+        DropdownId::SelectionAspect => (
+            AspectRatio::ALL.iter().map(|r| r.label()).collect(),
+            AspectRatio::ALL
                 .iter()
-                .position(|(k, _)| *k == cfg.save_name_format)
+                .position(|r| r.key() == cfg.selection_aspect)
+                .unwrap_or(0),
+        ),
+        DropdownId::HistoryMode => (
+            HISTORY_MODE_OPTIONS.iter().map(|(_, l)| *l).collect(),
+            HISTORY_MODE_OPTIONS
+                .iter()
+                .position(|(k, _)| *k == cfg.history_mode)
+                .unwrap_or(0),
+        ),
+        DropdownId::OcrAfterAction => (
+            OCR_AFTER_ACTION_OPTIONS.iter().map(|(_, l)| *l).collect(),
+            OCR_AFTER_ACTION_OPTIONS
+                .iter()
+                .position(|(k, _)| *k == cfg.ocr_after_action)
                 .unwrap_or(0),
         ),
         DropdownId::AnnoThickness => (
@@ -1196,6 +1259,8 @@ fn draw_dropdown_menu(
                 .position(|(k, _)| *k == cfg.ocr_engine)
                 .unwrap_or(0),
         ),
+        DropdownId::AiProviderPreset => ai_provider_dropdown_options(cfg),
+        DropdownId::AiProfile => ai_profile_dropdown_options(cfg),
         DropdownId::AiProtocol => (
             AI_PROTOCOL_OPTIONS.iter().map(|(_, l)| *l).collect(),
             AI_PROTOCOL_OPTIONS
@@ -1244,6 +1309,48 @@ fn draw_dropdown_menu(
                 .position(|(k, _)| *k == cfg.translate_free_priority)
                 .unwrap_or(0),
         ),
+        DropdownId::SelectionStyle => {
+            keyed_dropdown_options(&SELECTION_STYLE_OPTIONS, &cfg.selection_style, 0)
+        }
+        DropdownId::DelayCaptureSeconds => {
+            let labels: Vec<&str> = DELAY_CAPTURE_OPTIONS.iter().map(|(_, l)| *l).collect();
+            let idx = DELAY_CAPTURE_OPTIONS
+                .iter()
+                .position(|(v, _)| *v == cfg.delay_capture_seconds)
+                .unwrap_or(1);
+            (labels, idx)
+        }
+        DropdownId::SilentAction => {
+            keyed_dropdown_options(&SILENT_ACTION_OPTIONS, &cfg.silent_execution_action, 0)
+        }
+        DropdownId::SilentPostAction => {
+            keyed_dropdown_options(&SILENT_POST_ACTION_OPTIONS, &cfg.silent_post_action, 0)
+        }
+        DropdownId::PinMiddleClick => {
+            keyed_dropdown_options(&PIN_MIDDLE_CLICK_OPTIONS, &cfg.pin_middle_click_action, 0)
+        }
+        DropdownId::CaptureDoubleClick => keyed_dropdown_options(
+            &CAPTURE_DOUBLE_CLICK_OPTIONS,
+            &cfg.capture_double_click_action,
+            0,
+        ),
+        DropdownId::CaptureMiddleClick => keyed_dropdown_options(
+            &CAPTURE_MIDDLE_CLICK_OPTIONS,
+            &cfg.capture_middle_click_action,
+            0,
+        ),
+        DropdownId::SaveImageFormat => {
+            keyed_dropdown_options(&SAVE_IMAGE_FORMAT_OPTIONS, &cfg.save_image_format, 0)
+        }
+        DropdownId::PngCompression => {
+            keyed_dropdown_options(&PNG_COMPRESSION_OPTIONS, &cfg.png_compression, 1)
+        }
+        DropdownId::OcrFormatting => {
+            keyed_dropdown_options(&OCR_FORMATTING_OPTIONS, &cfg.ocr_formatting, 0)
+        }
+        DropdownId::OcrPunctuation => {
+            keyed_dropdown_options(&OCR_PUNCTUATION_OPTIONS, &cfg.ocr_punctuation, 0)
+        }
     };
 
     let pad = (6.0 * s).round() as i32;
@@ -1358,6 +1465,55 @@ mod tests {
         assert_eq!(rows, 9);
         assert_eq!(pop.y, 44 + 4);
         assert!(pop.bottom() <= 650 - 8);
+    }
+
+    #[test]
+    fn keyed_dropdown_options_resolve_labels_and_selected_index() {
+        let (labels, idx) = keyed_dropdown_options(&PNG_COMPRESSION_OPTIONS, "balanced", 1);
+        assert_eq!(labels, vec!["快速", "标准", "高压缩"]);
+        assert_eq!(idx, 1);
+        // 未知配置值回退到默认项（PNG 压缩默认 balanced，下标 1）。
+        let (_, idx) = keyed_dropdown_options(&PNG_COMPRESSION_OPTIONS, "ultra", 1);
+        assert_eq!(idx, 1);
+        let (labels, idx) = keyed_dropdown_options(&SAVE_IMAGE_FORMAT_OPTIONS, "jpeg", 0);
+        assert_eq!(labels, vec!["PNG", "JPEG", "BMP"]);
+        assert_eq!(idx, 1);
+    }
+
+    #[test]
+    fn ai_dropdown_options_reflect_profiles_and_presets() {
+        let cfg = AppConfig::default();
+        let (labels, idx) = ai_profile_dropdown_options(&cfg);
+        assert_eq!(labels, vec![AI_PROFILE_UNSAVED_LABEL]);
+        assert_eq!(idx, 0);
+        let (labels, idx) = ai_provider_dropdown_options(&cfg);
+        assert_eq!(labels.len(), AiProviderPreset::ALL.len());
+        assert_eq!(labels[0], "自定义（手动填写）");
+        assert_eq!(idx, 0);
+
+        let mut cfg = AppConfig {
+            ai_ocr_provider: "qwen".into(),
+            ai_ocr_model: "qwen-vl-max".into(),
+            ..AppConfig::default()
+        };
+        cfg.save_ai_profile("Q1").unwrap();
+        cfg.ai_ocr_provider = "glm".into();
+        cfg.ai_ocr_model = "glm-4v-flash".into();
+        cfg.save_ai_profile("G1").unwrap();
+
+        let (labels, idx) = ai_profile_dropdown_options(&cfg);
+        assert_eq!(labels, vec![AI_PROFILE_UNSAVED_LABEL, "Q1", "G1"]);
+        assert_eq!(idx, 2);
+        let (labels, idx) = ai_provider_dropdown_options(&cfg);
+        assert_eq!(labels[idx], "智谱 GLM");
+
+        // 解除激活后档案下拉回到「未保存」；未知厂商回退自定义。
+        cfg.clear_active_ai_profile();
+        let (_, idx) = ai_profile_dropdown_options(&cfg);
+        assert_eq!(idx, 0);
+        cfg.ai_ocr_provider = "bogus".into();
+        let (_, idx) = ai_provider_dropdown_options(&cfg);
+        assert_eq!(idx, 0);
     }
 
     #[test]

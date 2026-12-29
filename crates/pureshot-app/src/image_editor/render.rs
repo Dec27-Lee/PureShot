@@ -50,6 +50,14 @@ pub enum EditorControl {
     Pin,
     Save,
     Copy,
+    OpenFile,
+    Split,
+    RotateCcw,
+    RotateCw,
+    FlipHorizontal,
+    FlipVertical,
+    ExtendRows,
+    ExtendColumns,
     ConfirmCut,
     StyleColor(usize),
     StyleShapeRect,
@@ -95,6 +103,14 @@ impl EditorControl {
             Self::Pin => Some(("贴图到桌面", &[])),
             Self::Save => Some(("保存图片", &["Ctrl+S"])),
             Self::Copy => Some(("复制图片", &["Ctrl+C"])),
+            Self::OpenFile => Some(("打开本地图片", &["Ctrl+O"])),
+            Self::Split => Some(("分割长图", &[])),
+            Self::RotateCcw => Some(("逆时针旋转 90°", &["Ctrl+Shift+R"])),
+            Self::RotateCw => Some(("顺时针旋转 90°", &["Ctrl+R"])),
+            Self::FlipHorizontal => Some(("水平翻转", &["Ctrl+Shift+H"])),
+            Self::FlipVertical => Some(("垂直翻转", &["Ctrl+Shift+V"])),
+            Self::ExtendRows => Some(("向下扩展 32px 白边（扩展行）", &[])),
+            Self::ExtendColumns => Some(("向右扩展 32px 白边（扩展列）", &[])),
             Self::StyleShapeRect => Some(("矩形", &[])),
             Self::StyleShapeEllipse => Some(("椭圆", &[])),
             Self::StyleShapeFilled => Some(("切换填充 / 描边", &[])),
@@ -166,6 +182,31 @@ impl EditorLayout {
             rect: PhysicalRect::new(close_x, cap_y, cap_w as u32, cap_h as u32),
         });
 
+        // 1.1 标题栏左侧文字按钮：「打开图片…」与「分割长图」
+        let icon_sz = (22.0 * s).round() as i32;
+        let title_text_x = pad_x + icon_sz + (8.0 * s).round() as i32;
+        let title_text_w =
+            measure_text_width("图像编辑", TextStyle::UiBodySemibold, s).ceil() as i32;
+        let text_btn_h = (24.0 * s).round().max(18.0) as i32;
+        let text_btn_y = (title_h - text_btn_h) / 2;
+        let text_btn_pad = (8.0 * s).round() as i32;
+        let text_btn_gap = (4.0 * s).round() as i32;
+        let mut text_btn_x = title_text_x + title_text_w + (8.0 * s).round() as i32;
+        for (id, label) in [
+            (EditorControl::OpenFile, "打开图片…"),
+            (EditorControl::Split, "分割长图"),
+        ] {
+            let label_w = measure_text_width(label, TextStyle::UiCaption, s).ceil() as i32;
+            let btn_w = (label_w + text_btn_pad * 2).max((28.0 * s).round() as i32);
+            hits.push(ControlHit {
+                id,
+                rect: PhysicalRect::new(text_btn_x, text_btn_y, btn_w as u32, text_btn_h as u32),
+            });
+            text_btn_x += btn_w + text_btn_gap;
+        }
+
+        // 1.2 图像变换操作统一放在底部工具栏（旋转 / 翻转 / 扩展），标题栏只保留窗口按钮
+
         // 2. 底部状态栏左侧：缩放比例点击区 + 拖动/编辑模式徽标
         let footer_y = height - footer_h;
         let zoom_text = format!("缩放: {}%", doc.viewport.zoom_percent());
@@ -183,13 +224,8 @@ impl EditorLayout {
             ),
         });
 
-        // 3. 底部栏右侧：紧凑单排工具与导出操作栏
-        let btn_sz = (30.0 * s).round() as i32;
-        let btn_gap = (3.0 * s).round() as i32;
-        let div_w = (11.0 * s).round() as i32;
-        let btn_y = footer_y + (footer_h - btn_sz) / 2;
-
-        let groups: [&[EditorControl]; 4] = [
+        // 3. 底部栏右侧：紧凑单排工具、图像变换与导出操作栏（窄窗时按档位收缩以保持单行）
+        let groups: [&[EditorControl]; 5] = [
             &[
                 EditorControl::Tool(EditorTool::StripCut),
                 EditorControl::Tool(EditorTool::RectCrop),
@@ -203,16 +239,48 @@ impl EditorLayout {
                 EditorControl::Tool(EditorTool::Annotate(ToolKind::Step)),
                 EditorControl::Tool(EditorTool::Annotate(ToolKind::Eraser)),
             ],
+            &[
+                EditorControl::RotateCcw,
+                EditorControl::RotateCw,
+                EditorControl::FlipHorizontal,
+                EditorControl::FlipVertical,
+                EditorControl::ExtendRows,
+                EditorControl::ExtendColumns,
+            ],
             &[EditorControl::Undo, EditorControl::Redo],
             &[EditorControl::Pin, EditorControl::Save, EditorControl::Copy],
         ];
 
         let total_btns: usize = groups.iter().map(|g| g.len()).sum();
         let total_gaps = total_btns.saturating_sub(groups.len());
+        let bar_min_x = pad_x + (170.0 * s).round() as i32;
+        let avail_w = (width - pad_x - bar_min_x).max(200);
+        // 从 30dp 起逐步收缩到 20dp，保证在 720dp 最小窗口下也能单行放下全部操作。
+        let mut chosen = (
+            (30.0 * s).round() as i32,
+            (3.0 * s).round() as i32,
+            (11.0 * s).round() as i32,
+        );
+        let mut k = 30;
+        while k >= 20 {
+            let size = (k as f32 * s).round() as i32;
+            let gap = ((if k >= 26 { 3.0 } else { 2.0 }) * s).round() as i32;
+            let div = ((if k >= 26 { 11.0 } else { 8.0 }) * s).round() as i32;
+            let total = total_btns as i32 * size
+                + total_gaps as i32 * gap
+                + (groups.len() as i32 - 1) * div;
+            chosen = (size, gap, div);
+            if total <= avail_w || k == 20 {
+                break;
+            }
+            k -= 1;
+        }
+        let (btn_sz, btn_gap, div_w) = chosen;
+        let btn_y = footer_y + (footer_h - btn_sz) / 2;
         let bar_w = total_btns as i32 * btn_sz
             + total_gaps as i32 * btn_gap
             + (groups.len() as i32 - 1) * div_w;
-        let mut bx = (width - pad_x - bar_w).max(pad_x + (180.0 * s).round() as i32);
+        let mut bx = (width - pad_x - bar_w).max(bar_min_x);
 
         for (gi, group) in groups.iter().enumerate() {
             if gi > 0 {
@@ -993,9 +1061,16 @@ fn rasterize_editor_pixels(
     let title_right = layout
         .hits
         .iter()
-        .find(|h| h.id == EditorControl::ToggleTopmost)
-        .map(|h| h.rect.x - (10.0 * s).round() as i32)
-        .unwrap_or(w - 120);
+        .find(|h| h.id == EditorControl::OpenFile)
+        .map(|h| h.rect.x - (6.0 * s).round() as i32)
+        .unwrap_or_else(|| {
+            layout
+                .hits
+                .iter()
+                .find(|h| h.id == EditorControl::ToggleTopmost)
+                .map(|h| h.rect.x - (10.0 * s).round() as i32)
+                .unwrap_or(w - 120)
+        });
     texts.push(TextRun {
         x: title_x,
         y: 0,
@@ -1047,8 +1122,9 @@ fn rasterize_editor_pixels(
         surface.fill_rect(dx, div_y, 1, div_h, TOOLBAR_BORDER);
     }
 
-    // 9. 绘制顶部窗口按钮与底部全部图标按钮
+    // 9. 绘制顶部窗口按钮、标题栏文字按钮与底部全部图标按钮
     draw_chrome_and_toolbar_buttons(surface, layout, doc, topmost, hovered);
+    draw_title_text_buttons(surface, layout, hovered, texts);
 
     // 10. 无边框窗口细外边框（浅色桌面下边界更利落）
     surface.stroke_rounded_rect(
@@ -2035,6 +2111,118 @@ fn draw_annotation_style_bar(
     }
 }
 
+/// 把 24×24 图标网格坐标映射到以 `(cx, cy)` 为中心、边长 `box_px` 的物理像素坐标。
+/// `mirror_x` 左右镜像；`transpose` 交换横纵轴（让互为转置的翻转/扩展图标复用同一套线段）。
+fn icon_grid_point(
+    cx: f32,
+    cy: f32,
+    box_px: f32,
+    u: f32,
+    v: f32,
+    mirror_x: bool,
+    transpose: bool,
+) -> (f32, f32) {
+    let (gu, gv) = if transpose { (v, u) } else { (u, v) };
+    let gu = if mirror_x { 24.0 - gu } else { gu };
+    let f = box_px / 24.0;
+    (cx + (gu - 12.0) * f, cy + (gv - 12.0) * f)
+}
+
+/// 图像编辑器标题栏：旋转图标（顺时针 / 逆时针互为左右镜像）。
+fn draw_rotate_transform_icon(
+    surface: &mut Surface<'_>,
+    cx: f32,
+    cy: f32,
+    box_px: f32,
+    color: Rgba,
+    cw: bool,
+) {
+    let f = box_px / 24.0;
+    let w = (1.9 * f).max(1.2);
+    let map = |u: f32, v: f32| icon_grid_point(cx, cy, box_px, u, v, !cw, false);
+    let (ox, oy, radius) = (12.0_f32, 12.6_f32, 6.4_f32);
+    let start = -35.0_f32.to_radians();
+    let sweep = 300.0_f32.to_radians();
+    let steps = 24;
+    let mut prev = map(ox + radius * start.cos(), oy + radius * start.sin());
+    for i in 1..=steps {
+        let a = start + sweep * i as f32 / steps as f32;
+        let cur = map(ox + radius * a.cos(), oy + radius * a.sin());
+        surface.draw_line_aa(prev.0, prev.1, cur.0, cur.1, w, color);
+        prev = cur;
+    }
+    // 箭头位于弧线起点，指向顺时针切线方向；镜像后自动变为逆时针。
+    let tip_u = ox + radius * start.cos();
+    let tip_v = oy + radius * start.sin();
+    let tip = map(tip_u, tip_v);
+    let back = start + std::f32::consts::PI;
+    let wing_len = 3.8_f32;
+    for delta in [0.62_f32, -0.62_f32] {
+        let a = back + delta;
+        let wing = map(tip_u + wing_len * a.cos(), tip_v + wing_len * a.sin());
+        surface.draw_line_aa(tip.0, tip.1, wing.0, wing.1, w, color);
+    }
+}
+
+/// 图像编辑器标题栏：翻转图标（`horizontal=true` 左右镜像，`false` 上下镜像）。
+fn draw_flip_transform_icon(
+    surface: &mut Surface<'_>,
+    cx: f32,
+    cy: f32,
+    box_px: f32,
+    color: Rgba,
+    horizontal: bool,
+) {
+    let f = box_px / 24.0;
+    let w = (1.9 * f).max(1.2);
+    let map = |u: f32, v: f32| icon_grid_point(cx, cy, box_px, u, v, false, !horizontal);
+    let mut seg = |a: (f32, f32), b: (f32, f32)| {
+        let p = map(a.0, a.1);
+        let q = map(b.0, b.1);
+        surface.draw_line_aa(p.0, p.1, q.0, q.1, w, color);
+    };
+    // 中轴虚线
+    seg((12.0, 3.6), (12.0, 9.6));
+    seg((12.0, 14.4), (12.0, 20.4));
+    // 左侧实心三角（尖端指向左）：逐条水平扫描线填充
+    for i in 0..=12 {
+        let v = 6.0 + i as f32;
+        let u_left = if v <= 12.0 { 15.0 - v } else { v - 9.0 };
+        seg((u_left, v), (9.0, v));
+    }
+    // 右侧空心三角（尖端指向右）
+    seg((15.0, 5.2), (21.2, 12.0));
+    seg((21.2, 12.0), (15.0, 18.8));
+    seg((15.0, 18.8), (15.0, 5.2));
+}
+
+/// 图像编辑器标题栏：条带扩展图标（`rows=true` 向下扩展整行条带；`false` 向右扩展整列条带）。
+fn draw_extend_transform_icon(
+    surface: &mut Surface<'_>,
+    cx: f32,
+    cy: f32,
+    box_px: f32,
+    color: Rgba,
+    rows: bool,
+) {
+    let f = box_px / 24.0;
+    let w = (1.9 * f).max(1.2);
+    let map = |u: f32, v: f32| icon_grid_point(cx, cy, box_px, u, v, false, !rows);
+    let mut seg = |a: (f32, f32), b: (f32, f32), width: f32| {
+        let p = map(a.0, a.1);
+        let q = map(b.0, b.1);
+        surface.draw_line_aa(p.0, p.1, q.0, q.1, width, color);
+    };
+    // 原图边框（左上）
+    seg((4.0, 3.0), (15.5, 3.0), w);
+    seg((15.5, 3.0), (15.5, 13.0), w);
+    seg((15.5, 13.0), (4.0, 13.0), w);
+    seg((4.0, 13.0), (4.0, 3.0), w);
+    // 新增的整条带（实心粗线）
+    let strip_w = (4.0 * f).max(2.2);
+    seg((4.0, 18.0), (20.0, 18.0), strip_w);
+}
+
 fn draw_small_btn_bg(
     surface: &mut Surface<'_>,
     rc: PhysicalRect,
@@ -2046,6 +2234,37 @@ fn draw_small_btn_bg(
         surface.fill_rounded_rect(rc, radius, TOOLBAR_ACTIVE);
     } else if hovered {
         surface.fill_rounded_rect(rc, radius, TOOLBAR_HOVER);
+    }
+}
+
+fn draw_title_text_buttons(
+    surface: &mut Surface<'_>,
+    layout: &EditorLayout,
+    hovered: Option<EditorControl>,
+    texts: &mut Vec<TextRun>,
+) {
+    let radius = 6.0 * layout.scale;
+    for hit in &layout.hits {
+        let label = match hit.id {
+            EditorControl::OpenFile => "打开图片…",
+            EditorControl::Split => "分割长图",
+            _ => continue,
+        };
+        let hov = hovered == Some(hit.id);
+        if hov {
+            surface.fill_rounded_rect(hit.rect, radius, TOOLBAR_HOVER);
+            surface.stroke_rounded_rect(hit.rect, radius, 1.0, TOOLBAR_BORDER);
+        }
+        texts.push(TextRun {
+            x: hit.rect.x,
+            y: hit.rect.y,
+            width: hit.rect.width as i32,
+            height: hit.rect.height as i32,
+            text: label.into(),
+            style: TextStyle::UiCaption,
+            align: TextAlign::Center,
+            color: if hov { ACCENT } else { TOOLBAR_ICON },
+        });
     }
 }
 
@@ -2168,6 +2387,36 @@ fn draw_chrome_and_toolbar_buttons(
                     icon_box,
                     if hov { ACCENT } else { TOOLBAR_ICON },
                 );
+            }
+            EditorControl::RotateCcw
+            | EditorControl::RotateCw
+            | EditorControl::FlipHorizontal
+            | EditorControl::FlipVertical
+            | EditorControl::ExtendRows
+            | EditorControl::ExtendColumns => {
+                if hov {
+                    surface.fill_rounded_rect(hit.rect, btn_r, TOOLBAR_HOVER);
+                    surface.stroke_rounded_rect(hit.rect, btn_r, 1.0, TOOLBAR_BORDER);
+                }
+                let fg = if hov { ACCENT } else { TOOLBAR_ICON };
+                match hit.id {
+                    EditorControl::RotateCcw => {
+                        draw_rotate_transform_icon(surface, cx, cy, icon_box, fg, false)
+                    }
+                    EditorControl::RotateCw => {
+                        draw_rotate_transform_icon(surface, cx, cy, icon_box, fg, true)
+                    }
+                    EditorControl::FlipHorizontal => {
+                        draw_flip_transform_icon(surface, cx, cy, icon_box, fg, true)
+                    }
+                    EditorControl::FlipVertical => {
+                        draw_flip_transform_icon(surface, cx, cy, icon_box, fg, false)
+                    }
+                    EditorControl::ExtendRows => {
+                        draw_extend_transform_icon(surface, cx, cy, icon_box, fg, true)
+                    }
+                    _ => draw_extend_transform_icon(surface, cx, cy, icon_box, fg, false),
+                }
             }
             _ => {}
         }
@@ -2536,6 +2785,190 @@ mod tests {
     }
 
     #[test]
+    fn layout_includes_open_file_and_split_hit_rects_within_titlebar() {
+        for (w, h, scale) in [(720, 480, 1.0), (1080, 720, 1.5)] {
+            let doc = ImageEditorDoc::new(make_gradient_frame(200, 200));
+            let layout = EditorLayout::compute(w, h, scale, &doc);
+            let find = |id: EditorControl| {
+                layout
+                    .hits
+                    .iter()
+                    .find(|hit| hit.id == id)
+                    .copied()
+                    .unwrap_or_else(|| panic!("missing control {id:?}"))
+            };
+            let open = find(EditorControl::OpenFile);
+            let split = find(EditorControl::Split);
+            let topmost = find(EditorControl::ToggleTopmost);
+            let close = find(EditorControl::Close);
+            for hit in [open, split] {
+                assert!(
+                    !hit.rect.is_empty(),
+                    "{hit:?} should have non-empty rect at {w}x{h}@{scale}"
+                );
+                assert!(hit.rect.x >= 0 && hit.rect.right() <= w);
+                assert!(hit.rect.y >= 0 && hit.rect.bottom() <= layout.title_h);
+                assert!(
+                    hit.rect.right() <= topmost.rect.x,
+                    "{hit:?} overlaps window buttons at {w}x{h}@{scale}"
+                );
+                assert!(topmost.rect.intersect(&hit.rect).is_none());
+                assert!(close.rect.intersect(&hit.rect).is_none());
+            }
+            assert!(open.rect.right() <= split.rect.x);
+            assert!(open.rect.intersect(&split.rect).is_none());
+
+            let open_pt = PhysicalPoint::new(open.rect.x + 1, open.rect.y + 1);
+            assert_eq!(
+                layout.hit_test(open_pt).map(|h| h.id),
+                Some(EditorControl::OpenFile)
+            );
+            let split_pt = PhysicalPoint::new(split.rect.x + 1, split.rect.y + 1);
+            assert_eq!(
+                layout.hit_test(split_pt).map(|h| h.id),
+                Some(EditorControl::Split)
+            );
+        }
+        let open_tip = EditorControl::OpenFile
+            .tooltip_parts(false)
+            .expect("open file tooltip");
+        assert_eq!(open_tip.0, "打开本地图片");
+        assert_eq!(open_tip.1, &["Ctrl+O"][..]);
+        let split_tip = EditorControl::Split
+            .tooltip_parts(false)
+            .expect("split tooltip");
+        assert_eq!(split_tip.0, "分割长图");
+        assert!(split_tip.1.is_empty());
+    }
+
+    #[test]
+    fn layout_keeps_transform_controls_in_footer_without_overlap() {
+        let transform_controls = [
+            EditorControl::RotateCcw,
+            EditorControl::RotateCw,
+            EditorControl::FlipHorizontal,
+            EditorControl::FlipVertical,
+            EditorControl::ExtendRows,
+            EditorControl::ExtendColumns,
+        ];
+        for (w, h, scale) in [(720, 480, 1.0), (1080, 720, 1.5)] {
+            let doc = ImageEditorDoc::new(make_gradient_frame(200, 200));
+            let layout = EditorLayout::compute(w, h, scale, &doc);
+            let find = |id: EditorControl| {
+                layout
+                    .hits
+                    .iter()
+                    .find(|hit| hit.id == id)
+                    .copied()
+                    .unwrap_or_else(|| panic!("missing control {id:?}"))
+            };
+            let footer_top = h - layout.footer_h;
+            let zoom = find(EditorControl::ZoomReset);
+            let mut prev_right = zoom.rect.right();
+            for ctrl in transform_controls {
+                let hit = find(ctrl);
+                assert!(!hit.rect.is_empty(), "{hit:?} should have non-empty rect");
+                assert!(hit.rect.x >= 0 && hit.rect.right() <= w);
+                assert!(
+                    hit.rect.y >= footer_top && hit.rect.bottom() <= h,
+                    "{hit:?} must sit in footer"
+                );
+                assert!(
+                    hit.rect.x >= prev_right,
+                    "{hit:?} overlaps previous footer control at {w}x{h}@{scale}"
+                );
+                let center = PhysicalPoint::new(
+                    hit.rect.x + hit.rect.width as i32 / 2,
+                    hit.rect.y + hit.rect.height as i32 / 2,
+                );
+                assert_eq!(layout.hit_test(center).map(|h| h.id), Some(ctrl));
+                prev_right = hit.rect.right();
+            }
+            // 底部工具栏所有按钮都在窗口内且落在底栏区域。
+            for hit in &layout.hits {
+                if matches!(
+                    hit.id,
+                    EditorControl::Tool(_)
+                        | EditorControl::Undo
+                        | EditorControl::Redo
+                        | EditorControl::Pin
+                        | EditorControl::Save
+                        | EditorControl::Copy
+                ) {
+                    assert!(hit.rect.right() <= w, "{hit:?} overflows window");
+                    assert!(hit.rect.bottom() <= h, "{hit:?} overflows window");
+                    assert!(hit.rect.y >= footer_top, "{hit:?} not in footer");
+                }
+            }
+        }
+        assert_eq!(
+            EditorControl::RotateCw.tooltip_parts(false),
+            Some(("顺时针旋转 90°", &["Ctrl+R"][..]))
+        );
+        assert_eq!(
+            EditorControl::RotateCcw.tooltip_parts(false),
+            Some(("逆时针旋转 90°", &["Ctrl+Shift+R"][..]))
+        );
+        assert_eq!(
+            EditorControl::FlipHorizontal.tooltip_parts(false),
+            Some(("水平翻转", &["Ctrl+Shift+H"][..]))
+        );
+        assert_eq!(
+            EditorControl::FlipVertical.tooltip_parts(false),
+            Some(("垂直翻转", &["Ctrl+Shift+V"][..]))
+        );
+        assert_eq!(
+            EditorControl::ExtendRows.tooltip_parts(false),
+            Some(("向下扩展 32px 白边（扩展行）", &[][..]))
+        );
+        assert_eq!(
+            EditorControl::ExtendColumns.tooltip_parts(false),
+            Some(("向右扩展 32px 白边（扩展列）", &[][..]))
+        );
+    }
+
+    #[test]
+    fn transform_icons_paint_visible_pixels() {
+        let color = Rgba::new(255, 255, 255, 255);
+        for ctrl in [
+            EditorControl::RotateCcw,
+            EditorControl::RotateCw,
+            EditorControl::FlipHorizontal,
+            EditorControl::FlipVertical,
+            EditorControl::ExtendRows,
+            EditorControl::ExtendColumns,
+        ] {
+            let mut buf = vec![0u8; 48 * 48 * 4];
+            {
+                let mut surface = Surface::new(48, 48, &mut buf);
+                match ctrl {
+                    EditorControl::RotateCcw => {
+                        draw_rotate_transform_icon(&mut surface, 24.0, 24.0, 24.0, color, false)
+                    }
+                    EditorControl::RotateCw => {
+                        draw_rotate_transform_icon(&mut surface, 24.0, 24.0, 24.0, color, true)
+                    }
+                    EditorControl::FlipHorizontal => {
+                        draw_flip_transform_icon(&mut surface, 24.0, 24.0, 24.0, color, true)
+                    }
+                    EditorControl::FlipVertical => {
+                        draw_flip_transform_icon(&mut surface, 24.0, 24.0, 24.0, color, false)
+                    }
+                    EditorControl::ExtendRows => {
+                        draw_extend_transform_icon(&mut surface, 24.0, 24.0, 24.0, color, true)
+                    }
+                    _ => draw_extend_transform_icon(&mut surface, 24.0, 24.0, 24.0, color, false),
+                }
+            }
+            let painted = buf.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+            assert!(
+                painted > 40,
+                "{ctrl:?} icon painted only {painted} alpha pixels"
+            );
+        }
+    }
+
+    #[test]
     fn titlebar_renders_pureshot_blue_app_icon() {
         let w = 480i32;
         let h = 360i32;
@@ -2610,6 +3043,10 @@ mod tests {
                     strength: match effect {
                         MosaicEffect::Pixelate => 8,
                         MosaicEffect::Blur => 16,
+                        MosaicEffect::Grayscale
+                        | MosaicEffect::Invert
+                        | MosaicEffect::Emboss
+                        | MosaicEffect::Brightness => 12,
                     },
                 });
                 let expected = doc.export_frame();
@@ -2657,6 +3094,10 @@ mod tests {
                     strength: match effect {
                         MosaicEffect::Pixelate => 8,
                         MosaicEffect::Blur => 16,
+                        MosaicEffect::Grayscale
+                        | MosaicEffect::Invert
+                        | MosaicEffect::Emboss
+                        | MosaicEffect::Brightness => 12,
                     },
                 });
                 let expected = doc.export_frame();

@@ -236,6 +236,8 @@ fn annotation_needs_software(item: &Annotation) -> bool {
         }
         // 聚光灯高亮需要逐像素读取底图并压暗形状外区域，按软件像素特效穿插合成。
         Annotation::Spotlight { .. } => true,
+        // 背景还原依赖 `render_onto` 入口处的原始基底缓冲，只能在软件路径合成。
+        Annotation::Restore { .. } => true,
         _ => false,
     }
 }
@@ -253,6 +255,16 @@ pub(super) fn render_canvas_d2d(
 ) -> bool {
     if width == 0 || height == 0 {
         return true;
+    }
+    // 含背景还原（`Annotation::Restore`）时必须走软件路径：需要入口缓冲的原始基底像素，
+    // D2D 的 scratch DIB 只保留当前中间结果，无法还原底图。
+    if canvas
+        .items
+        .iter()
+        .chain(canvas.draft.iter())
+        .any(|item| matches!(item, Annotation::Restore { .. }))
+    {
+        return false;
     }
     let (rx0, ry0, rw, rh) = if let Some(cl) = clip {
         let x0 = (cl.x - origin.x).clamp(0, width as i32);
@@ -420,7 +432,9 @@ pub(super) fn render_canvas_d2d(
                         && !software_items[cursor]
                         && !matches!(
                             all_items[cursor],
-                            Annotation::Mosaic { .. } | Annotation::Watermark { .. }
+                            Annotation::Mosaic { .. }
+                                | Annotation::Watermark { .. }
+                                | Annotation::Restore { .. }
                         )
                     {
                         cursor += 1;
@@ -868,7 +882,7 @@ unsafe fn draw_vector_item_d2d(
                 origin,
             );
         }
-        Annotation::Mosaic { .. } | Annotation::Watermark { .. } => {}
+        Annotation::Mosaic { .. } | Annotation::Watermark { .. } | Annotation::Restore { .. } => {}
         // Spotlight 走软件像素路径（annotation_needs_software 返回 true），不会进入矢量批次。
         Annotation::Spotlight { .. } => {}
     }

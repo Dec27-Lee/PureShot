@@ -22,10 +22,18 @@ use super::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InputId {
     FilePrefix,
+    SaveNameTemplate,
+    SaveJpegQuality,
+    PinPersistLimit,
+    RecordNameTemplate,
+    HistoryMaxAgeDays,
+    HistoryMaxDiskMb,
     WatermarkText,
     AiOcrEndpoint,
     AiOcrModel,
     AiOcrApiKey,
+    /// AI 档案名称（临时输入，不持久化；点击「保存档案」时写入档案）。
+    AiProfileName,
     TranslateEndpoint,
     TranslateModel,
     TranslateApiKey,
@@ -34,6 +42,7 @@ pub(crate) enum InputId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PathField {
     SaveDir,
+    RecordSaveDir,
     LocalOcrBridge,
     LocalOcrExe,
     LocalOcrDir,
@@ -44,6 +53,15 @@ pub(crate) enum PathField {
 pub(super) fn input_field_mut(cfg: &mut AppConfig, id: InputId) -> &mut String {
     match id {
         InputId::FilePrefix => &mut cfg.file_prefix,
+        InputId::SaveNameTemplate => &mut cfg.save_name_format,
+        InputId::RecordNameTemplate => &mut cfg.record_name_template,
+        InputId::SaveJpegQuality
+        | InputId::PinPersistLimit
+        | InputId::HistoryMaxAgeDays
+        | InputId::HistoryMaxDiskMb
+        | InputId::AiProfileName => {
+            unreachable!("数值/临时输入框应在 apply_edit_text 的独立分支中处理")
+        }
         InputId::WatermarkText => &mut cfg.annotation.watermark_text,
         InputId::AiOcrEndpoint => &mut cfg.ai_ocr_endpoint,
         InputId::AiOcrModel => &mut cfg.ai_ocr_model,
@@ -57,11 +75,55 @@ pub(super) fn input_field_mut(cfg: &mut AppConfig, id: InputId) -> &mut String {
 pub(super) fn path_field_mut(cfg: &mut AppConfig, field: PathField) -> &mut String {
     match field {
         PathField::SaveDir => &mut cfg.save_dir,
+        PathField::RecordSaveDir => &mut cfg.record_save_dir,
         PathField::LocalOcrBridge => &mut cfg.local_ocr_bridge,
         PathField::LocalOcrExe => &mut cfg.local_ocr_exe,
         PathField::LocalOcrDir => &mut cfg.local_ocr_dir,
         PathField::PpOcrWorker => &mut cfg.pp_ocr_worker,
         PathField::PpOcrModels => &mut cfg.pp_ocr_models,
+    }
+}
+
+/// 切换设置页开关类控件对应的布尔配置项，返回成功时的保存提示；非开关控件返回 None。
+pub(super) fn toggle_flag(cfg: &mut AppConfig, id: ControlId) -> Option<&'static str> {
+    match id {
+        ControlId::CheckCaptureCursor => {
+            cfg.capture_cursor = !cfg.capture_cursor;
+            Some("设置已自动保存")
+        }
+        ControlId::CheckSilentExecution => {
+            cfg.silent_execution_enabled = !cfg.silent_execution_enabled;
+            Some("静默执行设置已保存")
+        }
+        ControlId::CheckPinPersist => {
+            cfg.pin_persist = !cfg.pin_persist;
+            Some("贴图持久化设置已保存")
+        }
+        ControlId::CheckPinPersistClosed => {
+            cfg.pin_persist_closed = !cfg.pin_persist_closed;
+            Some("关闭贴图归档设置已保存")
+        }
+        ControlId::CheckPinAutoFit => {
+            cfg.pin_auto_fit = !cfg.pin_auto_fit;
+            Some("贴图自动适配设置已保存")
+        }
+        ControlId::CheckPinCopyClose => {
+            cfg.pin_copy_close = !cfg.pin_copy_close;
+            Some("复制后关闭贴图设置已保存")
+        }
+        ControlId::CheckConfirmExit => {
+            cfg.confirm_exit_shortcut = !cfg.confirm_exit_shortcut;
+            Some("退出确认设置已保存")
+        }
+        ControlId::CheckSmartPixelSnap => {
+            cfg.smart_pixel_snap = !cfg.smart_pixel_snap;
+            Some("像素级智能吸附设置已保存")
+        }
+        ControlId::CheckPinHideToTop => {
+            cfg.pin_hide_to_top = !cfg.pin_hide_to_top;
+            Some("贴图隐藏到顶设置已保存")
+        }
+        _ => None,
     }
 }
 
@@ -99,6 +161,8 @@ pub(super) struct SettingsState {
     pub(super) show_translate_api_key: bool,
     pub(super) ai_testing: bool,
     pub(super) ai_test_status: Option<(bool, String)>,
+    /// AI 档案名称输入框草稿（留空时保存动作使用自动命名）。
+    pub(super) ai_profile_name_input: String,
     pub(super) translate_testing: bool,
     pub(super) translate_test_status: Option<(bool, String)>,
     pub(super) update_checking: bool,

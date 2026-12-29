@@ -5,8 +5,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pureshot_capture::gdi::capture_gdi;
-use pureshot_core::{CapturedFrame, PhysicalPoint, PhysicalRect};
-use pureshot_platform::{save_png_with_dialog, write_image_to_clipboard, PlatformError};
+use pureshot_core::{CapturedFrame, PhysicalPoint, PhysicalRect, PngCompressionLevel};
+use pureshot_platform::{
+    save_image_with_dialog_named, write_image_to_clipboard, ImageFileFormat, PlatformError,
+};
 use pureshot_stitch::{ScrollStitcher, StitchDirection, StitchUpdate};
 use tracing::{error, info, warn};
 use windows::core::w;
@@ -42,7 +44,7 @@ use crate::floating_ui::{
 };
 use crate::icons::{
     draw_autoscroll_icon, draw_chevron_icon, draw_horizontal_resize_icon, draw_image_edit_icon,
-    draw_vertical_resize_icon,
+    draw_strip_cut_icon, draw_vertical_resize_icon, toolbar_icon_box_px,
 };
 use crate::image_editor;
 use crate::pin;
@@ -438,6 +440,7 @@ enum StitchBtn {
     Direction,
     AutoScroll,
     Annotate,
+    Split,
     Pin,
     Save,
     Cancel,
@@ -463,6 +466,7 @@ impl StitchBtn {
                 }
             }
             Self::Annotate => ("编辑图片", &[]),
+            Self::Split => ("分割长图", &[]),
             Self::Pin => ("贴图", &[]),
             Self::Save => ("保存", &[]),
             Self::Cancel => ("取消", &["Esc"]),
@@ -485,7 +489,7 @@ struct StitchBarLayout {
     arrow_cx: f32,
     divider_x: i32,
     dir_pill_rect: PhysicalRect,
-    buttons: [StitchBtnRect; 6],
+    buttons: [StitchBtnRect; 7],
 }
 
 impl StitchBarLayout {
@@ -519,6 +523,7 @@ impl StitchBarLayout {
         let kinds = [
             StitchBtn::AutoScroll,
             StitchBtn::Annotate,
+            StitchBtn::Split,
             StitchBtn::Pin,
             StitchBtn::Save,
             StitchBtn::Cancel,
@@ -527,7 +532,7 @@ impl StitchBarLayout {
         let mut buttons = [StitchBtnRect {
             kind: StitchBtn::Copy,
             rect: PhysicalRect::default(),
-        }; 6];
+        }; 7];
         for (i, kind) in kinds.into_iter().enumerate() {
             buttons[i] = StitchBtnRect {
                 kind,
@@ -1124,6 +1129,22 @@ fn export_snapshot() -> Option<CapturedFrame> {
     ACTIVE_STITCH.with(|slot| slot.borrow().as_ref().map(|s| s.stitcher.snapshot()))
 }
 
+/// 取当前长截图选区左上角的屏幕坐标（用于历史记录「原位贴图」）；需在 `close_active_stitch` 之前调用。
+fn take_active_stitch_origin() -> Option<PhysicalPoint> {
+    ACTIVE_STITCH.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|s| PhysicalPoint::new(s.rect.x, s.rect.y))
+    })
+}
+
+/// 长截图保存/复制/贴图成功后按历史配置归档一条「长图」记录，并刷新已打开的历史窗口。
+fn archive_stitched_history(frame: &CapturedFrame, origin: Option<PhysicalPoint>) {
+    if let Some(entry) = crate::history::archive_long_stitch_to_default(frame, origin) {
+        info!(id = entry.id, "archived long stitch to history");
+    }
+}
+
 /// 直接向选区中心下的目标窗口投递平滑滚轮消息（纵向 `WM_MOUSEWHEEL` / 横向 `WM_MOUSEHWHEEL`），
 /// 全程不移动系统鼠标指针，彻底消除光标闪烁；返回是否成功投递至非本应用的目标窗口。
 fn post_smooth_wheel_scroll(
@@ -1416,6 +1437,9 @@ fn render_stitch_bar(state: &mut StitchSessionState, hdc: HDC) {
                     );
                 }
                 StitchBtn::Annotate => draw_image_edit_icon(&mut surface, bcx, bcy, is, icon_color),
+                StitchBtn::Split => {
+                    draw_strip_cut_icon(&mut surface, bcx, bcy, toolbar_icon_box_px(is), icon_color)
+                }
                 StitchBtn::Pin => {
                     draw_toolbar_icon(&mut surface, ToolbarAction::Pin, bcx, bcy, is, icon_color)
                 }
@@ -1744,9 +1768,23 @@ unsafe extern "system" fn bar_wnd_proc(
                         }
                     }
                 }
-                Some(Ok(btn)) if btn.kind == StitchBtn::Pin => {
+                Some(Ok(btn)) if btn.kind == StitchBtn::Split => {
                     if let Some(frame) = export_snapshot() {
                         close_active_stitch();
+                        if let Err(err) = crate::split_ui::open_split_window(frame, None) {
+                            error!("failed to open split window: {err}");
+                            crate::toast::show_message(
+                                format!("无法打开分割窗口：{err}"),
+                                crate::toast::ToastTone::Error,
+                            );
+                        }
+                    }
+                }
+                Some(Ok(btn)) if btn.kind == StitchBtn::Pin => {
+                    if let Some(frame) = export_snapshot() {
+                        let origin = take_active_stitch_origin();
+                        close_active_stitch();
+                        archive_stitched_history(&frame, origin);
                         if let Err(err) = pin::spawn_pin_window(frame) {
                             error!("failed to pin stitched image: {err}");
                         }
@@ -1754,19 +1792,38 @@ unsafe extern "system" fn bar_wnd_proc(
                 }
                 Some(Ok(btn)) if btn.kind == StitchBtn::Save => {
                     if let Some(frame) = export_snapshot() {
+                        let origin = take_active_stitch_origin();
                         close_active_stitch();
-                        match save_png_with_dialog(HWND::default(), &frame) {
-                            Ok(Some(path)) => info!(?path, "saved stitched PNG"),
+                        let cfg = crate::config::AppConfig::load();
+                        let format = ImageFileFormat::from_key(&cfg.save_image_format);
+                        let jpeg_quality = cfg.save_jpeg_quality.clamp(1, 100) as u8;
+                        let png_level = PngCompressionLevel::from_key(&cfg.png_compression);
+                        match save_image_with_dialog_named(
+                            HWND::default(),
+                            &frame,
+                            format,
+                            jpeg_quality,
+                            png_level,
+                            None,
+                        ) {
+                            Ok(Some(path)) => {
+                                info!(?path, "saved stitched image");
+                                archive_stitched_history(&frame, origin);
+                            }
                             Ok(None) => {}
-                            Err(err) => error!("failed to save stitched PNG: {err}"),
+                            Err(err) => error!("failed to save stitched image: {err}"),
                         }
                     }
                 }
                 Some(Ok(btn)) if btn.kind == StitchBtn::Copy => {
                     if let Some(frame) = export_snapshot() {
+                        let origin = take_active_stitch_origin();
                         close_active_stitch();
-                        if let Err(err) = write_image_to_clipboard(&frame) {
-                            error!("failed to copy stitched image: {err}");
+                        match write_image_to_clipboard(&frame) {
+                            Ok(()) => archive_stitched_history(&frame, origin),
+                            Err(err) => {
+                                error!("failed to copy stitched image: {err}");
+                            }
                         }
                     }
                 }
@@ -1867,6 +1924,39 @@ unsafe extern "system" fn bar_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stitch_bar_layout_includes_disjoint_split_button() {
+        for scale in [1.0f32, 1.5, 2.0] {
+            let layout = StitchBarLayout::compute(scale);
+            assert_eq!(layout.buttons.len(), 7);
+            let split = layout
+                .button_rect(StitchBtn::Split)
+                .expect("split button rect");
+            assert!(!split.is_empty());
+            for (i, a) in layout.buttons.iter().enumerate() {
+                assert!(a.rect.x >= 0 && a.rect.right() <= layout.width);
+                assert!(a.rect.y >= 0 && a.rect.bottom() <= layout.m.bar_h);
+                for b in &layout.buttons[i + 1..] {
+                    assert!(
+                        a.rect.intersect(&b.rect).is_none(),
+                        "{:?} overlaps {:?} at scale {scale}",
+                        a.kind,
+                        b.kind
+                    );
+                }
+            }
+            let pt = PhysicalPoint::new(split.x + 1, split.y + 1);
+            assert_eq!(
+                layout.hit_button(pt).map(|b| b.kind),
+                Some(StitchBtn::Split)
+            );
+            let (split_label, split_keys) =
+                StitchBtn::Split.tooltip_parts(StitchDirection::Vertical, false);
+            assert_eq!(split_label, "分割长图");
+            assert!(split_keys.is_empty());
+        }
+    }
 
     #[test]
     fn preview_metrics_supports_vertical_and_horizontal_growth() {
