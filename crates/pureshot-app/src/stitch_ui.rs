@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowRect,
     KillTimer, PostMessageW, RegisterClassW, SetCursorPos, SetTimer, SetWindowPos, ShowWindow,
     WindowFromPoint, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
+    SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_SETCURSOR,
     WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP, WS_VISIBLE,
@@ -39,8 +39,8 @@ use crate::floating_ui::{
     compute_floating_bar_pos, compute_popover_placement, draw_toolbar_button_bg,
     draw_toolbar_divider, draw_toolbar_shell, exclude_window_from_capture, mouse_point,
     render_popover_menu_layered, toolbar_icon_color, track_mouse_leave, window_scale_factor,
-    CursorKind, FloatingTooltip, GlobalEscGuard, HollowFrameWindow, PopoverMenuSpec,
-    PopoverPlacement, WM_MOUSELEAVE,
+    CursorKind, FloatingTooltip, HollowFrameWindow, PopoverMenuSpec, PopoverPlacement,
+    WM_MOUSELEAVE,
 };
 use crate::icons::{
     draw_autoscroll_icon, draw_chevron_icon, draw_horizontal_resize_icon, draw_image_edit_icon,
@@ -67,7 +67,6 @@ const DIRECTION_POPUP_WIDTH_BASE: f32 = 136.0;
 
 const TIMER_CAPTURE: usize = 1;
 const TIMER_ANIM: usize = 2;
-const HOTKEY_ESC_STITCH: i32 = 0x5101;
 const CAPTURE_TICK_MS: u32 = 80;
 const ANIM_TICK_MS: u32 = 50;
 /// 连续抓屏失败达到该次数后停止自动滚动，并把“重试中”提示升级为终止提示。
@@ -706,7 +705,6 @@ struct StitchSessionState {
     preview_hwnd: HWND,
     popup_hwnd: HWND,
     tooltip: FloatingTooltip,
-    esc_guard: GlobalEscGuard,
     layout: StitchBarLayout,
     preview: PreviewMetrics,
     fonts: FontSet,
@@ -861,7 +859,6 @@ pub fn spawn_stitch_session(rect: PhysicalRect) -> Result<(), PlatformError> {
         )?
     };
 
-    let esc_guard = GlobalEscGuard::register(bar_hwnd, HOTKEY_ESC_STITCH);
     let tooltip = FloatingTooltip::new(scale)?;
     // 仅排除悬浮控制窗（HollowFrameWindow 已通过镂空 HRGN 严格位于选区外，避免 Win10 抓屏异常）；
     // exclude_window_from_capture 内部会检测 Win10 2004+，旧版系统自动跳过以防黑块。
@@ -880,7 +877,6 @@ pub fn spawn_stitch_session(rect: PhysicalRect) -> Result<(), PlatformError> {
             preview_hwnd,
             popup_hwnd,
             tooltip,
-            esc_guard,
             layout,
             preview,
             fonts,
@@ -1595,10 +1591,6 @@ unsafe extern "system" fn bar_wnd_proc(
             });
             LRESULT(0)
         }
-        WM_HOTKEY if wparam.0 == HOTKEY_ESC_STITCH as usize => {
-            close_active_stitch();
-            LRESULT(0)
-        }
         WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
             close_active_stitch();
             LRESULT(0)
@@ -1841,13 +1833,8 @@ unsafe extern "system" fn bar_wnd_proc(
         WM_TIMER => {
             let timer_id = wparam.0;
             if timer_id == TIMER_CAPTURE {
-                let mut should_close = false;
                 ACTIVE_STITCH.with(|slot| {
                     if let Some(state) = slot.borrow_mut().as_mut() {
-                        if state.esc_guard.poll_fallback_pressed() {
-                            should_close = true;
-                            return;
-                        }
                         // 拖动工具栏期间暂停同步 GDI 抓屏与拼接，避免 80ms 定时抓屏阻塞拖拽消息循环导致掉帧。
                         if state.dragging_bar {
                             return;
@@ -1901,9 +1888,6 @@ unsafe extern "system" fn bar_wnd_proc(
                         }
                     }
                 });
-                if should_close {
-                    close_active_stitch();
-                }
             } else if timer_id == TIMER_ANIM {
                 ACTIVE_STITCH.with(|slot| {
                     if let Some(state) = slot.borrow_mut().as_mut() {

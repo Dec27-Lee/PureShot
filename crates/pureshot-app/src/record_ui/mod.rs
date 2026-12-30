@@ -34,17 +34,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, KillTimer, RegisterClassW,
     SetTimer, SetWindowDisplayAffinity, ShowWindow, CS_HREDRAW, CS_VREDRAW, SW_HIDE,
-    SW_SHOWNOACTIVATE, WDA_NONE, WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    SW_SHOWNOACTIVATE, WDA_NONE, WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_SETCURSOR,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WS_VISIBLE,
 };
 
 use crate::floating_ui::{
     apply_cursor, apply_rounded_window_region, begin_window_drag, compute_floating_bar_pos,
     compute_popover_placement, exclude_window_from_capture, mouse_point,
     supports_exclude_from_capture, track_mouse_leave, window_scale_factor, CursorKind,
-    FloatingTooltip, GlobalEscGuard, HollowFrameWindow, PopoverPlacement, WM_MOUSELEAVE,
+    FloatingTooltip, HollowFrameWindow, PopoverPlacement, WM_MOUSELEAVE,
 };
 use crate::text::FontSet;
 use crate::theme::{ACCENT, DANGER};
@@ -72,17 +72,33 @@ const RECORD_POPUP_CLASS: windows::core::PCWSTR = w!("PureShot.RecordMenuPopupWi
 
 const TIMER_HUD: usize = 1;
 const TIMER_TICK: usize = 2;
-const TIMER_ESC_FALLBACK: usize = 3;
 const TIMER_AUDIO_METER: usize = 4;
-const HOTKEY_ESC_RECORD: i32 = 0x5102;
 const HUD_REFRESH_MS: u32 = 16;
 const AUDIO_METER_MS: u32 = 60;
+
+/// 录屏会话开始/结束通知主控制器，用于临时挂起/恢复 PureShot 全局热键。
+pub const WM_RECORD_SESSION_STATE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 203;
 
 static CONTROLLER_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// 绑定主控制器窗口句柄，供后台录屏保存完成后通过 `WM_RECORD_FINISHED` 推送非阻塞通知。
 pub fn set_controller_hwnd(hwnd: HWND) {
     CONTROLLER_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+}
+
+/// 通知主控制器录屏会话已开启（`active == true`）或已关闭。
+fn notify_controller_session_state(active: bool) {
+    let controller = CONTROLLER_HWND.load(Ordering::Relaxed);
+    if controller != 0 {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                HWND(controller as *mut _),
+                WM_RECORD_SESSION_STATE,
+                WPARAM(usize::from(active)),
+                LPARAM(0),
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +113,6 @@ struct RecordSessionState {
     bar_hwnd: HWND,
     popup_hwnd: HWND,
     tooltip: FloatingTooltip,
-    esc_guard: GlobalEscGuard,
     layout: RecordBarLayout,
     /// HUD / 烧录使用的原始 DPI 缩放；工具栏收窄时不影响 HUD 元素尺寸。
     hud_scale: f32,
@@ -360,13 +375,6 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
         )?
     };
 
-    let esc_guard = GlobalEscGuard::register(bar_hwnd, HOTKEY_ESC_RECORD);
-    if !esc_guard.is_hotkey_registered() {
-        unsafe {
-            SetTimer(bar_hwnd, TIMER_ESC_FALLBACK, 80, None);
-        }
-    }
-
     // 恢复上次选择的容器格式、帧率、录制延迟、隐藏自身、声音来源/设备与鼠标效果。
     let saved = crate::config::AppConfig::load();
     let show_input_hud = true;
@@ -422,7 +430,6 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
         bar_hwnd,
         popup_hwnd,
         tooltip,
-        esc_guard,
         layout,
         hud_scale: scale,
         fonts,
@@ -474,6 +481,7 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
     state.sync_hud_exclusions();
 
     ACTIVE_RECORD.with(|slot| *slot.borrow_mut() = Some(state));
+    notify_controller_session_state(true);
 
     unsafe {
         SetTimer(bar_hwnd, TIMER_HUD, HUD_REFRESH_MS, None);
@@ -562,12 +570,12 @@ fn close_active_record() {
         unsafe {
             let _ = KillTimer(state.bar_hwnd, TIMER_HUD);
             let _ = KillTimer(state.bar_hwnd, TIMER_TICK);
-            let _ = KillTimer(state.bar_hwnd, TIMER_ESC_FALLBACK);
             let _ = KillTimer(state.bar_hwnd, TIMER_AUDIO_METER);
             let _ = DestroyWindow(state.popup_hwnd);
             let _ = DestroyWindow(state.bar_hwnd);
         }
         drop(state);
+        notify_controller_session_state(false);
         crate::memory::reclaim_after_transient_close();
     }
 }
@@ -1278,10 +1286,6 @@ unsafe extern "system" fn bar_wnd_proc(
             });
             LRESULT(0)
         }
-        WM_HOTKEY if wparam.0 == HOTKEY_ESC_RECORD as usize => {
-            trigger_record_exit(ExitTrigger::Esc);
-            LRESULT(0)
-        }
         WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
             trigger_record_exit(ExitTrigger::Esc);
             LRESULT(0)
@@ -1561,18 +1565,11 @@ fn toggle_popup(kind: RecordPopupKind, allow_gif: bool) {
 }
 
 fn handle_bar_timer(timer_id: usize) {
-    let mut should_close = false;
     let mut pending_countdown: Option<(u32, PhysicalPoint)> = None;
     let mut hide_countdown = false;
     ACTIVE_RECORD.with(|slot| {
         if let Some(state) = slot.borrow_mut().as_mut() {
-            if timer_id == TIMER_ESC_FALLBACK {
-                if state.esc_guard.poll_fallback_pressed()
-                    && state.request_exit(ExitTrigger::Esc, Instant::now())
-                {
-                    should_close = true;
-                }
-            } else if timer_id == TIMER_HUD {
+            if timer_id == TIMER_HUD {
                 // 二次确认提示随窗口超时自动消失；窗口内被其他提示替换时重新显示。
                 match state.exit_confirm.armed_trigger(Instant::now()) {
                     Some(trigger) if !state.exit_hint_visible => {
@@ -1637,8 +1634,5 @@ fn handle_bar_timer(timer_id: usize) {
         crate::countdown::hide();
     } else if let Some((remaining, center)) = pending_countdown {
         crate::countdown::show(remaining, center);
-    }
-    if should_close {
-        close_active_record();
     }
 }

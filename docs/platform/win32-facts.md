@@ -22,6 +22,7 @@
 ## 4. 全局热键
 
 - `RegisterHotKey` + `WM_HOTKEY`；ID 分配：1 截图、2 贴图、3 切换贴图、4 一键复制、5 延迟截图、6 翻译，额外截图热键从 100 起。
+- 无修饰键 `RegisterHotKey(MOD_*, VK_ESCAPE)` 是**系统级独占**：注册后其他应用收不到 Esc，因此录屏/长截图浮层不再这样注册 Esc；录屏会话期间主窗口整体注销全局热键并在结束后重注册（`WM_RECORD_SESSION_STATE`），使录制中操作其他应用不被抢占。
 - **`PrintScreen` 只有 `WM_KEYUP`/`WM_SYSKEYUP`**，没有 `WM_KEYDOWN`；快捷键录制必须同时处理两个消息。
 - 注册可能被其他软件占用：注册失败时保留为空并在设置页提示，不阻塞启动。
 

@@ -250,6 +250,8 @@ struct AppController {
     capture_last_hotkey: Option<HotKeyRegistration>,
     ocr_hotkey: Option<HotKeyRegistration>,
     translate_selection_hotkey: Option<HotKeyRegistration>,
+    /// 录屏会话期间临时挂起全部全局热键，避免用户正常操作其他软件时快捷键被 PureShot 截走。
+    hotkeys_suspended: bool,
     overlay: Option<ActiveOverlay>,
     delayed_capture_at: Option<Instant>,
     overlay_quick_copy: bool,
@@ -422,8 +424,8 @@ impl AppController {
         self.tray.update_tooltip(&tooltip);
     }
 
-    /// 释放旧热键并按当前配置重新注册全局热键，返回冲突提示（如有）。
-    fn rebind_hotkeys(&mut self) -> Option<String> {
+    /// 释放全部已注册的全局热键（Drop 自动调用 `UnregisterHotKey`）。
+    fn clear_hotkey_registrations(&mut self) {
         self.capture_hotkey = None;
         self.capture_extra_hotkeys.clear();
         self.quick_copy_hotkey = None;
@@ -438,6 +440,30 @@ impl AppController {
         self.capture_last_hotkey = None;
         self.ocr_hotkey = None;
         self.translate_selection_hotkey = None;
+    }
+
+    /// 录屏会话期间挂起/恢复全部全局热键；托盘提示保持挂起前的快捷键展示。
+    fn set_hotkeys_suspended(&mut self, suspended: bool) {
+        if self.hotkeys_suspended == suspended {
+            return;
+        }
+        self.hotkeys_suspended = suspended;
+        if suspended {
+            self.clear_hotkey_registrations();
+            info!("global hotkeys suspended during screen recording");
+        } else {
+            self.rebind_hotkeys();
+            info!("global hotkeys restored after screen recording");
+        }
+    }
+
+    /// 释放旧热键并按当前配置重新注册全局热键，返回冲突提示（如有）。
+    /// 录屏会话挂起期间只清空旧注册，不重新注册（结束时统一恢复）。
+    fn rebind_hotkeys(&mut self) -> Option<String> {
+        self.clear_hotkey_registrations();
+        if self.hotkeys_suspended {
+            return None;
+        }
 
         let mut any_conflict = false;
         match HotKeyRegistration::register_capture(self.hwnd, &self.config.hotkey_capture) {
@@ -1540,6 +1566,7 @@ fn run_app() -> Result<(), PlatformError> {
         capture_last_hotkey,
         ocr_hotkey,
         translate_selection_hotkey,
+        hotkeys_suspended: false,
         overlay: None,
         delayed_capture_at: None,
         overlay_quick_copy: false,
@@ -1616,7 +1643,10 @@ unsafe extern "system" fn controller_wnd_proc(
 
     match msg {
         WM_HOTKEY => {
-            if settings_ui::is_recording_hotkey() {
+            if controller.borrow().hotkeys_suspended
+                || settings_ui::is_recording_hotkey()
+                || record_ui::is_active()
+            {
                 return LRESULT(0);
             }
             match wparam.0 as i32 {
@@ -1670,6 +1700,12 @@ unsafe extern "system" fn controller_wnd_proc(
             }
             LRESULT(0)
         }
+        record_ui::WM_RECORD_SESSION_STATE => {
+            // 以实际会话状态为准：新旧会话交替时消息可能交错，避免热键出现短暂的错误恢复。
+            let active = record_ui::is_active();
+            controller.borrow_mut().set_hotkeys_suspended(active);
+            LRESULT(0)
+        }
         record_ui::WM_RECORD_FINISHED => {
             if lparam.0 != 0 {
                 toast::hide_pill();
@@ -1717,7 +1753,14 @@ unsafe extern "system" fn controller_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_IDLE_MAINTENANCE => {
-            let has_overlay = controller.borrow().overlay.is_some();
+            let (has_overlay, suspended) = {
+                let c = controller.borrow();
+                (c.overlay.is_some(), c.hotkeys_suspended)
+            };
+            // 兜底自愈：录屏会话已不存在但仍处于挂起态时恢复全局热键。
+            if suspended && !record_ui::is_active() {
+                controller.borrow_mut().set_hotkeys_suspended(false);
+            }
             memory::periodic_idle_maintenance(has_overlay);
             maybe_notify_cached_update(hwnd, controller);
             LRESULT(0)
