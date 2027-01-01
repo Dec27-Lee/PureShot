@@ -1,27 +1,29 @@
-//! 多图拼接配置窗口：方向/尺寸/间距/背景选项、实时预览与导出 PNG。
+//! 多图拼接配置窗口：方向/尺寸/间距/背景与拼接顺序（缩略图拖拽/正序/逆序）、实时预览与导出 PNG。
 
 use std::cell::RefCell;
 
 use pureshot_core::{
-    collage_layout, compose_collage, compose_collage_fit, CapturedFrame, CollageBackground,
-    CollageDirection, CollageOptions, CollageSizing, PhysicalPoint, PhysicalRect,
-    PngCompressionLevel, Rgba,
+    collage_layout, compose_collage, compose_collage_fit, scale_bgra_bilinear, CapturedFrame,
+    CollageBackground, CollageDirection, CollageOptions, CollageSizing, PhysicalPoint,
+    PhysicalRect, PngCompressionLevel, Rgba,
 };
 use pureshot_platform::{
     local_datetime_stamp, save_image_with_dialog_named, ImageFileFormat, PlatformError,
 };
 use tracing::{error, info};
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HDC, PAINTSTRUCT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, InvalidateRect, ScreenToClient, HDC, PAINTSTRUCT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics, IsIconic,
-    RegisterClassW, SetForegroundWindow, ShowWindow, CS_HREDRAW, CS_VREDRAW, MINMAXINFO,
-    SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetSystemMetrics,
+    IsIconic, RegisterClassW, SetForegroundWindow, ShowWindow, CS_HREDRAW, CS_VREDRAW, MINMAXINFO,
+    SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::config::AppConfig;
@@ -33,7 +35,8 @@ use crate::floating_ui::{
 use crate::render::Surface;
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
 use crate::theme::{
-    PanelTheme, PANEL_CANVAS_BG, TEXT_HINT, TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE,
+    PanelTheme, PANEL_CANVAS_BG, TEXT_HINT, TOOLBAR_BORDER, TOOLBAR_GRIP, TOOLBAR_HOVER,
+    TOOLBAR_ICON, WHITE,
 };
 use crate::toast::ToastTone;
 
@@ -45,10 +48,60 @@ const SPACING_MAX: u32 = 64;
 
 const DANGER_TEXT: Rgba = Rgba::new(0xD9, 0x4B, 0x38, 0xFF);
 
+/// 序号徽标底色（深色半透明，叠在缩略图上仍可读）。
+const BADGE_BG: Rgba = Rgba::new(0x1F, 0x23, 0x29, 0xD0);
+/// 缩略图条单元格宽度范围与间距（dp）。
+const THUMB_CELL_MIN: f32 = 40.0;
+const THUMB_CELL_MAX: f32 = 88.0;
+const THUMB_GAP: f32 = 6.0;
+
+/// 进入拼接窗口的一张来源图片：帧 + 历史记录拍摄时间（未知为 `None`）。
+pub struct CollageSource {
+    pub frame: CapturedFrame,
+    pub captured_at: Option<u64>,
+}
+
 struct PreviewImage {
     w: usize,
     h: usize,
     bgra: Vec<u8>,
+}
+
+/// 与拼接帧一一对应的元数据；重排时与帧同步移动。
+struct CollageMeta {
+    captured_at: Option<u64>,
+    thumb: Option<ThumbCache>,
+}
+
+/// 缩略图缓存：目标尺寸变化（窗口缩放或单元格宽度变化）时重建。
+struct ThumbCache {
+    key: (u32, u32),
+    img: PreviewImage,
+}
+
+/// 缩略图条最近一次渲染的几何信息，供拖拽插入边界与滚轮滚动使用。
+#[derive(Clone, Copy)]
+struct StripGeometry {
+    /// 第一格左边缘（已包含滚动偏移）。
+    origin_x: i32,
+    cell_w: i32,
+    gap: i32,
+    count: usize,
+    /// 缩略图条可视区（卡片内缩进后的矩形）。
+    viewport: PhysicalRect,
+    max_scroll: i32,
+}
+
+/// 缩略图拖拽状态。
+struct ThumbDrag {
+    from: usize,
+    start_x: i32,
+    /// 当前指针 x（客户端坐标）。
+    current_x: i32,
+    /// 超过阈值后进入拖拽，否则按普通点击处理。
+    active: bool,
+    /// 当前插入边界（0..=count）。
+    boundary: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +111,9 @@ enum CollageControl {
     SpacingMinus,
     SpacingPlus,
     Background(CollageBackground),
+    OrderAscending,
+    OrderDescending,
+    Thumb(usize),
     Copy,
     Export,
     Close,
@@ -85,6 +141,8 @@ struct CollageWinState {
     fonts: FontSet,
     bgra: Vec<u8>,
     frames: Vec<CapturedFrame>,
+    /// 与 `frames` 一一对应的拍摄时间与缩略图缓存，重排时同步移动。
+    meta: Vec<CollageMeta>,
     epoch: u64,
     direction: CollageDirection,
     sizing: CollageSizing,
@@ -96,6 +154,12 @@ struct CollageWinState {
     hovered: Option<CollageControl>,
     tracking: bool,
     hits: Vec<CollageHit>,
+    /// 缩略图条几何（每次渲染刷新）。
+    strip: Option<StripGeometry>,
+    /// 缩略图条横向滚动偏移。
+    strip_scroll: i32,
+    /// 缩略图拖拽状态。
+    drag: Option<ThumbDrag>,
 }
 
 /// 点击后需要在 `COLLAGE_WIN` 借用结束后执行的操作。
@@ -126,6 +190,74 @@ fn step_spacing(current: u32, delta: i32) -> u32 {
     floored.clamp(0, i64::from(SPACING_MAX)) as u32
 }
 
+/// 按拍摄时间生成重排置换（`perm[新下标] = 旧下标`）：稳定排序，时间相同保持现有相对顺序。
+fn sorted_permutation(timestamps: &[Option<u64>], descending: bool) -> Vec<usize> {
+    let mut perm: Vec<usize> = (0..timestamps.len()).collect();
+    perm.sort_by(|&a, &b| {
+        let ka = timestamps[a].unwrap_or(0);
+        let kb = timestamps[b].unwrap_or(0);
+        if descending {
+            kb.cmp(&ka)
+        } else {
+            ka.cmp(&kb)
+        }
+    });
+    perm
+}
+
+/// 指针相对各单元格中心计算插入边界：0 表示第一张之前，`count` 表示最后一张之后。
+fn drop_boundary(pointer_x: i32, origin_x: i32, cell_w: i32, gap: i32, count: usize) -> usize {
+    let mut boundary = 0;
+    for i in 0..count {
+        if pointer_x < origin_x + i as i32 * (cell_w + gap) + cell_w / 2 {
+            break;
+        }
+        boundary = i + 1;
+    }
+    boundary
+}
+
+/// 把「插入边界」换算为移除源项之后的目标下标。
+fn move_target(from: usize, boundary: usize) -> usize {
+    if boundary > from {
+        boundary - 1
+    } else {
+        boundary
+    }
+}
+
+/// 生成 `from → to` 的移动置换（`perm[新下标] = 旧下标`）。
+fn move_permutation(count: usize, from: usize, to: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..count).collect();
+    if from >= count || to >= count || from == to {
+        return order;
+    }
+    let item = order.remove(from);
+    order.insert(to, item);
+    order
+}
+
+/// 按置换重排向量（不克隆元素）；置换非法时保持原顺序。
+fn reorder_by<T>(items: &mut Vec<T>, perm: &[usize]) {
+    let n = items.len();
+    if perm.len() != n {
+        return;
+    }
+    let mut seen = vec![false; n];
+    for &src in perm {
+        if src >= n || seen[src] {
+            return;
+        }
+        seen[src] = true;
+    }
+    let mut taken: Vec<Option<T>> = items.drain(..).map(Some).collect();
+    let mut out = Vec::with_capacity(n);
+    for &src in perm {
+        out.push(taken[src].take().expect("已校验的置换"));
+    }
+    *items = out;
+}
+
 /// 导出对话框默认文件名：`PureShot_Collage_<时间戳>.png`。
 fn collage_default_filename(stamp: &str) -> String {
     format!("PureShot_Collage_{stamp}.png")
@@ -140,6 +272,23 @@ impl CollageWinState {
             background: self.background.rgba(),
         }
     }
+
+    /// 按置换同时重排帧与元数据，并让预览缓存失效。
+    fn apply_order(&mut self, perm: &[usize]) {
+        reorder_by(&mut self.frames, perm);
+        reorder_by(&mut self.meta, perm);
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// 按拍摄时间排序：`descending = false` 为从早到晚，`true` 为从晚到早。
+    fn sort_by_capture_time(&mut self, descending: bool) {
+        if self.frames.len() < 2 {
+            return;
+        }
+        let timestamps: Vec<Option<u64>> = self.meta.iter().map(|m| m.captured_at).collect();
+        let perm = sorted_permutation(&timestamps, descending);
+        self.apply_order(&perm);
+    }
 }
 
 fn clamp_options(options: &mut CollageOptions) {
@@ -147,21 +296,38 @@ fn clamp_options(options: &mut CollageOptions) {
 }
 
 /// 打开多图拼接窗口并传入已选历史帧；已打开时替换为新的帧集合并前置。
-pub fn open_collage_window(frames: Vec<CapturedFrame>) -> Result<(), PlatformError> {
-    if frames.is_empty() {
+pub fn open_collage_window(sources: Vec<CollageSource>) -> Result<(), PlatformError> {
+    if sources.is_empty() {
         return Ok(());
     }
+    let (frames, meta): (Vec<_>, Vec<_>) = sources
+        .into_iter()
+        .map(|source| {
+            (
+                source.frame,
+                CollageMeta {
+                    captured_at: source.captured_at,
+                    thumb: None,
+                },
+            )
+        })
+        .unzip();
     let existing = COLLAGE_WIN.with(|slot| slot.borrow().as_ref().map(|st| st.hwnd));
     if let Some(hwnd) = existing {
         COLLAGE_WIN.with(|slot| {
             if let Some(st) = slot.borrow_mut().as_mut() {
                 st.frames = frames;
+                st.meta = meta;
                 st.epoch = st.epoch.wrapping_add(1);
                 st.preview = None;
                 st.preview_error = None;
                 st.preview_key = None;
                 st.hovered = None;
                 st.tracking = false;
+                st.hits.clear();
+                st.strip = None;
+                st.strip_scroll = 0;
+                st.drag = None;
                 let _ = unsafe { InvalidateRect(st.hwnd, None, false) };
             }
         });
@@ -192,7 +358,7 @@ pub fn open_collage_window(frames: Vec<CapturedFrame>) -> Result<(), PlatformErr
     let sy = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let scale = window_scale_factor(HWND::default());
     let win_w = ((920.0 * scale).round() as i32).min((sx - 64).max(760));
-    let win_h = ((700.0 * scale).round() as i32).min((sy - 80).max(560));
+    let win_h = ((760.0 * scale).round() as i32).min((sy - 80).max(640));
     let x = ((sx - win_w) / 2).max(16);
     let y = ((sy - win_h) / 2).max(16);
 
@@ -233,6 +399,7 @@ pub fn open_collage_window(frames: Vec<CapturedFrame>) -> Result<(), PlatformErr
         fonts: FontSet::new(scale),
         bgra: vec![0u8; (cw as usize) * (ch as usize) * 4],
         frames,
+        meta,
         epoch: 1,
         direction: defaults.direction,
         sizing: defaults.sizing,
@@ -245,6 +412,9 @@ pub fn open_collage_window(frames: Vec<CapturedFrame>) -> Result<(), PlatformErr
         hovered: None,
         tracking: false,
         hits: Vec::with_capacity(24),
+        strip: None,
+        strip_scroll: 0,
+        drag: None,
     };
 
     COLLAGE_WIN.with(|slot| {
@@ -273,18 +443,40 @@ fn blit_preview(
     checker: bool,
     cell: i32,
 ) {
+    let clip = PhysicalRect::new(0, 0, dst_size.0 as u32, dst_size.1 as u32);
+    blit_preview_clipped(dst, dst_size, preview, pos, checker, cell, clip);
+}
+
+/// 与 [`blit_preview`] 相同，但把绘制范围裁剪到 `clip`（窗口坐标），用于滚动中的缩略图。
+#[allow(clippy::too_many_arguments)]
+fn blit_preview_clipped(
+    dst: &mut [u8],
+    dst_size: (usize, usize),
+    preview: &PreviewImage,
+    pos: PhysicalPoint,
+    checker: bool,
+    cell: i32,
+    clip: PhysicalRect,
+) {
     let (dst_w, dst_h) = dst_size;
     let cell = cell.max(1);
+    let clip_x0 = clip.x.max(0);
+    let clip_y0 = clip.y.max(0);
+    let clip_x1 = clip.right().min(dst_w as i32);
+    let clip_y1 = clip.bottom().min(dst_h as i32);
+    if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
+        return;
+    }
     for ty in 0..preview.h {
         let py = pos.y + ty as i32;
-        if py < 0 || py >= dst_h as i32 {
+        if py < clip_y0 || py >= clip_y1 {
             continue;
         }
         let src_row = ty * preview.w * 4;
         let dst_row = py as usize * dst_w * 4;
         for tx in 0..preview.w {
             let px = pos.x + tx as i32;
-            if px < 0 || px >= dst_w as i32 {
+            if px < clip_x0 || px >= clip_x1 {
                 continue;
             }
             let s = src_row + tx * 4;
@@ -337,6 +529,10 @@ fn render_collage(st: &mut CollageWinState, hdc: HDC) {
     let mut texts: Vec<TextRun> = Vec::with_capacity(48);
     let mut preview_blit: Option<(PhysicalPoint, (u32, u32))> = None;
     let mut preview_checker = false;
+    // 缩略图条渲染结果：可视区、缩略图贴图位置与序号徽标，供循环结束后统一叠画。
+    let strip_view;
+    let mut thumb_blits: Vec<(PhysicalPoint, usize)> = Vec::new();
+    let mut badges: Vec<PhysicalRect> = Vec::new();
 
     {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
@@ -587,8 +783,218 @@ fn render_collage(st: &mut CollageWinState, hdc: HDC) {
             surface.stroke_rounded_rect(sw_rc, 4.0 * s, 1.0, TOOLBAR_BORDER);
         }
 
+        // 顺序卡片：缩略图条 + 正序/逆序
+        let strip_card_y = card_y + opts_h + pad;
+        let strip_pad = (12.0 * s).round() as i32;
+        let strip_title_h = pt.btn_h;
+        let strip_row_gap = (8.0 * s).round() as i32;
+        let strip_thumb_h = (60.0 * s).round() as i32;
+        let strip_h = strip_pad * 2 + strip_title_h + strip_row_gap + strip_thumb_h;
+        draw_panel_card(
+            &mut surface,
+            PhysicalRect::new(card_x, strip_card_y, card_w as u32, strip_h as u32),
+            pt,
+        );
+        let strip_inner_x = card_x + strip_pad;
+        let strip_inner_w = (card_w - strip_pad * 2).max(1);
+        let strip_title_y = strip_card_y + strip_pad;
+        let strip_thumb_y = strip_title_y + strip_title_h + strip_row_gap;
+        strip_view = PhysicalRect::new(
+            strip_inner_x,
+            strip_thumb_y,
+            strip_inner_w as u32,
+            strip_thumb_h as u32,
+        );
+
+        texts.push(TextRun {
+            x: strip_inner_x,
+            y: strip_title_y,
+            width: label_w,
+            height: pt.btn_h,
+            text: "顺序".into(),
+            style: TextStyle::UiLabel,
+            align: TextAlign::Left,
+            color: TOOLBAR_ICON,
+        });
+        let order_btn_w = (64.0 * s).round() as i32;
+        let order_btn_gap = (8.0 * s).round() as i32;
+        let desc_rc = PhysicalRect::new(
+            strip_inner_x + strip_inner_w - order_btn_w,
+            strip_title_y,
+            order_btn_w as u32,
+            btn_h,
+        );
+        let asc_rc = PhysicalRect::new(
+            desc_rc.x - order_btn_gap - order_btn_w,
+            strip_title_y,
+            order_btn_w as u32,
+            btn_h,
+        );
+        let order_disabled = st.frames.len() < 2;
+        draw_modern_button(
+            &mut surface,
+            asc_rc,
+            "正序",
+            ButtonStyle {
+                variant: ButtonVariant::Secondary,
+                hovered: st.hovered == Some(CollageControl::OrderAscending),
+                disabled: order_disabled,
+            },
+            pt,
+            &mut texts,
+        );
+        draw_modern_button(
+            &mut surface,
+            desc_rc,
+            "逆序",
+            ButtonStyle {
+                variant: ButtonVariant::Secondary,
+                hovered: st.hovered == Some(CollageControl::OrderDescending),
+                disabled: order_disabled,
+            },
+            pt,
+            &mut texts,
+        );
+        st.hits.push(CollageHit {
+            id: CollageControl::OrderAscending,
+            rect: asc_rc,
+        });
+        st.hits.push(CollageHit {
+            id: CollageControl::OrderDescending,
+            rect: desc_rc,
+        });
+        let order_hint_x = strip_inner_x + label_w + label_gap;
+        texts.push(TextRun {
+            x: order_hint_x,
+            y: strip_title_y,
+            width: (asc_rc.x - order_hint_x - (8.0 * s).round() as i32).max(40),
+            height: pt.btn_h,
+            text: "拖拽缩略图调整顺序，正序/逆序按拍摄时间".into(),
+            style: TextStyle::UiCaption,
+            align: TextAlign::LeftEllipsis,
+            color: TEXT_HINT,
+        });
+
+        // 缩略图单元格：宽度按数量自适应，超出可视区时用滚轮横向滚动。
+        let thumb_gap = (THUMB_GAP * s).round() as i32;
+        let cell_min = (THUMB_CELL_MIN * s).round() as i32;
+        let cell_max = (THUMB_CELL_MAX * s).round() as i32;
+        let count = st.frames.len();
+        let fit_w = if count > 0 {
+            ((strip_inner_w - (count as i32 - 1) * thumb_gap) / count as i32).max(1)
+        } else {
+            cell_max
+        };
+        let cell_w = fit_w.clamp(cell_min, cell_max);
+        let content_w = if count > 0 {
+            count as i32 * cell_w + (count as i32 - 1) * thumb_gap
+        } else {
+            0
+        };
+        let max_scroll = (content_w - strip_inner_w).max(0);
+        st.strip_scroll = st.strip_scroll.clamp(0, max_scroll);
+        let strip_origin_x = strip_inner_x - st.strip_scroll;
+        st.strip = Some(StripGeometry {
+            origin_x: strip_origin_x,
+            cell_w,
+            gap: thumb_gap,
+            count,
+            viewport: strip_view,
+            max_scroll,
+        });
+
+        let thumb_cell_pad = (3.0 * s).round() as i32;
+        for i in 0..count {
+            let cell = PhysicalRect::new(
+                strip_origin_x + i as i32 * (cell_w + thumb_gap),
+                strip_thumb_y,
+                cell_w as u32,
+                strip_thumb_h as u32,
+            );
+            let Some(clipped) = cell.intersect(&strip_view) else {
+                continue;
+            };
+            let fully_visible = clipped.width == cell.width && clipped.height == cell.height;
+            let dragging = st.drag.as_ref().is_some_and(|d| d.active && d.from == i);
+            let hovered = st.hovered == Some(CollageControl::Thumb(i));
+            let cell_rect = if fully_visible { cell } else { clipped };
+            surface.fill_rounded_rect(cell_rect, 5.0 * s, TOOLBAR_HOVER);
+            let border = if dragging {
+                pt.accent
+            } else if hovered {
+                TOOLBAR_ICON
+            } else {
+                TOOLBAR_BORDER
+            };
+            surface.stroke_rounded_rect(
+                cell_rect,
+                5.0 * s,
+                if dragging { 1.6 } else { 1.0 },
+                border,
+            );
+
+            let inner_w = (cell_w - thumb_cell_pad * 2).max(1);
+            let inner_h = (strip_thumb_h - thumb_cell_pad * 2).max(1);
+            let frame = &st.frames[i];
+            let (fw, fh) = (frame.width().max(1), frame.height().max(1));
+            let ratio = (inner_w as f32 / fw as f32)
+                .min(inner_h as f32 / fh as f32)
+                .min(1.0);
+            let tw = ((fw as f32 * ratio).round() as u32).max(1);
+            let th = ((fh as f32 * ratio).round() as u32).max(1);
+            if st.meta[i].thumb.as_ref().map(|t| t.key) != Some((tw, th)) {
+                st.meta[i].thumb = Some(ThumbCache {
+                    key: (tw, th),
+                    img: PreviewImage {
+                        w: tw as usize,
+                        h: th as usize,
+                        bgra: scale_bgra_bilinear(
+                            &frame.bgra,
+                            fw as usize,
+                            fh as usize,
+                            tw as usize,
+                            th as usize,
+                        ),
+                    },
+                });
+            }
+            let thumb_pos = PhysicalPoint::new(
+                cell.x + (cell_w - tw as i32) / 2,
+                cell.y + (strip_thumb_h - th as i32) / 2,
+            );
+            thumb_blits.push((thumb_pos, i));
+
+            if fully_visible {
+                let digits = (i + 1).to_string().len() as i32;
+                let badge_h = (16.0 * s).round() as i32;
+                let badge_w = (13.0 * s).round() as i32 + (7.0 * s).round() as i32 * (digits - 1);
+                let badge = PhysicalRect::new(
+                    cell.x + (4.0 * s).round() as i32,
+                    cell.y + (4.0 * s).round() as i32,
+                    badge_w as u32,
+                    badge_h as u32,
+                );
+                badges.push(badge);
+                texts.push(TextRun {
+                    x: badge.x,
+                    y: badge.y,
+                    width: badge_w,
+                    height: badge_h,
+                    text: format!("{}", i + 1),
+                    style: TextStyle::UiCaption,
+                    align: TextAlign::Center,
+                    color: WHITE,
+                });
+            }
+
+            st.hits.push(CollageHit {
+                id: CollageControl::Thumb(i),
+                rect: clipped,
+            });
+        }
+
         // 预览卡片
-        let preview_y = card_y + opts_h + pad;
+        let preview_y = strip_card_y + strip_h + pad;
         let preview_h = (h - footer_h - pad - preview_y).max(120);
         let preview_card = PhysicalRect::new(
             pad,
@@ -772,6 +1178,55 @@ fn render_collage(st: &mut CollageWinState, hdc: HDC) {
             }
         }
     }
+    for (pos, index) in thumb_blits {
+        if let Some(thumb) = st.meta.get(index).and_then(|meta| meta.thumb.as_ref()) {
+            blit_preview_clipped(
+                &mut st.bgra,
+                (w as usize, h as usize),
+                &thumb.img,
+                pos,
+                false,
+                1,
+                strip_view,
+            );
+        }
+    }
+
+    // 序号徽标底、拖拽插入指示与滚动条需要盖在缩略图之上。
+    if let Some(g) = st.strip {
+        let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
+        for badge in &badges {
+            surface.fill_rounded_rect(*badge, 4.0 * s, BADGE_BG);
+        }
+        if let Some(drag) = st.drag.as_ref() {
+            if drag.active {
+                let bar_w = ((3.0 * s).round() as i32).max(2);
+                let bar_x = (g.origin_x + drag.boundary as i32 * (g.cell_w + g.gap) - g.gap / 2)
+                    .clamp(g.viewport.x, (g.viewport.right() - bar_w).max(g.viewport.x));
+                let bar = PhysicalRect::new(
+                    bar_x,
+                    g.viewport.y - (3.0 * s).round() as i32,
+                    bar_w as u32,
+                    g.viewport.height + (6.0 * s).round() as u32,
+                );
+                surface.fill_rounded_rect(bar, bar_w as f32 * 0.5, pt.accent);
+            }
+        }
+        if g.max_scroll > 0 && g.count > 0 {
+            let track_h = ((4.0 * s).round() as i32).max(3);
+            let track_y = g.viewport.y + g.viewport.height as i32 + (4.0 * s).round() as i32;
+            let track = PhysicalRect::new(g.viewport.x, track_y, g.viewport.width, track_h as u32);
+            surface.fill_rounded_rect(track, track_h as f32 * 0.5, TOOLBAR_HOVER);
+            let content_w = g.count as i32 * g.cell_w + (g.count as i32 - 1) * g.gap;
+            let view_w = g.viewport.width as i32;
+            let thumb_w = ((view_w * view_w) / content_w.max(1))
+                .max((24.0 * s).round() as i32)
+                .min(view_w);
+            let thumb_x = g.viewport.x + (view_w - thumb_w) * st.strip_scroll / g.max_scroll;
+            let thumb = PhysicalRect::new(thumb_x, track_y, thumb_w as u32, track_h as u32);
+            surface.fill_rounded_rect(thumb, track_h as f32 * 0.5, TOOLBAR_GRIP);
+        }
+    }
 
     blit_surface_with_texts(hdc, w, h, &st.bgra, &st.fonts, &texts);
 }
@@ -790,7 +1245,7 @@ unsafe extern "system" fn collage_wnd_proc(
                 .with(|slot| slot.borrow().as_ref().map(|st| st.scale))
                 .unwrap_or(1.0);
             mmi.ptMinTrackSize.x = (760.0 * s).round() as i32;
-            mmi.ptMinTrackSize.y = (560.0 * s).round() as i32;
+            mmi.ptMinTrackSize.y = (640.0 * s).round() as i32;
             LRESULT(0)
         }
         WM_SIZE => {
@@ -820,19 +1275,42 @@ unsafe extern "system" fn collage_wnd_proc(
         }
         WM_MOUSEMOVE => {
             let pt = mouse_point(lparam);
+            let mut invalidate = false;
             COLLAGE_WIN.with(|slot| {
-                if let Some(st) = slot.borrow_mut().as_mut() {
-                    if !st.tracking {
-                        track_mouse_leave(hwnd);
-                        st.tracking = true;
+                let mut borrow = slot.borrow_mut();
+                let Some(st) = borrow.as_mut() else {
+                    return;
+                };
+                if !st.tracking {
+                    track_mouse_leave(hwnd);
+                    st.tracking = true;
+                }
+                if let Some(drag) = st.drag.as_mut() {
+                    drag.current_x = pt.x;
+                    if (pt.x - drag.start_x).abs() > (4.0 * st.scale).round() as i32 {
+                        drag.active = true;
                     }
+                    if drag.active {
+                        if let Some(g) = st.strip {
+                            let boundary =
+                                drop_boundary(pt.x, g.origin_x, g.cell_w, g.gap, g.count);
+                            if boundary != drag.boundary {
+                                drag.boundary = boundary;
+                                invalidate = true;
+                            }
+                        }
+                    }
+                } else {
                     let next = hit_collage(&st.hits, pt);
                     if next != st.hovered {
                         st.hovered = next;
-                        let _ = InvalidateRect(hwnd, None, false);
+                        invalidate = true;
                     }
                 }
             });
+            if invalidate {
+                let _ = unsafe { InvalidateRect(hwnd, None, false) };
+            }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
@@ -846,17 +1324,95 @@ unsafe extern "system" fn collage_wnd_proc(
             });
             LRESULT(0)
         }
-        WM_SETCURSOR => {
-            let over = COLLAGE_WIN.with(|slot| {
-                slot.borrow()
-                    .as_ref()
-                    .is_some_and(|st| st.hovered.is_some())
+        WM_LBUTTONUP => {
+            let pt = mouse_point(lparam);
+            let mut released = false;
+            COLLAGE_WIN.with(|slot| {
+                let mut borrow = slot.borrow_mut();
+                let Some(st) = borrow.as_mut() else {
+                    return;
+                };
+                let Some(drag) = st.drag.take() else {
+                    return;
+                };
+                released = true;
+                if drag.active {
+                    if let Some(g) = st.strip {
+                        let boundary = drop_boundary(pt.x, g.origin_x, g.cell_w, g.gap, g.count);
+                        let target = move_target(drag.from, boundary);
+                        if target != drag.from {
+                            let perm = move_permutation(st.frames.len(), drag.from, target);
+                            st.apply_order(&perm);
+                        }
+                    }
+                }
+                let _ = unsafe { InvalidateRect(hwnd, None, false) };
             });
-            if apply_cursor(if over {
-                CursorKind::Hand
-            } else {
-                CursorKind::Arrow
-            }) {
+            if released {
+                // ReleaseCapture 会同步重入窗口过程（WM_CAPTURECHANGED），必须在借用结束后调用。
+                let _ = unsafe { ReleaseCapture() };
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            let canceled = COLLAGE_WIN.with(|slot| {
+                let mut borrow = slot.borrow_mut();
+                match borrow.as_mut() {
+                    Some(st) => st.drag.take().is_some(),
+                    None => false,
+                }
+            });
+            if canceled {
+                let _ = unsafe { InvalidateRect(hwnd, None, false) };
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            // 滚轮事件坐标为屏幕坐标；仅当指针位于缩略图条上时横向滚动。
+            let mut cursor = POINT::default();
+            let mut have_cursor = unsafe { GetCursorPos(&mut cursor).is_ok() };
+            if have_cursor {
+                have_cursor = unsafe { ScreenToClient(hwnd, &mut cursor).as_bool() };
+            }
+            let delta = ((wparam.0 >> 16) as i16) as i32;
+            COLLAGE_WIN.with(|slot| {
+                let mut borrow = slot.borrow_mut();
+                let Some(st) = borrow.as_mut() else {
+                    return;
+                };
+                if !have_cursor {
+                    return;
+                }
+                let Some(g) = st.strip else {
+                    return;
+                };
+                if !g.viewport.contains(PhysicalPoint::new(cursor.x, cursor.y)) {
+                    return;
+                }
+                let step = (48.0 * st.scale).round() as i32;
+                let next = (st.strip_scroll - delta.signum() * step).clamp(0, g.max_scroll);
+                if next != st.strip_scroll {
+                    st.strip_scroll = next;
+                    let _ = unsafe { InvalidateRect(hwnd, None, false) };
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let kind = COLLAGE_WIN.with(|slot| {
+                let borrow = slot.borrow();
+                let Some(st) = borrow.as_ref() else {
+                    return CursorKind::Arrow;
+                };
+                if st.drag.is_some() || matches!(st.hovered, Some(CollageControl::Thumb(_))) {
+                    CursorKind::Move
+                } else if st.hovered.is_some() {
+                    CursorKind::Hand
+                } else {
+                    CursorKind::Arrow
+                }
+            });
+            if apply_cursor(kind) {
                 return LRESULT(1);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -871,6 +1427,7 @@ unsafe extern "system" fn collage_wnd_proc(
         WM_LBUTTONDOWN => {
             let pt = mouse_point(lparam);
             let mut toast_msg: Option<(String, ToastTone)> = None;
+            let mut start_drag = false;
             let action = COLLAGE_WIN.with(|slot| {
                 let mut borrow = slot.borrow_mut();
                 let st = borrow.as_mut()?;
@@ -913,6 +1470,31 @@ unsafe extern "system" fn collage_wnd_proc(
                         }
                         None
                     }
+                    CollageControl::OrderAscending => {
+                        if st.frames.len() >= 2 {
+                            st.sort_by_capture_time(false);
+                            let _ = unsafe { InvalidateRect(hwnd, None, false) };
+                        }
+                        None
+                    }
+                    CollageControl::OrderDescending => {
+                        if st.frames.len() >= 2 {
+                            st.sort_by_capture_time(true);
+                            let _ = unsafe { InvalidateRect(hwnd, None, false) };
+                        }
+                        None
+                    }
+                    CollageControl::Thumb(index) => {
+                        st.drag = Some(ThumbDrag {
+                            from: index,
+                            start_x: pt.x,
+                            current_x: pt.x,
+                            active: false,
+                            boundary: index,
+                        });
+                        start_drag = true;
+                        None
+                    }
                     CollageControl::Close => Some(CollageAction::Close),
                     CollageControl::Copy => {
                         let options = st.options();
@@ -936,6 +1518,10 @@ unsafe extern "system" fn collage_wnd_proc(
                     }
                 }
             });
+
+            if start_drag {
+                let _ = unsafe { SetCapture(hwnd) };
+            }
 
             match action {
                 Some(CollageAction::Copy(frame)) => {
@@ -1059,5 +1645,92 @@ mod tests {
         };
         clamp_options(&mut o);
         assert_eq!(o.spacing, SPACING_MAX);
+    }
+
+    #[test]
+    fn drop_boundary_follows_cell_centers() {
+        // 三格：左边缘 100、格宽 80、间距 6，中心分别在 140 / 226 / 312。
+        let (x, w, gap) = (100, 80, 6);
+        assert_eq!(drop_boundary(90, x, w, gap, 3), 0);
+        assert_eq!(drop_boundary(139, x, w, gap, 3), 0);
+        assert_eq!(drop_boundary(140, x, w, gap, 3), 1);
+        assert_eq!(drop_boundary(225, x, w, gap, 3), 1);
+        assert_eq!(drop_boundary(226, x, w, gap, 3), 2);
+        assert_eq!(drop_boundary(500, x, w, gap, 3), 3);
+        assert_eq!(drop_boundary(500, x, w, gap, 0), 0);
+    }
+
+    #[test]
+    fn move_target_accounts_for_removed_source() {
+        // 拖到末尾：边界 3 → 移除源项后插到 2。
+        assert_eq!(move_target(0, 3), 2);
+        // 拖到最前：边界 0 → 插到 0。
+        assert_eq!(move_target(2, 0), 0);
+        // 边界落在自身两侧时视为不移动。
+        assert_eq!(move_target(1, 1), 1);
+        assert_eq!(move_target(1, 2), 1);
+    }
+
+    #[test]
+    fn sorted_permutation_orders_by_capture_time_and_keeps_ties_stable() {
+        let ts = [Some(30), Some(10), Some(20)];
+        assert_eq!(sorted_permutation(&ts, false), vec![1, 2, 0]);
+        assert_eq!(sorted_permutation(&ts, true), vec![0, 2, 1]);
+        // 时间相同的元素保持当前相对顺序。
+        let ties = [Some(10), Some(10), Some(5)];
+        assert_eq!(sorted_permutation(&ties, false), vec![2, 0, 1]);
+        assert_eq!(sorted_permutation(&ties, true), vec![0, 1, 2]);
+        // 未知拍摄时间按最早处理。
+        let unknown = [None, Some(10), Some(5)];
+        assert_eq!(sorted_permutation(&unknown, false), vec![0, 2, 1]);
+    }
+
+    #[test]
+    fn move_permutation_moves_item_without_losing_others() {
+        assert_eq!(move_permutation(3, 0, 2), vec![1, 2, 0]);
+        assert_eq!(move_permutation(3, 2, 0), vec![2, 0, 1]);
+        assert_eq!(move_permutation(3, 1, 1), vec![0, 1, 2]);
+        assert_eq!(move_permutation(2, 5, 0), vec![0, 1]);
+    }
+
+    #[test]
+    fn reorder_by_applies_permutation_and_ignores_invalid_input() {
+        let mut items = vec![10, 20, 30];
+        reorder_by(&mut items, &[2, 0, 1]);
+        assert_eq!(items, vec![30, 10, 20]);
+        // 非法置换（重复/越界/长度不符）保持原顺序。
+        let mut untouched = vec![1, 2, 3];
+        reorder_by(&mut untouched, &[0, 0, 2]);
+        assert_eq!(untouched, vec![1, 2, 3]);
+        reorder_by(&mut untouched, &[0, 1]);
+        assert_eq!(untouched, vec![1, 2, 3]);
+        reorder_by(&mut untouched, &[0, 1, 5]);
+        assert_eq!(untouched, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn ascending_order_puts_earliest_capture_first_in_output() {
+        const RED: [u8; 4] = [0x00, 0x00, 0xFF, 0xFF];
+        const GREEN: [u8; 4] = [0x00, 0xFF, 0x00, 0xFF];
+        const BLUE: [u8; 4] = [0xFF, 0x00, 0x00, 0xFF];
+        let solid = |color: [u8; 4]| {
+            CapturedFrame::new(PhysicalRect::new(0, 0, 2, 2), color.repeat(4)).unwrap()
+        };
+        // 历史默认顺序为新→旧：红(30s) / 绿(10s) / 蓝(20s)。
+        let mut frames = vec![solid(RED), solid(GREEN), solid(BLUE)];
+        let timestamps = [Some(30), Some(10), Some(20)];
+        reorder_by(&mut frames, &sorted_permutation(&timestamps, false));
+        let options = CollageOptions {
+            direction: CollageDirection::Vertical,
+            sizing: CollageSizing::Original,
+            spacing: 0,
+            background: CollageBackground::White.rgba(),
+        };
+        let out = compose_collage(&frames, &options).unwrap();
+        assert_eq!(out.height(), 6);
+        // 正序后：最早拍摄的绿色在最上方，蓝色居中，红色垫底。
+        assert_eq!(&out.bgra[0..4], &GREEN);
+        assert_eq!(&out.bgra[16..20], &BLUE);
+        assert_eq!(&out.bgra[32..36], &RED);
     }
 }

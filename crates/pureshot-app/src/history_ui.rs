@@ -29,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
+use crate::collage_ui::CollageSource;
 use crate::config::AppConfig;
 use crate::floating_ui::{
     apply_cursor, apply_window_app_icon, blit_surface_with_texts, draw_modern_button,
@@ -152,7 +153,7 @@ enum HistoryAction {
     SaveAs(CapturedFrame),
     BatchSave(Vec<PathBuf>),
     CopyFiles(Vec<PathBuf>),
-    Stitch(Vec<CapturedFrame>),
+    Stitch(Vec<CollageSource>),
 }
 
 thread_local! {
@@ -2304,25 +2305,28 @@ unsafe extern "system" fn history_wnd_proc(
                         if st.selected.len() < 2 {
                             return None;
                         }
-                        let mut frames = Vec::with_capacity(st.selected.len());
+                        let mut sources = Vec::with_capacity(st.selected.len());
                         for &full_index in &st.visible {
                             if !st.selected.contains(&full_index) {
                                 continue;
                             }
                             if let Some(entry) = st.store.entries().get(full_index) {
                                 if let Some(frame) = HistoryStore::load_frame(&entry.path) {
-                                    frames.push(frame);
+                                    sources.push(CollageSource {
+                                        frame,
+                                        captured_at: Some(entry.timestamp),
+                                    });
                                 }
                             }
                         }
-                        if frames.len() < 2 {
+                        if sources.len() < 2 {
                             toast_msg = Some((
                                 "至少需要 2 张可读取的图片才能拼接".into(),
                                 ToastTone::Error,
                             ));
                             return None;
                         }
-                        Some(HistoryAction::Stitch(frames))
+                        Some(HistoryAction::Stitch(sources))
                     }
                     HistoryControl::BatchSave => {
                         cancel_pending_delete(st);
@@ -2446,8 +2450,8 @@ unsafe extern "system" fn history_wnd_proc(
                         toast_msg = Some((format!("复制文件失败：{err}"), ToastTone::Error));
                     }
                 },
-                Some(HistoryAction::Stitch(frames)) => {
-                    if let Err(err) = crate::collage_ui::open_collage_window(frames) {
+                Some(HistoryAction::Stitch(sources)) => {
+                    if let Err(err) = crate::collage_ui::open_collage_window(sources) {
                         error!("failed to open collage window: {err}");
                         toast_msg = Some((format!("无法打开拼接窗口：{err}"), ToastTone::Error));
                     }
